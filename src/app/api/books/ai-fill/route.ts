@@ -28,6 +28,8 @@ interface AiFillBody {
   title?: string;
   author?: string;
   pdf_url?: string;
+  /** Shelf the file sat under on disk; steers room/domain classification. */
+  folder_hint?: string;
 }
 
 /** Aggregate response we return to the client, ready for form merging. */
@@ -157,6 +159,7 @@ export async function POST(req: NextRequest) {
     ai = await classifyBook({
       title,
       author: body.author?.trim() || undefined,
+      folderHint: body.folder_hint?.trim() || undefined,
       pdfText: pdfText || undefined,
     });
   } catch (err) {

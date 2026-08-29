@@ -17,6 +17,15 @@ export interface ClassifyInput {
   author?: string;
   /** First-pages text extracted from the uploaded PDF, if any. */
   pdfText?: string;
+  /**
+   * The shelf the file was filed under on disk, e.g.
+   * "Spiritual & Christian Living" or "Finance & Wealth › Communication".
+   *
+   * Treated as strong evidence rather than a rule: someone who has sorted
+   * hundreds of books by hand is usually right, but a folder is a blunt
+   * instrument and one misfiling shouldn't be locked in forever.
+   */
+  folderHint?: string;
 }
 
 export interface ClassifiedBook {
@@ -175,6 +184,14 @@ function buildUserPrompt(input: ClassifyInput): string {
   const parts: string[] = [];
   parts.push(`Title: ${input.title}`);
   if (input.author) parts.push(`Author (hint): ${input.author}`);
+  if (input.folderHint) {
+    parts.push(
+      `Owner's shelf (strong hint): ${input.folderHint}. The owner filed this ` +
+        `book under that heading by hand, so weight it heavily when choosing ` +
+        `rooms and life domains. Override it only if the book's actual content ` +
+        `clearly belongs elsewhere.`,
+    );
+  }
   if (input.pdfText) {
     parts.push("");
     parts.push("First pages of the book:");

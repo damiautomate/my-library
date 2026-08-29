@@ -1,6 +1,6 @@
 "use client";
 
-import { forwardRef, useCallback, useRef, useState } from "react";
+import { forwardRef, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Loader2,
@@ -17,6 +17,9 @@ import {
   Globe,
   Search,
   Send,
+  FolderTree,
+  Pause,
+  SkipForward,
 } from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
@@ -24,18 +27,23 @@ import { Button } from "@/components/ui/Button";
 import { useAuth } from "@/contexts/AuthContext";
 import { auth as firebaseAuth } from "@/lib/firebase/client";
 import { uploadFile } from "@/lib/cloudinary";
-import { createBookWithId, newBookId } from "@/lib/books";
+import { createBookWithId, listBooks, newBookId } from "@/lib/books";
+import {
+  planFolderImport,
+  type FolderPlan,
+} from "@/lib/bulk-folder";
 import {
   toBookDoc,
   EMPTY_BOOK_FORM,
   type BookFormValue,
 } from "@/components/admin/BookForm";
 
-type Mode = "titles" | "pdfs" | "public_domain";
+type Mode = "titles" | "pdfs" | "folders" | "public_domain";
 
 type RowStatus =
   | "queued"
   | "uploading"
+  | "covering"
   | "ai_filling"
   | "saving"
   | "done"
@@ -53,6 +61,10 @@ interface Row {
   filledKeys?: number;
   pdfUrl?: string;
   error?: string;
+  /** Folder-mode rows: the shelf the file was filed under, and its path. */
+  folderHint?: string;
+  relPath?: string;
+  kind?: "pdf" | "epub";
   /** Public-domain source rows */
   source?: "gutenberg" | "se_url";
   gutenberg_id?: number;
@@ -103,6 +115,28 @@ function BulkContent() {
   const [rows, setRows] = useState<Row[]>([]);
   const [running, setRunning] = useState(false);
   const filePickerRef = useRef<HTMLInputElement>(null);
+
+  // ----- Folder mode state -------------------------------------------------
+  const [plan, setPlan] = useState<FolderPlan | null>(null);
+  const [existingTitles, setExistingTitles] = useState<string[]>([]);
+  const folderPickerRef = useRef<HTMLInputElement>(null);
+  /** Set while a run is paused; workers check it between books. */
+  const pausedRef = useRef(false);
+  const [paused, setPaused] = useState(false);
+  /** Set to stop a run after the book in flight finishes. */
+  const cancelRef = useRef(false);
+
+  /**
+   * The catalogue's existing titles, so a folder plan can mark books that are
+   * already shelved rather than creating a second copy of each.
+   */
+  useEffect(() => {
+    listBooks()
+      .then((bs) => setExistingTitles(bs.map((b) => b.title)))
+      .catch(() => {
+        /* non-fatal — the plan just won't pre-detect duplicates */
+      });
+  }, []);
 
   // Public-domain mode state
   const [pendingSources, setPendingSources] = useState<PendingSource[]>([]);
@@ -189,6 +223,41 @@ function BulkContent() {
       status: "queued" as RowStatus,
     }));
   }
+
+  // ----- Folders mode handling ---------------------------------------------
+
+  /**
+   * Build the plan as soon as a folder is picked, so the whole batch can be
+   * reviewed — counts, shelves, and every skip with its reason — before a
+   * single byte is uploaded.
+   */
+  function pickFolder(fileList: FileList | null) {
+    if (!fileList || fileList.length === 0) return;
+    setPlan(planFolderImport(fileList, existingTitles));
+  }
+
+  function buildRowsFromPlan(): Row[] {
+    if (!plan) return [];
+    return plan.items.map((it) => ({
+      id: Math.random().toString(36).slice(2, 9),
+      title: it.title,
+      author: it.author,
+      file: it.file,
+      folderHint: it.folderHint,
+      relPath: it.relPath,
+      kind: it.kind,
+      status: "queued" as RowStatus,
+    }));
+  }
+
+  /** Shelf → count, for the pre-flight summary. */
+  const planByFolder = plan
+    ? plan.items.reduce<Record<string, number>>((m, it) => {
+        const k = it.folderHint || "(root)";
+        m[k] = (m[k] ?? 0) + 1;
+        return m;
+      }, {})
+    : {};
 
   // ----- Public-domain mode -----------------------------------------------
 
@@ -324,23 +393,48 @@ function BulkContent() {
 
       let pdfUrl: string | undefined;
       let pdfPublicId: string | undefined;
+      let epubUrl: string | undefined;
+      let epubPublicId: string | undefined;
+      let pdfCoverUrl: string | undefined;
 
-      // 1. If we have a PDF file, upload it first
+      // 1. Upload the file. EPUBs go up as-is; only PDFs can be text-mined
+      //    for classification or rendered for a cover.
+      const kind = row.kind ?? "pdf";
       if (row.file) {
         updateRow(row.id, { status: "uploading", uploadPct: 0 });
         try {
           const result = await uploadFile({
             file: row.file,
-            kind: "pdf",
+            kind,
             bookId,
             onProgress: (pct) => updateRow(row.id, { uploadPct: pct }),
           });
-          pdfUrl = result.secure_url;
-          pdfPublicId = result.public_id;
-          updateRow(row.id, { pdfUrl });
+          if (kind === "epub") {
+            epubUrl = result.secure_url;
+            epubPublicId = result.public_id;
+          } else {
+            pdfUrl = result.secure_url;
+            pdfPublicId = result.public_id;
+            updateRow(row.id, { pdfUrl });
+          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           throw new Error(`Upload failed: ${msg}`);
+        }
+      }
+
+      // 1b. Take the cover from the PDF's own first page. That's the
+      //     publisher's artwork, and it beats the ISBN lookup — which for a
+      //     shelf like this returns a 1x1 placeholder more often than a cover.
+      //     A failure here is never fatal: AI fill's ISBN cover is the
+      //     fallback, and failing that the drawn cover renders.
+      if (pdfUrl) {
+        updateRow(row.id, { status: "covering" });
+        try {
+          const { uploadCoverFromPdfUrl } = await import("@/lib/pdf-cover");
+          pdfCoverUrl = await uploadCoverFromPdfUrl(bookId, pdfUrl);
+        } catch (err) {
+          console.warn(`[bulk] cover render failed for ${row.title}`, err);
         }
       }
 
@@ -356,6 +450,7 @@ function BulkContent() {
           title: row.title,
           author: row.author,
           pdf_url: pdfUrl,
+          folder_hint: row.folderHint,
         }),
       });
       const data = await res.json();
@@ -378,7 +473,8 @@ function BulkContent() {
         language: data.language ?? "en",
         isbn_10: data.isbn_10 ?? "",
         isbn_13: data.isbn_13 ?? "",
-        cover_url: data.cover_url ?? "",
+        // The rendered PDF cover wins over the ISBN lookup's URL.
+        cover_url: pdfCoverUrl || data.cover_url || "",
         cover_public_id: "",
         why_this_book: data.why_this_book ?? "",
         life_domains: data.life_domains ?? [],
@@ -399,6 +495,8 @@ function BulkContent() {
       };
       if (pdfUrl) bookDoc.pdf_url = pdfUrl;
       if (pdfPublicId) bookDoc.pdf_public_id = pdfPublicId;
+      if (epubUrl) bookDoc.epub_url = epubUrl;
+      if (epubPublicId) bookDoc.epub_public_id = epubPublicId;
 
       await createBookWithId(bookId, bookDoc, firebaseUser.uid);
 
@@ -431,14 +529,27 @@ function BulkContent() {
         ? parseTitles()
         : mode === "pdfs"
           ? buildRowsFromFiles()
-          : buildRowsFromSources();
+          : mode === "folders"
+            ? buildRowsFromPlan()
+            : buildRowsFromSources();
     if (parsed.length === 0) return;
     setRows(parsed);
     setRunning(true);
+    cancelRef.current = false;
+    pausedRef.current = false;
+    setPaused(false);
 
     let idx = 0;
     async function worker() {
       while (idx < parsed.length) {
+        // Pause and stop are both checked between books rather than mid-book,
+        // so a run never leaves a half-created record: the file is uploaded
+        // but no document written, or the document is complete.
+        while (pausedRef.current && !cancelRef.current) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
+        if (cancelRef.current) return;
+
         const i = idx++;
         const row = parsed[i];
         try {
@@ -460,7 +571,20 @@ function BulkContent() {
     );
 
     setRunning(false);
-  }, [mode, pasted, files, pendingSources, processOne]);
+    pausedRef.current = false;
+    setPaused(false);
+  }, [mode, pasted, files, pendingSources, plan, processOne]);
+
+  function togglePause() {
+    pausedRef.current = !pausedRef.current;
+    setPaused(pausedRef.current);
+  }
+
+  function stopRun() {
+    cancelRef.current = true;
+    pausedRef.current = false;
+    setPaused(false);
+  }
 
   /** Publish all rows that finished successfully in this bulk run. */
   const publishAllDone = useCallback(async () => {
@@ -508,7 +632,9 @@ function BulkContent() {
       ? pasted.split("\n").filter((l) => l.trim()).length
       : mode === "pdfs"
         ? files.length
-        : pendingSources.length;
+        : mode === "folders"
+          ? (plan?.items.length ?? 0)
+          : pendingSources.length;
 
   return (
     <main className="mx-auto max-w-5xl px-6 pb-24 pt-12">
@@ -520,9 +646,11 @@ function BulkContent() {
           Many books at once
         </h1>
         <p className="mt-3 max-w-2xl text-sm text-ink-600">
-          Either paste a list of titles (AI classifies each from training data)
-          or drop a folder of PDFs (AI reads the first chapter of each and
-          classifies from the actual content — slower but more accurate).
+          Paste a list of titles (AI classifies each from training data), pick
+          individual PDFs, or point at a whole folder — the AI reads the first
+          chapter of each file and classifies from the actual content, which is
+          slower but far more accurate. Folder mode also passes the shelf each
+          book was filed under as a hint.
         </p>
       </header>
 
@@ -541,6 +669,13 @@ function BulkContent() {
           icon={<FileText size={13} />}
           label="By PDF files"
           sub="Reads each PDF, most accurate"
+        />
+        <ModeTab
+          active={mode === "folders"}
+          onClick={() => !running && setMode("folders")}
+          icon={<FolderTree size={13} />}
+          label="By folder"
+          sub="Whole shelves, folders become hints"
         />
         <ModeTab
           active={mode === "public_domain"}
@@ -633,6 +768,107 @@ The Total Money Makeover | Dave Ramsey`}
             <p className="mt-3 font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-500">
               Each file uploads + AI reads ~25 pages + classifies. Takes ~15–30s per book.
               Filenames become initial titles (the AI may canonicalize them).
+            </p>
+          </>
+        ) : mode === "folders" ? (
+          <>
+            <label className="mb-2 block font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-600">
+              Choose a folder
+            </label>
+            <p className="mb-3 max-w-2xl text-sm text-ink-600">
+              Pick a shelf folder — or the whole library folder — and every PDF
+              and EPUB inside it, at any depth, is queued. The folder each file
+              sits in is passed to the AI as a strong hint, so books filed under
+              &quot;Spiritual &amp; Christian Living&quot; land in the Chapel
+              rather than being guessed from the title alone.
+            </p>
+
+            <input
+              ref={folderPickerRef}
+              type="file"
+              multiple
+              // webkitdirectory is how a browser exposes a folder tree. React
+              // has no typing for it, hence the cast.
+              {...({
+                webkitdirectory: "",
+                directory: "",
+              } as Record<string, string>)}
+              className="hidden"
+              onChange={(e) => pickFolder(e.target.files)}
+            />
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={() => folderPickerRef.current?.click()}
+                disabled={running}
+              >
+                <FolderTree size={14} /> Choose folder
+              </Button>
+              {plan && (
+                <Button
+                  variant="ghost"
+                  onClick={() => setPlan(null)}
+                  disabled={running}
+                >
+                  <XIcon size={14} /> Clear
+                </Button>
+              )}
+            </div>
+
+            {plan && (
+              <div className="mt-5 space-y-4">
+                <div className="flex flex-wrap gap-x-6 gap-y-1 border-y ml-hairline py-3">
+                  <Stat label="Will import" value={plan.items.length} />
+                  <Stat label="Skipped" value={plan.skipped.length} />
+                  <Stat
+                    label="Shelves"
+                    value={Object.keys(planByFolder).length}
+                  />
+                </div>
+
+                {plan.items.length > 0 && (
+                  <div>
+                    <p className="mb-1.5 font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-500">
+                      By shelf
+                    </p>
+                    <ul className="grid grid-cols-1 gap-x-6 gap-y-0.5 text-sm text-ink-700 sm:grid-cols-2">
+                      {Object.entries(planByFolder)
+                        .sort((a, b) => b[1] - a[1])
+                        .map(([folder, n]) => (
+                          <li key={folder} className="flex justify-between gap-3">
+                            <span className="truncate">{folder}</span>
+                            <span className="shrink-0 font-mono text-xs text-ink-500">
+                              {n}
+                            </span>
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
+                )}
+
+                {plan.skipped.length > 0 && (
+                  <details>
+                    <summary className="cursor-pointer font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-500">
+                      {plan.skipped.length} skipped — why
+                    </summary>
+                    <ul className="mt-2 max-h-56 space-y-0.5 overflow-y-auto text-xs text-ink-600">
+                      {plan.skipped.map((s) => (
+                        <li key={s.relPath} className="flex flex-wrap gap-x-2">
+                          <span className="truncate font-mono">{s.relPath}</span>
+                          <span className="text-ink-500">— {s.reason}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            )}
+
+            <p className="mt-4 font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-500">
+              Per book: upload + cover from page 1 + AI reads ~25 pages.
+              ~20–40s each, two at a time. Saved as drafts — nothing reaches
+              members until you publish.
             </p>
           </>
         ) : (
@@ -816,27 +1052,46 @@ https://standardebooks.org/ebooks/sun-tzu/the-art-of-war/lionel-giles`}
             {mode === "public_domain" &&
               " Server downloads each book then runs AI."}
           </p>
-          <Button
-            variant="primary"
-            onClick={runAll}
-            disabled={running || inputCount === 0}
-          >
-            {running ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {/* A 280-book run needs to be interruptible. Both controls act
+             * between books, never mid-book, so stopping can't strand a
+             * half-written record. */}
+            {running && (
               <>
-                <Loader2 size={14} className="animate-spin" />
-                Working… {doneCount + failedCount}/{rows.length}
-              </>
-            ) : (
-              <>
-                <Wand2 size={14} />
-                {mode === "pdfs"
-                  ? "Upload & import"
-                  : mode === "public_domain"
-                    ? "Import queued"
-                    : "Start import"}
+                <Button variant="outline" onClick={togglePause}>
+                  {paused ? <Play size={14} /> : <Pause size={14} />}
+                  {paused ? "Resume" : "Pause"}
+                </Button>
+                <Button variant="danger" onClick={stopRun}>
+                  <SkipForward size={14} /> Stop after this one
+                </Button>
               </>
             )}
-          </Button>
+            <Button
+              variant="primary"
+              onClick={runAll}
+              disabled={running || inputCount === 0}
+            >
+              {running ? (
+                <>
+                  <Loader2 size={14} className="animate-spin" />
+                  {paused ? "Paused" : "Working"}… {doneCount + failedCount}/
+                  {rows.length}
+                </>
+              ) : (
+                <>
+                  <Wand2 size={14} />
+                  {mode === "pdfs"
+                    ? "Upload & import"
+                    : mode === "folders"
+                      ? `Import ${inputCount} book${inputCount === 1 ? "" : "s"}`
+                      : mode === "public_domain"
+                        ? "Import queued"
+                        : "Start import"}
+                </>
+              )}
+            </Button>
+          </div>
         </div>
       </section>
 
@@ -1039,6 +1294,19 @@ const FilePicker = forwardRef<
 
 // ---------------------------------------------------------------------------
 
+function Stat({ label, value }: { label: string; value: number }) {
+  return (
+    <div>
+      <p className="font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-500">
+        {label}
+      </p>
+      <p className="font-display text-2xl tracking-tight text-ink-900">
+        {value}
+      </p>
+    </div>
+  );
+}
+
 function StatusBadge({
   status,
   filledKeys,
@@ -1059,6 +1327,12 @@ function StatusBadge({
       <span className="ml-chip ml-chip--accent">
         <Loader2 size={10} className="animate-spin" />
         {uploadPct !== undefined ? ` ${uploadPct}%` : " Uploading"}
+      </span>
+    );
+  if (status === "covering")
+    return (
+      <span className="ml-chip ml-chip--accent">
+        <Loader2 size={10} className="animate-spin" /> Cover…
       </span>
     );
   if (status === "ai_filling")
