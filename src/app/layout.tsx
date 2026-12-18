@@ -1,6 +1,7 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Fraunces, IBM_Plex_Sans, IBM_Plex_Mono } from "next/font/google";
 import { AuthProvider } from "@/contexts/AuthContext";
+import { PwaRegistrar } from "@/components/pwa/PwaRegistrar";
 import "./globals.css";
 
 const fraunces = Fraunces({
@@ -25,10 +26,29 @@ const plexMono = IBM_Plex_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "My Library — a curated reading room",
+  title: "My Library Studio — Reading, Prescription & Growth",
   description:
-    "A small, invitation-only library of carefully chosen books, classified for serious reading.",
+    "Unified curated library, Studio Neural voice reader, Book Prescriber, balanced reading timetable, sprints, and accountability coach.",
+  manifest: "/manifest.json",
+  icons: {
+    icon: "/icon.svg",
+    apple: "/icon.svg",
+  },
+  appleWebApp: {
+    capable: true,
+    title: "My Library",
+    statusBarStyle: "black-translucent",
+  },
 };
+
+export const viewport: Viewport = {
+  themeColor: "#7B2D26",
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+};
+
+const FOUC_SCHEME_SCRIPT = `try{var s=localStorage.getItem("color-scheme");document.querySelector('meta[name="color-scheme"]').content=(s==="light"||s==="dark")?s:"light dark";var p=localStorage.getItem("ml-paper-tint");if(p)document.documentElement.dataset.paperTint=p;}catch(e){}`;
 
 export default function RootLayout({
   children,
@@ -38,9 +58,15 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      suppressHydrationWarning
       className={`${fraunces.variable} ${plexSans.variable} ${plexMono.variable}`}
     >
+      <head>
+        <meta name="color-scheme" content="light dark" />
+        <script dangerouslySetInnerHTML={{ __html: FOUC_SCHEME_SCRIPT }} />
+      </head>
       <body className="font-sans text-ink-900 antialiased">
+        <PwaRegistrar />
         <AuthProvider>{children}</AuthProvider>
       </body>
     </html>

@@ -1,0 +1,108 @@
+"use client";
+
+import { useEffect, useId, useRef } from "react";
+import { X as XIcon } from "lucide-react";
+
+/**
+ * Native <dialog> modal implementing `closedby="any"` light-dismiss +
+ * mandatory Safari backdrop-click fallback per Modern Web Guidance.
+ */
+export function StudioDialog({
+  open,
+  onClose,
+  title,
+  subtitle,
+  maxWidthClass = "max-w-xl",
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  subtitle?: string;
+  maxWidthClass?: string;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (open) {
+      if (!dialog.open) {
+        try {
+          dialog.showModal();
+        } catch {}
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  }, [open]);
+
+  // Fallback for browsers without native `closedby` support (e.g. Safari)
+  useEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+
+    const handleNativeClose = () => {
+      onClose();
+    };
+    dialog.addEventListener("close", handleNativeClose);
+
+    let handleBackdropClick: ((event: MouseEvent) => void) | null = null;
+    if (
+      typeof HTMLDialogElement !== "undefined" &&
+      !("closedBy" in HTMLDialogElement.prototype)
+    ) {
+      handleBackdropClick = (event: MouseEvent) => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        const isDialogContent =
+          rect.top <= event.clientY &&
+          event.clientY <= rect.top + rect.height &&
+          rect.left <= event.clientX &&
+          event.clientX <= rect.left + rect.width;
+        if (!isDialogContent) {
+          dialog.close();
+        }
+      };
+      dialog.addEventListener("click", handleBackdropClick);
+    }
+
+    return () => {
+      dialog.removeEventListener("close", handleNativeClose);
+      if (handleBackdropClick) {
+        dialog.removeEventListener("click", handleBackdropClick);
+      }
+    };
+  }, [onClose]);
+
+  return (
+    <dialog
+      ref={ref}
+      {...({ closedby: "any" } as Record<string, string>)}
+      aria-labelledby={titleId}
+      className={`studio-modal m-auto w-[94vw] ${maxWidthClass} rounded-md border ml-hairline bg-parchment-50 p-0 text-ink-900 shadow-paper-lg`}
+    >
+      <div className="flex items-start justify-between gap-3 border-b ml-hairline px-5 py-4">
+        <div>
+          <h2 id={titleId} className="font-display text-xl text-ink-900">
+            {title}
+          </h2>
+          {subtitle && (
+            <p className="mt-0.5 text-xs text-ink-600">{subtitle}</p>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => ref.current?.close()}
+          aria-label="Close dialog"
+          className="rounded-sm p-1.5 text-ink-600 hover:bg-parchment-100 hover:text-ink-900"
+        >
+          <XIcon size={16} />
+        </button>
+      </div>
+      <div className="max-h-[78vh] overflow-y-auto p-5">{children}</div>
+    </dialog>
+  );
+}

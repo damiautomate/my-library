@@ -26,6 +26,36 @@ export interface UserDoc {
   reading_days?: string[];
   /** When true, the member is suspended. Auth still works but the AuthGuard kicks them out. */
   disabled?: boolean;
+  /** Personal growth profile, stage alignment, reading rhythm, and Studio preferences. */
+  life_profile?: LifeProfile;
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+export type PaperTint = "crisp" | "warm" | "dim";
+export type SprintCadence = "weekly" | "biweekly" | "monthly" | "custom";
+
+export interface LifeProfile {
+  current_stage: LifeStage;
+  secondary_stages?: LifeStage[];
+  worldview_preference?: CulturalContext[];
+  daily_minutes_target: number;
+  /** Room read every day as a non-negotiable anchor (e.g., "chapel" for Spiritual). */
+  daily_anchor_room: Room;
+  /** Ordered list of rooms rotated through so growth stays wholesome & balanced. */
+  rotating_pillars: Room[];
+  /** Active index into rotating_pillars for the current cycle. */
+  active_pillar_index?: number;
+  rotation_weeks_per_book: number;
+  /** Cadence for Intense Reading Projects (1-2 day book sprints). */
+  sprint_cadence: SprintCadence;
+  sprint_preferred_days?: string[];
+  whatsapp_phone?: string;
+  reminder_email?: string;
+  preferred_voice?: string;
+  preferred_speed?: number;
+  theme_preference?: ThemePreference;
+  paper_tint?: PaperTint;
+  updated_at_ms?: number;
 }
 
 // ============================================================
@@ -149,6 +179,18 @@ export interface BookDoc {
   share_token?: string;
   /** When the current token was generated. */
   share_created_at?: Timestamp;
+
+  // Unified Studio & Desktop Sync extensions
+  /** Stable desktop Chapter Reader Studio document ID for 2-way sync deduplication. */
+  desktop_doc_id?: string;
+  /** File signature (size:mtime) last synced from desktop. */
+  desktop_file_sig?: string;
+  /** Optional academic / course collection tag (e.g. "EEG 416", "Offer"). */
+  course_tag?: string;
+  /** Synthesized smart outline when PDF lacks embedded bookmarks. */
+  smart_outline?: Array<{ level: number; title: string; page: number }>;
+  /** Default Studio Neural narrator ID (e.g. "Ava", "Andrew", "Ezinne", "Abeo"). */
+  preferred_studio_voice?: string;
 
   // System
   added_by: string;
@@ -304,6 +346,51 @@ export interface ReadingProgressDoc {
   notes?: string;
   rating?: number;
   highlights?: Highlight[];
+
+  // Unified Chapter Reader Studio state & live telemetry
+  /** Exact sentence index on current_page (0-indexed) for word/sentence cursor sync. */
+  current_sentence?: number;
+  /** Exact word index within current_sentence (0-indexed), if paused mid-sentence. */
+  current_word?: number | null;
+  /** Highest page index reached — enables live Passport pages-read accuracy before completion. */
+  max_page_reached?: number;
+  /** Cumulative minutes actively read or listened to in this book. */
+  total_minutes_spent?: number;
+  /** Completed TOC chapter/section identifiers (`✓ Completed` mastery tracking). */
+  studied_chapters?: string[];
+  /** Synced page bookmarks across Web, Phone PWA & Desktop Studio. */
+  bookmarks?: StudioBookmark[];
+  /** Per-user saved Studio Neural narrator override for this book. */
+  preferred_voice?: string;
+  /** Freehand pen/ink strokes, underlines, and direct on-page callouts keyed by 1-indexed page string. */
+  ink_annotations?: Record<string, StudioPageAnnotation[]>;
+}
+
+export interface StudioBookmark {
+  page: number; // 1-indexed page
+  label?: string;
+  title: string;
+  created_at_ms: number;
+}
+
+export type StudioAnnotationKind = "highlight" | "underline" | "ink" | "text";
+
+export interface StudioPageAnnotation {
+  id: string;
+  type: StudioAnnotationKind;
+  color: "yellow" | "green" | "blue" | "pink" | "violet";
+  /** Normalized [x0, y0, x1, y1] rects (0..1) for highlight/underline. */
+  rects?: Array<[number, number, number, number]>;
+  /** Normalized [x, y] stroke points (0..1) for freehand pen ink. */
+  points?: Array<[number, number]>;
+  width?: number;
+  /** Direct on-page text note coordinates (0..1) and content. */
+  x?: number;
+  y?: number;
+  text?: string;
+  quote?: string;
+  comment?: string;
+  created_at_ms?: number;
 }
 
 // ============================================================
@@ -394,9 +481,203 @@ export interface NoteDoc {
   /** Manual ordering within a chapter. Defaults to creation time so new notes
    *  land at the end of their chapter until the member reorders them. */
   order: number;
+  /** True when the passage should render as an underline rather than background highlight. */
+  underline?: boolean;
+  /** Optional target date (YYYY-MM-DD) for action / exercise execution on the Implementation Board. */
+  due_date?: string | null;
+  /** Optional life domain tag for Implementation Board filtering. */
+  life_domain?: LifeDomain | null;
+  /** Spaced-repetition recall tracking (ms epoch & recall count). */
+  last_recalled_ms?: number;
+  recall_count?: number;
   created_at: Timestamp;
   updated_at: Timestamp;
 }
 
 /** A note with its Firestore document ID attached. */
 export type Note = NoteDoc & { id: string };
+
+// ============================================================
+// THE BOOK PRESCRIBER & LIBRARY KEEPER
+// ============================================================
+export type PrescriptionStatus =
+  | "consulting"
+  | "prescribed"
+  | "active"
+  | "completed"
+  | "archived";
+
+export interface PrescriberMessage {
+  role: "user" | "prescriber";
+  content: string;
+  created_at_ms: number;
+}
+
+export interface PrescribedBookItem {
+  title: string;
+  authors: string[];
+  /** Linked Firestore book ID if already present in the library. */
+  library_book_id?: string | null;
+  /** Room & Life Domain hints so missing books can be wishlisted cleanly. */
+  suggested_room?: Room;
+  suggested_domain?: LifeDomain;
+  why_for_you: string;
+  order: number;
+  estimated_hours: number;
+  first_pass_dosage: string;
+  second_pass_dosage?: string;
+  daily_minutes: number;
+  recommended_mode: "daily" | "sprint" | "hybrid";
+}
+
+export interface PrescriptionDoc {
+  user_id: string;
+  title: string;
+  challenge_category: string;
+  status: PrescriptionStatus;
+  messages: PrescriberMessage[];
+  diagnosis?: string;
+  items?: PrescribedBookItem[];
+  total_course_length?: string;
+  signs_of_progress?: string[];
+  follow_up_note?: string;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export type Prescription = PrescriptionDoc & { id: string };
+
+// ============================================================
+// READING TIMETABLE & INTENSE READING PROJECTS (SPRINTS)
+// ============================================================
+export type ReadingStreamKind =
+  | "anchor"
+  | "rotating_pillar"
+  | "prescription"
+  | "academic"
+  | "free";
+
+export type ReminderChannel = "in_app" | "gcal" | "whatsapp" | "email";
+
+export interface TimetableSlotDoc {
+  user_id: string;
+  label: string;
+  stream: ReadingStreamKind;
+  room?: Room;
+  book_id?: string | null;
+  book_title?: string;
+  /** 0 = Sunday .. 6 = Saturday */
+  days_of_week: number[];
+  /** HH:MM in 24-hour local wall-clock time */
+  start_time: string;
+  duration_minutes: number;
+  target_pages?: number;
+  reminder_channels: ReminderChannel[];
+  active: boolean;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export type TimetableSlot = TimetableSlotDoc & { id: string };
+
+export type SprintStatus = "planned" | "active" | "completed" | "paused";
+
+export interface SprintBlock {
+  id: string;
+  day_date: string; // YYYY-MM-DD
+  start_time: string; // HH:MM
+  duration_minutes: number;
+  label: string;
+  book_id?: string | null;
+  book_title: string;
+  page_start?: number;
+  page_end?: number;
+  pass_type: "first_pass" | "deep_pass" | "consolidation";
+  completed: boolean;
+  takeaway?: string;
+  completed_at_ms?: number;
+}
+
+export interface ReadingSprintDoc {
+  user_id: string;
+  title: string;
+  goal_summary: string;
+  source: "manual" | "prescription" | "balanced_plan";
+  prescription_id?: string | null;
+  room?: Room;
+  book_ids: string[];
+  books_meta: Array<{
+    book_id?: string | null;
+    title: string;
+    authors: string[];
+    total_pages: number;
+  }>;
+  start_date: string; // YYYY-MM-DD
+  end_date: string; // YYYY-MM-DD
+  status: SprintStatus;
+  blocks: SprintBlock[];
+  recurrence_note?: string;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export type ReadingSprint = ReadingSprintDoc & { id: string };
+
+// ============================================================
+// ACCOUNTABILITY PARTNER & SESSION CHECK-OUTS
+// ============================================================
+export interface AccountabilityLogDoc {
+  user_id: string;
+  kind: "session_checkout" | "coach_checkin";
+  date_ymd: string;
+  book_id?: string | null;
+  book_title?: string;
+  slot_id?: string | null;
+  sprint_id?: string | null;
+  minutes_read?: number;
+  pages_read?: number;
+  page_start?: number;
+  page_end?: number;
+  takeaway?: string;
+  action_item?: string;
+  mood_or_obstacle?: string;
+  coach_reply?: string;
+  created_at: Timestamp;
+}
+
+export type AccountabilityLog = AccountabilityLogDoc & { id: string };
+
+export interface CoachMessage {
+  role: "user" | "coach";
+  content: string;
+  created_at_ms: number;
+}
+
+export interface AccountabilityThreadDoc {
+  user_id: string;
+  active_commitment?: string;
+  PreferredCheckInTime?: string; // e.g. "19:00"
+  messages: CoachMessage[];
+  updated_at: Timestamp;
+}
+
+// ============================================================
+// ACQUISITION WISHLIST (MISSING IMPORTANT BOOKS)
+// ============================================================
+export interface BookWishlistDoc {
+  user_id: string;
+  title: string;
+  authors: string[];
+  why_needed: string;
+  source: "prescriber" | "balanced_plan" | "manual";
+  prescription_id?: string | null;
+  suggested_room?: Room;
+  suggested_domain?: LifeDomain;
+  priority: "urgent" | "high" | "normal";
+  status: "wanted" | "acquired";
+  acquired_book_id?: string | null;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
+export type BookWishlistItem = BookWishlistDoc & { id: string };

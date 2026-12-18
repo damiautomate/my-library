@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  increment,
   onSnapshot,
   query,
   serverTimestamp,
@@ -14,7 +15,13 @@ import {
   where,
 } from "firebase/firestore";
 import { db } from "./firebase/client";
-import type { Highlight, ReadingProgressDoc, ReadingStatus } from "./types";
+import type {
+  Highlight,
+  ReadingProgressDoc,
+  ReadingStatus,
+  StudioBookmark,
+  StudioPageAnnotation,
+} from "./types";
 
 const COL = "reading_progress";
 
@@ -88,6 +95,15 @@ export interface SavePayload {
    * to restore the audio element to the precise pause point on next mount. */
   current_voice_segment_index?: number;
   current_voice_seconds?: number;
+  /** Unified Studio Neural cursor & study extensions */
+  current_sentence?: number;
+  current_word?: number | null;
+  preferred_voice?: string;
+  studied_chapters?: string[];
+  bookmarks?: StudioBookmark[];
+  ink_annotations?: Record<string, StudioPageAnnotation[]>;
+  /** Incremental minutes actively spent in this session delta. */
+  minutes_delta?: number;
 }
 
 /**
@@ -120,6 +136,8 @@ export async function saveProgress(
     { merge: true },
   ).catch((e) => console.warn("[progress] reading_days update failed", e));
 
+  const { minutes_delta, ...restPayload } = payload;
+
   if (!existing.exists()) {
     await setDoc(ref, {
       user_id: userId,
@@ -127,7 +145,9 @@ export async function saveProgress(
       status: "currently_reading" satisfies ReadingStatus,
       started_at: serverTimestamp(),
       last_read_at: serverTimestamp(),
-      ...payload,
+      max_page_reached: restPayload.current_page ?? 1,
+      total_minutes_spent: minutes_delta && minutes_delta > 0 ? minutes_delta : 0,
+      ...restPayload,
     });
     return;
   }
@@ -135,14 +155,23 @@ export async function saveProgress(
   // Merge — preserve user-set status (paused, finished, etc.) unless they
   // haven't started yet.
   const data = existing.data() as ReadingProgressDoc;
-  const next: Partial<ReadingProgressDoc> = {
-    ...payload,
-    last_read_at: serverTimestamp() as unknown as ReadingProgressDoc["last_read_at"],
+  const next: Record<string, unknown> = {
+    ...restPayload,
+    last_read_at: serverTimestamp(),
   };
+  if (
+    typeof restPayload.current_page === "number" &&
+    restPayload.current_page > (data.max_page_reached ?? data.current_page ?? 0)
+  ) {
+    next.max_page_reached = restPayload.current_page;
+  }
+  if (minutes_delta && minutes_delta > 0) {
+    next.total_minutes_spent = increment(minutes_delta);
+  }
   if (data.status === "want_to_read") {
     next.status = "currently_reading";
     if (!data.started_at) {
-      next.started_at = serverTimestamp() as unknown as ReadingProgressDoc["started_at"];
+      next.started_at = serverTimestamp();
     }
   }
   await setDoc(ref, next, { merge: true });

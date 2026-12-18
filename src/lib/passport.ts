@@ -144,6 +144,34 @@ export function computeStats(
 
   for (const p of progressDocs) {
     if (p.status === "currently_reading") currentlyReading += 1;
+    const b = books.get(p.book_id);
+
+    // Live pages & hours read across BOTH in-progress and finished books!
+    const pagesInBook =
+      p.status === "finished"
+        ? (b?.page_count ?? p.max_page_reached ?? p.current_page ?? 0)
+        : Math.max(0, (p.max_page_reached ?? p.current_page ?? 1) - 1);
+    totalPagesRead += pagesInBook;
+
+    if (typeof p.total_minutes_spent === "number" && p.total_minutes_spent > 0) {
+      totalHoursRead += p.total_minutes_spent / 60;
+    } else if (p.status === "finished" && b?.estimated_reading_time_hours) {
+      totalHoursRead += b.estimated_reading_time_hours;
+    } else if (pagesInBook > 0) {
+      // ~35 pages/hour realistic deep-reading fallback estimate when timer wasn't active
+      totalHoursRead += pagesInBook / 35;
+    }
+
+    // Also count active + finished rooms/domains for real reading-diet balance!
+    if (b && (p.status === "finished" || pagesInBook >= 3)) {
+      const weight = p.status === "finished" ? 1 : 1;
+      for (const r of b.rooms ?? []) roomCounts[r] = (roomCounts[r] ?? 0) + weight;
+      for (const d of b.life_domains ?? [])
+        domainCounts[d] = (domainCounts[d] ?? 0) + weight;
+      for (const s of b.life_stages ?? [])
+        stageCounts[s] = (stageCounts[s] ?? 0) + weight;
+    }
+
     if (p.status !== "finished") continue;
 
     totalFinished += 1;
@@ -153,17 +181,8 @@ export function computeStats(
       finishedThisYear += 1;
     }
 
-    const b = books.get(p.book_id);
     if (!b) continue;
 
-    if (b.page_count) totalPagesRead += b.page_count;
-    if (b.estimated_reading_time_hours) totalHoursRead += b.estimated_reading_time_hours;
-
-    for (const r of b.rooms ?? []) roomCounts[r] = (roomCounts[r] ?? 0) + 1;
-    for (const d of b.life_domains ?? [])
-      domainCounts[d] = (domainCounts[d] ?? 0) + 1;
-    for (const s of b.life_stages ?? [])
-      stageCounts[s] = (stageCounts[s] ?? 0) + 1;
     for (const a of b.authors ?? [])
       authorCounts[a] = (authorCounts[a] ?? 0) + 1;
 

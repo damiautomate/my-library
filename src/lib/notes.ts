@@ -14,6 +14,7 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase/client";
 import { chapterForPage } from "./chapters";
+import type { LifeDomain } from "./taxonomy";
 import type {
   EpubChapterMapping,
   Note,
@@ -183,8 +184,11 @@ export interface NewNote {
   quote?: string;
   color?: string | null;
   starred?: boolean;
-  /** For exercises: initial checkbox state. */
+  /** For exercises & actions: initial checkbox state. */
   done?: boolean | null;
+  underline?: boolean;
+  due_date?: string | null;
+  life_domain?: LifeDomain | null;
   anchor: NoteAnchor;
 }
 
@@ -194,8 +198,8 @@ export async function createNote(
   bookId: string,
   input: NewNote,
 ): Promise<string> {
-  const isExercise = input.type === "exercise";
-  const ref = await addDoc(collection(db, COL), {
+  const isActionable = input.type === "exercise" || input.type === "action";
+  const payload: Record<string, unknown> = {
     user_id: userId,
     book_id: bookId,
     user_book: userBook(userId, bookId),
@@ -203,15 +207,17 @@ export async function createNote(
     color: input.color ?? null,
     quote: input.quote ?? "",
     body: input.body ?? "",
-    done: input.done ?? (isExercise ? false : null),
+    done: input.done ?? (isActionable ? false : null),
     starred: input.starred ?? false,
     anchor: input.anchor,
-    // Date.now() keeps new notes after existing ones within a chapter until the
-    // member reorders. Distinct from created_at (which uses a server stamp).
     order: Date.now(),
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
-  });
+  };
+  if (input.underline !== undefined) payload.underline = input.underline;
+  if (input.due_date !== undefined) payload.due_date = input.due_date;
+  if (input.life_domain !== undefined) payload.life_domain = input.life_domain;
+  const ref = await addDoc(collection(db, COL), payload);
   return ref.id;
 }
 
@@ -269,6 +275,18 @@ export function watchBookNotes(
 ): Unsubscribe {
   return onSnapshot(
     query(collection(db, COL), where("user_book", "==", userBook(userId, bookId))),
+    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as NoteDoc) }))),
+  );
+}
+
+/** Live subscription to ALL notes across a member's entire library (used by
+ *  the Action & Exercise Implementation Board and Daily Spaced-Repetition Digest). */
+export function watchAllUserNotes(
+  userId: string,
+  cb: (notes: Note[]) => void,
+): Unsubscribe {
+  return onSnapshot(
+    query(collection(db, COL), where("user_id", "==", userId)),
     (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as NoteDoc) }))),
   );
 }

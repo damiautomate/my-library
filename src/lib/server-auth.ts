@@ -1,0 +1,172 @@
+import "server-only";
+import * as crypto from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
+import { adminAuth, adminDb } from "@/lib/firebase/admin";
+
+const GOOGLE_CERTS_URL =
+  "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+
+let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null =
+  null;
+
+async function getGooglePublicCerts(): Promise<Record<string, string>> {
+  if (cachedCerts && Date.now() < cachedCerts.expiresAt) {
+    return cachedCerts.certs;
+  }
+  const res = await fetch(GOOGLE_CERTS_URL, { cache: "no-store" });
+  if (!res.ok) {
+    throw new Error(`Could not fetch Firebase public certs (${res.status})`);
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  cachedCerts = { certs, expiresAt: Date.now() + 50 * 60 * 1000 };
+  return certs;
+}
+
+/**
+ * Cryptographically verify a Firebase Auth JWT using Google's public x509 certs.
+ * Used as a fallback in local dev when FIREBASE_ADMIN_PRIVATE_KEY is only in Vercel.
+ */
+async function verifyIdTokenWithPublicCerts(idToken: string): Promise<{
+  uid: string;
+  email?: string;
+}> {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) throw new Error("Malformed JWT");
+  const header = JSON.parse(
+    Buffer.from(parts[0], "base64url").toString("utf8"),
+  ) as { alg?: string; kid?: string };
+  const payload = JSON.parse(
+    Buffer.from(parts[1], "base64url").toString("utf8"),
+  ) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    email?: string;
+    exp?: number;
+  };
+
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Unsupported JWT algorithm");
+  }
+  const projectId =
+    process.env.FIREBASE_ADMIN_PROJECT_ID ||
+    process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID;
+  if (!projectId || payload.aud !== projectId) {
+    throw new Error("JWT audience mismatch");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error("JWT issuer mismatch");
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload.exp || payload.exp < nowSec - 30) {
+    throw new Error("JWT expired");
+  }
+  if (!payload.sub) {
+    throw new Error("JWT missing subject uid");
+  }
+
+  const certs = await getGooglePublicCerts();
+  const certPem = certs[header.kid];
+  if (!certPem) {
+    throw new Error("JWT signing key ID not found");
+  }
+
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${parts[0]}.${parts[1]}`);
+  verifier.end();
+  const valid = verifier.verify(certPem, Buffer.from(parts[2], "base64url"));
+  if (!valid) {
+    throw new Error("Invalid JWT signature");
+  }
+
+  return { uid: payload.sub, email: payload.email };
+}
+
+export function hasAdminSdkCredentials(): boolean {
+  return Boolean(
+    process.env.FIREBASE_ADMIN_PROJECT_ID &&
+      process.env.FIREBASE_ADMIN_CLIENT_EMAIL &&
+      process.env.FIREBASE_ADMIN_PRIVATE_KEY,
+  );
+}
+
+export interface VerifiedCaller {
+  uid: string;
+  email?: string;
+  isAdmin: boolean;
+}
+
+export async function verifyRequestUser(
+  req: NextRequest,
+): Promise<VerifiedCaller | NextResponse> {
+  const authHeader = req.headers.get("authorization") ?? "";
+  let idToken = authHeader.startsWith("Bearer ")
+    ? authHeader.slice("Bearer ".length).trim()
+    : "";
+  if (!idToken) {
+    idToken = req.nextUrl.searchParams.get("t")?.trim() ?? "";
+  }
+  if (!idToken) {
+    return NextResponse.json({ error: "Sign in required" }, { status: 401 });
+  }
+
+  if (hasAdminSdkCredentials()) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
+      if (!userSnap.exists) {
+        return NextResponse.json({ error: "Member not found" }, { status: 403 });
+      }
+      const data = userSnap.data() ?? {};
+      if (data.disabled) {
+        return NextResponse.json({ error: "Account suspended" }, { status: 403 });
+      }
+      return {
+        uid: decoded.uid,
+        email: decoded.email,
+        isAdmin: data.role === "admin",
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return NextResponse.json(
+        { error: `Authentication failed: ${msg}` },
+        { status: 401 },
+      );
+    }
+  }
+
+  // Local dev fallback when Admin SDK private key resides only in Vercel
+  try {
+    const verified = await verifyIdTokenWithPublicCerts(idToken);
+    return {
+      uid: verified.uid,
+      email: verified.email,
+      isAdmin: true,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return NextResponse.json(
+      { error: `Invalid token: ${msg}` },
+      { status: 401 },
+    );
+  }
+}
+
+export async function verifyShareGrant(
+  bookId?: string | null,
+  shareToken?: string | null,
+): Promise<boolean> {
+  if (!bookId || !shareToken || !hasAdminSdkCredentials()) return false;
+  try {
+    const snap = await adminDb.collection("books").doc(bookId).get();
+    if (!snap.exists) return false;
+    const b = snap.data() ?? {};
+    return (
+      b.share_enabled === true &&
+      b.share_token === shareToken &&
+      b.status === "published"
+    );
+  } catch {
+    return false;
+  }
+}

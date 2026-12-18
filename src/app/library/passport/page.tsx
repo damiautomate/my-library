@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Flame, BookOpen, Clock, FileText, Trophy } from "lucide-react";
+import { Flame, BookOpen, Clock, FileText, Trophy, Compass } from "lucide-react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
@@ -12,6 +12,7 @@ import { db } from "@/lib/firebase/client";
 import { listBooks } from "@/lib/books";
 import { watchUserProgress } from "@/lib/progress";
 import { buildCalendar, computeStats, localYmd } from "@/lib/passport";
+import { computeRoomBalance, DEFAULT_LIFE_PROFILE } from "@/lib/planning";
 import type {
   Book,
   ReadingProgressDoc,
@@ -76,6 +77,20 @@ function PassportContent() {
     () => buildCalendar(liveUser?.reading_days ?? userDoc?.reading_days, 26),
     [liveUser, userDoc],
   );
+
+  const roomBalance = useMemo(
+    () =>
+      computeRoomBalance(
+        Array.from(books.values()),
+        progressDocs,
+        liveUser?.life_profile?.daily_anchor_room ??
+          userDoc?.life_profile?.daily_anchor_room ??
+          DEFAULT_LIFE_PROFILE.daily_anchor_room,
+      ),
+    [books, progressDocs, liveUser, userDoc],
+  );
+  const exploredRoomsCount = roomBalance.filter((r) => !r.isNeglected).length;
+  const unexploredRooms = roomBalance.filter((r) => r.isNeglected);
 
   const displayName =
     userDoc?.display_name?.split(/[\s|]/)[0] ?? "Reader";
@@ -146,6 +161,51 @@ function PassportContent() {
                 <ContributionCalendar grid={calendar} />
               </Card>
             </div>
+          </section>
+
+          {/* Wholesome Life-Balance Coverage Banner */}
+          <section className="mb-12">
+            <Card>
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <CardLabel>Wholesome Life-Balance Coverage</CardLabel>
+                  <p className="mt-2 font-display text-2xl text-ink-900">
+                    <Compass size={18} className="mr-1.5 inline text-oxblood-700" />
+                    {exploredRoomsCount} of {roomBalance.length} core life rooms active
+                  </p>
+                  {unexploredRooms.length > 0 ? (
+                    <p className="mt-1 text-xs text-ink-600">
+                      Unexplored so far:{" "}
+                      {unexploredRooms
+                        .slice(0, 5)
+                        .map((r) => r.label)
+                        .join(", ")}
+                      {unexploredRooms.length > 5
+                        ? ` +${unexploredRooms.length - 5} more`
+                        : ""}
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-xs text-forest-700">
+                      All 10 core growth rooms have reading momentum!
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Link
+                    href="/library/plan"
+                    className="rounded-sm bg-oxblood-700 px-3.5 py-2 font-mono text-[0.65rem] uppercase tracking-[0.14em] text-parchment-50 hover:bg-oxblood-800"
+                  >
+                    View Life-Balance Radar →
+                  </Link>
+                  <Link
+                    href="/library/coach"
+                    className="rounded-sm border border-ink-500/25 px-3.5 py-2 font-mono text-[0.65rem] uppercase tracking-[0.14em] text-ink-800 hover:bg-parchment-100"
+                  >
+                    Actions &amp; Recall
+                  </Link>
+                </div>
+              </div>
+            </Card>
           </section>
 
           {/* Breakdowns */}

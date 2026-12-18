@@ -8,29 +8,60 @@ import {
   Library,
   LogOut,
   Menu,
+  Monitor,
+  Moon,
   Search as SearchIcon,
   Settings,
+  Sun,
   User as UserIcon,
   X as XIcon,
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { signOutUser } from "@/lib/firebase/auth";
+import { CommandPalette } from "./CommandPalette";
 
 const NAV_LINKS = [
   { href: "/library", label: "Library" },
+  { href: "/library/prescriber", label: "Prescriber" },
+  { href: "/library/plan", label: "Plan & Sprints" },
+  { href: "/library/coach", label: "Coach" },
   { href: "/library/browse", label: "Browse" },
   { href: "/library/shelf", label: "My Shelf" },
   { href: "/library/passport", label: "Passport" },
 ];
+
+type SchemeMode = "system" | "light" | "dark";
 
 export function Header() {
   const { firebaseUser, userDoc, isAdmin } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const [open, setOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [scheme, setScheme] = useState<SchemeMode>("system");
   // Portal target only exists in the browser; gate on mount to stay SSR-safe.
   const [mounted, setMounted] = useState(false);
-  useEffect(() => setMounted(true), []);
+
+  useEffect(() => {
+    setMounted(true);
+    try {
+      const saved = localStorage.getItem("color-scheme");
+      if (saved === "light" || saved === "dark") setScheme(saved);
+    } catch {}
+  }, []);
+
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    if (!firebaseUser) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [firebaseUser]);
 
   // Close drawer on route change
   useEffect(() => {
@@ -47,17 +78,36 @@ export function Header() {
     };
   }, [open]);
 
+  function cycleScheme() {
+    const next: SchemeMode =
+      scheme === "system" ? "dark" : scheme === "dark" ? "light" : "system";
+    setScheme(next);
+    try {
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (next === "system") {
+        localStorage.removeItem("color-scheme");
+        if (meta) meta.setAttribute("content", "light dark");
+      } else {
+        localStorage.setItem("color-scheme", next);
+        if (meta) meta.setAttribute("content", next);
+      }
+    } catch {}
+  }
+
   async function handleSignOut() {
     await signOutUser();
     router.push("/");
   }
 
+  const displayNameShort =
+    userDoc?.display_name?.split(/[\s|]/)[0] ?? "Reader";
+
   return (
-    <header className="border-b ml-hairline bg-parchment-50/70 backdrop-blur-sm">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-5 py-4 md:px-6">
+    <header className="border-b ml-hairline bg-parchment-50/80 backdrop-blur-sm">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3.5 md:px-6">
         <Link
           href={firebaseUser ? "/library" : "/"}
-          className="group flex items-center gap-2.5"
+          className="group flex items-center gap-2.5 flex-shrink-0"
         >
           <span className="rounded-full border ml-hairline bg-parchment-100 p-1.5 transition-colors group-hover:bg-parchment-200">
             <Library size={16} className="text-oxblood-700" />
@@ -68,43 +118,76 @@ export function Header() {
         </Link>
 
         {/* Desktop nav */}
-        <nav className="hidden items-center gap-1 text-sm lg:flex">
+        <nav className="hidden items-center gap-0.5 text-sm lg:flex">
           {firebaseUser ? (
             <>
-              {NAV_LINKS.map((l) => (
-                <Link
-                  key={l.href}
-                  href={l.href}
-                  className={
-                    "px-3 py-1.5 transition-colors " +
-                    (pathname === l.href
-                      ? "text-ink-900"
-                      : "text-ink-700 hover:text-ink-900")
-                  }
-                >
-                  {l.label}
-                </Link>
-              ))}
-              <Link
-                href="/library/search"
-                className="rounded-sm p-1.5 text-ink-700 hover:bg-parchment-100 hover:text-ink-900"
-                aria-label="Search"
+              {NAV_LINKS.map((l) => {
+                const active =
+                  l.href === "/library"
+                    ? pathname === "/library"
+                    : pathname?.startsWith(l.href);
+                return (
+                  <Link
+                    key={l.href}
+                    href={l.href}
+                    className={
+                      "rounded-sm px-2.5 py-1.5 transition-colors " +
+                      (active
+                        ? "bg-parchment-100 font-medium text-oxblood-700"
+                        : "text-ink-700 hover:bg-parchment-100/70 hover:text-ink-900")
+                    }
+                  >
+                    {l.label}
+                  </Link>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
+                className="ml-1 inline-flex items-center gap-1.5 rounded-sm border ml-hairline bg-parchment-100/70 px-2 py-1 text-xs text-ink-600 hover:bg-parchment-200 hover:text-ink-900"
+                title="Quick Jump (Ctrl+K)"
+                aria-label="Quick Jump"
               >
-                <SearchIcon size={14} />
-              </Link>
+                <SearchIcon size={12} />
+                <span className="hidden xl:inline font-mono text-[0.6rem]">⌘K</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={cycleScheme}
+                className="rounded-sm p-1.5 text-ink-600 hover:bg-parchment-100 hover:text-ink-900"
+                title={`Theme: ${scheme} (click to cycle)`}
+                aria-label={`Color theme: ${scheme}`}
+              >
+                {scheme === "dark" ? (
+                  <Moon size={14} />
+                ) : scheme === "light" ? (
+                  <Sun size={14} />
+                ) : (
+                  <Monitor size={14} />
+                )}
+              </button>
+
               {isAdmin && (
                 <Link
                   href="/admin"
-                  className="flex items-center gap-1.5 px-3 py-1.5 text-ink-700 hover:text-ink-900"
+                  className={
+                    "flex items-center gap-1 rounded-sm px-2.5 py-1.5 transition-colors " +
+                    (pathname?.startsWith("/admin")
+                      ? "bg-parchment-100 text-oxblood-700"
+                      : "text-ink-700 hover:text-ink-900")
+                  }
                 >
                   <Settings size={14} />
                   Admin
                 </Link>
               )}
-              <div className="mx-2 h-5 w-px bg-ink-500/20" />
-              <div className="flex items-center gap-2 px-2 py-1.5 font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-600">
+
+              <div className="mx-1.5 h-5 w-px bg-ink-500/20" />
+              <div className="hidden items-center gap-1.5 px-1.5 py-1.5 font-mono text-[0.62rem] uppercase tracking-[0.14em] text-ink-600 xl:flex">
                 <UserIcon size={12} />
-                {userDoc?.display_name?.split(/[\s|]/)[0] ?? "Reader"}
+                {displayNameShort}
               </div>
               <button
                 onClick={handleSignOut}
@@ -124,17 +207,32 @@ export function Header() {
           )}
         </nav>
 
-        {/* Mobile: just a search + hamburger */}
+        {/* Mobile: Quick Jump + Theme + Hamburger */}
         <div className="flex items-center gap-1 lg:hidden">
           {firebaseUser ? (
             <>
-              <Link
-                href="/library/search"
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
                 className="rounded-sm p-2 text-ink-700 hover:bg-parchment-100"
-                aria-label="Search"
+                aria-label="Quick Jump"
               >
                 <SearchIcon size={16} />
-              </Link>
+              </button>
+              <button
+                type="button"
+                onClick={cycleScheme}
+                className="rounded-sm p-2 text-ink-700 hover:bg-parchment-100"
+                aria-label={`Color theme: ${scheme}`}
+              >
+                {scheme === "dark" ? (
+                  <Moon size={16} />
+                ) : scheme === "light" ? (
+                  <Sun size={16} />
+                ) : (
+                  <Monitor size={16} />
+                )}
+              </button>
               <button
                 type="button"
                 onClick={() => setOpen(true)}
@@ -155,10 +253,12 @@ export function Header() {
         </div>
       </div>
 
-      {/* Mobile drawer — rendered through a portal to document.body so its
-       * fixed positioning is relative to the viewport and can never be
-       * trapped by the header's backdrop-blur (which establishes a
-       * containing block for fixed descendants on Chrome). */}
+      {/* Global Command Palette */}
+      {firebaseUser && (
+        <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      )}
+
+      {/* Mobile drawer */}
       {mounted &&
         open &&
         firebaseUser &&
@@ -176,7 +276,7 @@ export function Header() {
               <div className="flex items-center justify-between border-b ml-hairline px-5 py-4">
                 <div className="flex items-center gap-2 font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-600">
                   <UserIcon size={12} />
-                  {userDoc?.display_name?.split(/[\s|]/)[0] ?? "Reader"}
+                  {displayNameShort}
                 </div>
                 <button
                   type="button"
@@ -189,20 +289,32 @@ export function Header() {
               </div>
 
               <nav className="flex flex-1 flex-col">
-                {NAV_LINKS.map((l) => (
-                  <Link
-                    key={l.href}
-                    href={l.href}
-                    className={
-                      "border-b ml-hairline px-5 py-3 font-display text-lg transition-colors " +
-                      (pathname === l.href
-                        ? "bg-parchment-100 text-oxblood-700"
-                        : "text-ink-800 hover:bg-parchment-100")
-                    }
-                  >
-                    {l.label}
-                  </Link>
-                ))}
+                {NAV_LINKS.map((l) => {
+                  const active =
+                    l.href === "/library"
+                      ? pathname === "/library"
+                      : pathname?.startsWith(l.href);
+                  return (
+                    <Link
+                      key={l.href}
+                      href={l.href}
+                      className={
+                        "border-b ml-hairline px-5 py-3 font-display text-lg transition-colors " +
+                        (active
+                          ? "bg-parchment-100 text-oxblood-700"
+                          : "text-ink-800 hover:bg-parchment-100")
+                      }
+                    >
+                      {l.label}
+                    </Link>
+                  );
+                })}
+                <Link
+                  href="/library/search"
+                  className="border-b ml-hairline px-5 py-3 font-display text-lg text-ink-800 hover:bg-parchment-100"
+                >
+                  Full Catalogue Search
+                </Link>
                 {isAdmin && (
                   <Link
                     href="/admin"

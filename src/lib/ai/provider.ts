@@ -209,6 +209,7 @@ async function callOpenAi(
   system: string,
   user: string,
   maxTokens: number,
+  jsonMode = true,
 ): Promise<string> {
   const headers = { Authorization: `Bearer ${keyFor("openai")}` };
   const messages = [
@@ -229,7 +230,7 @@ async function callOpenAi(
     model,
     messages,
     max_tokens: maxTokens,
-    response_format: { type: "json_object" },
+    ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
   };
 
   let res = await postWithRetry(OPENAI_URL, headers, body, "openai");
@@ -244,7 +245,7 @@ async function callOpenAi(
       body = { model, messages };
       if (wantsCompletionTokens) body.max_completion_tokens = maxTokens;
       else body.max_tokens = maxTokens;
-      if (!rejectsJsonMode) body.response_format = { type: "json_object" };
+      if (jsonMode && !rejectsJsonMode) body.response_format = { type: "json_object" };
 
       console.warn(
         `[openai] retrying ${model} with adjusted parameters: ${errText.slice(0, 160)}`,
@@ -281,6 +282,8 @@ export async function complete(opts: {
   tier: ModelTier;
   /** Pass a pre-read settings object to avoid a second Firestore read. */
   settings?: AiSettings;
+  /** Defaults to true (JSON object output). Set false for conversational Markdown replies. */
+  jsonMode?: boolean;
 }): Promise<string> {
   const settings = opts.settings ?? (await getAiSettings());
   const { provider } = settings;
@@ -295,6 +298,12 @@ export async function complete(opts: {
         : settings.anthropicSmartModel;
 
   return provider === "openai"
-    ? callOpenAi(model, opts.system, opts.user, opts.maxTokens)
+    ? callOpenAi(
+        model,
+        opts.system,
+        opts.user,
+        opts.maxTokens,
+        opts.jsonMode ?? true,
+      )
     : callAnthropic(model, opts.system, opts.user, opts.maxTokens);
 }

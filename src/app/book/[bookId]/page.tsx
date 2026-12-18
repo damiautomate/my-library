@@ -16,6 +16,9 @@ import {
   CheckCircle2,
   Mic,
   NotebookPen,
+  CalendarClock,
+  CloudDownload,
+  CloudOff,
   X as XIcon,
   Star,
 } from "lucide-react";
@@ -37,6 +40,11 @@ import {
   removeHighlight,
 } from "@/lib/progress";
 import { downloadUrl, proxyFileUrl } from "@/lib/cloudinary";
+import {
+  isBookSavedOffline,
+  removeOfflineBook,
+  saveBookForOffline,
+} from "@/lib/offline-cache";
 import {
   LIFE_DOMAINS,
   LIFE_STAGES,
@@ -72,6 +80,15 @@ function BookDetailContent() {
   const [book, setBook] = useState<Book | null | undefined>(undefined);
   const [progress, setProgress] = useState<ReadingProgressDoc | null>(null);
   const [showFinish, setShowFinish] = useState(false);
+  const [savedOffline, setSavedOffline] = useState(false);
+  const [savingOffline, setSavingOffline] = useState(false);
+
+  useEffect(() => {
+    if (!book) return;
+    const kind = book.pdf_url ? "pdf" : book.epub_url ? "epub" : null;
+    if (!kind) return;
+    isBookSavedOffline(book.id, kind).then(setSavedOffline).catch(() => {});
+  }, [book]);
 
   useEffect(() => {
     if (!bookId) return;
@@ -108,8 +125,42 @@ function BookDetailContent() {
   if (book === null) return notFound();
 
   const hasReadable = !!(book.pdf_url || book.epub_url);
-  const hasVoice = !!(book.voice_segments && book.voice_segments.length > 0);
+  const hasVoice = !!(
+    book.pdf_url ||
+    (book.voice_segments && book.voice_segments.length > 0)
+  );
   const hasAudio = !!book.audio_summary_url;
+  const offlineKind: "pdf" | "epub" | null = book.pdf_url
+    ? "pdf"
+    : book.epub_url
+      ? "epub"
+      : null;
+
+  async function toggleOfflineSave() {
+    if (!book || !offlineKind || savingOffline) return;
+    setSavingOffline(true);
+    try {
+      if (savedOffline) {
+        await removeOfflineBook(book.id, offlineKind);
+        setSavedOffline(false);
+      } else {
+        const proxyUrl = await proxyFileUrl(book.id, offlineKind);
+        await saveBookForOffline({
+          bookId: book.id,
+          kind: offlineKind,
+          url: proxyUrl,
+          title: book.title,
+          authors: book.authors ?? [],
+          coverUrl: book.cover_url,
+        });
+        setSavedOffline(true);
+      }
+    } catch (err) {
+      console.error("[offline] save failed", err);
+    } finally {
+      setSavingOffline(false);
+    }
+  }
 
   return (
     <main className="mx-auto max-w-5xl px-4 pb-20 pt-8 sm:px-6 sm:pb-24 sm:pt-12">
@@ -214,10 +265,12 @@ function BookDetailContent() {
               </Link>
             )}
             {hasVoice && (
-              <Link href={`/book/${book.id}/read?mode=voice`}>
+              <Link
+                href={`/book/${book.id}/read?mode=${book.pdf_url ? "pdf&voice=1" : "voice"}`}
+              >
                 <Button variant="outline">
                   <Mic size={14} />
-                  Listen
+                  Listen (Neural Voice)
                 </Button>
               </Link>
             )}
@@ -235,6 +288,31 @@ function BookDetailContent() {
                 Notebook
               </Button>
             </Link>
+            <Link href={`/library/plan?bookId=${book.id}`}>
+              <Button variant="outline">
+                <CalendarClock size={14} />
+                Schedule / Sprint
+              </Button>
+            </Link>
+            {offlineKind && (
+              <Button
+                variant="outline"
+                onClick={toggleOfflineSave}
+                disabled={savingOffline}
+              >
+                {savedOffline ? (
+                  <>
+                    <CloudOff size={14} />
+                    Saved Offline ✓
+                  </>
+                ) : (
+                  <>
+                    <CloudDownload size={14} />
+                    {savingOffline ? "Saving…" : "Save Offline"}
+                  </>
+                )}
+              </Button>
+            )}
             {book.pdf_url && (
               <DownloadLink bookId={book.id} kind="pdf" label="PDF" />
             )}

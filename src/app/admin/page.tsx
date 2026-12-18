@@ -10,6 +10,7 @@ import {
   Plus,
   Layers,
   Sparkles,
+  Laptop,
 } from "lucide-react";
 import { collection, getCountFromServer, query, where } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
@@ -115,6 +116,12 @@ function AdminDashboard() {
           icon={<Sparkles size={18} />}
           title="AI provider"
           body="Switch the AI features between Claude and OpenAI, and set which models each uses."
+        />
+        <QuickLink
+          href="/admin/sync"
+          icon={<Laptop size={18} />}
+          title="Desktop sync"
+          body="Pair Windows Chapter Reader Studio for offline Piper/Kokoro reading + automatic AI Fill on sync."
         />
       </section>
     </main>

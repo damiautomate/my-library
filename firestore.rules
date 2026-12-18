@@ -1,64 +1,991 @@
 rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - uid: string (optional/immutable, == userId, <= 128 chars)
+//   - email: string (optional, <= 320 chars)
+//   - display_name: string (optional, <= 200 chars)
+//   - photo_url: string | null (optional, <= 2048 chars)
+//   - role: "admin" | "member" (immutable for non-admins)
+//   - invited_by: string | null (optional, immutable for non-admins, <= 320 chars)
+//   - joined_at: timestamp | null (optional, immutable for non-admins)
+//   - last_active_at: timestamp | null (optional)
+//   - reading_days: list<string> (optional, <= 5000 entries)
+//   - disabled: bool (optional, immutable for non-admins)
+//   - life_profile: map | null (optional, personal growth & Studio preferences)
+//   - updated_at: timestamp | null (optional)
+//
+// Collection: invitations
+// Document ID: {inviteId}
+// Fields (admin-only from client; /api/users/onboard uses Admin SDK):
+//   - email: string (required, 3..320 chars)
+//   - invited_by: string (optional, <= 320 chars)
+//   - role: "admin" | "member" (required)
+//   - status: "pending" | "accepted" | "revoked" (required)
+//   - created_at: timestamp | null (optional)
+//   - accepted_at: timestamp | null (optional)
+//   - expires_at: timestamp | null (optional)
+//
+// Collection: books
+// Document ID: {bookId}
+// Fields (members read published books; admins read/write all):
+//   - title: string (required, 1..500 chars)
+//   - status: "draft" | "published" | "archived" (required)
+//   - authors, rooms, life_domains, life_stages, reading_modes,
+//     cultural_contexts, outcomes, fields, pairs_with, parent_books,
+//     child_books: list (bounded)
+//   - subtitle, description, why_this_book, language, reader_level,
+//     cover_url, pdf_url, epub_url, audio_summary_url, voice_segments,
+//     epub_chapter_map, share_enabled, share_token, desktop_doc_id,
+//     desktop_file_sig, course_tag, smart_outline, preferred_studio_voice,
+//     added_by, added_at, updated_at: optional typed & bounded metadata
+//
+// Collection: reading_progress
+// Document ID: {progressId} ("${userId}_${bookId}")
+// Fields (owner read/write by ID prefix & user_id; admin read):
+//   - user_id: string (optional on partial merge, if present == request.auth.uid, immutable)
+//   - book_id: string (optional on partial merge, <= 200 chars)
+//   - status: "want_to_read" | "currently_reading" | "finished" | "paused" | "abandoned"
+//   - current_page, current_percent, current_cfi, current_audio_seconds,
+//     current_voice_segment_index, current_voice_seconds, current_sentence,
+//     current_word, max_page_reached, total_minutes_spent: optional numbers/strings
+//   - studied_chapters, bookmarks, highlights: optional bounded lists
+//   - ink_annotations: optional bounded map
+//   - preferred_voice, notes, rating, started_at, last_read_at, finished_at: optional
+//
+// Collection: book_notes
+// Document ID: {noteId}
+// Fields (owner CRUD where user_id == request.auth.uid, immutable user_id; admin read):
+//   - user_id: string (required, == request.auth.uid, immutable)
+//   - book_id: string (required, 1..200 chars, immutable)
+//   - user_book: string (optional, == "${user_id}_${book_id}")
+//   - type: NoteType enum
+//   - color: string | null (optional, <= 40 chars)
+//   - quote: string (optional, <= 50000 chars)
+//   - body: string (optional, <= 100000 chars)
+//   - done: bool | null, starred: bool, underline: bool | null
+//   - anchor: map | null, order: number
+//   - due_date: string | null, life_domain: string | null
+//   - last_recalled_ms: number | null, recall_count: number | null
+//   - created_at, updated_at: timestamp | null
+//
+// Collection: prescriptions
+// Document ID: {prescriptionId}
+// Fields (owner CRUD where user_id == request.auth.uid, immutable user_id):
+//   - user_id: string (required, == request.auth.uid, immutable)
+//   - title, challenge_category, status, messages, diagnosis, items,
+//     total_course_length, signs_of_progress, follow_up_note,
+//     created_at, updated_at
+//
+// Collection: reading_timetable
+// Document ID: {slotId}
+// Fields (owner CRUD where user_id == request.auth.uid, immutable user_id):
+//   - user_id: string (required, == request.auth.uid, immutable)
+//   - label, stream, room, book_id, book_title, days_of_week, start_time,
+//     duration_minutes, target_pages, reminder_channels, active,
+//     created_at, updated_at
+//
+// Collection: reading_sprints
+// Document ID: {sprintId}
+// Fields (owner CRUD where user_id == request.auth.uid, immutable user_id):
+//   - user_id: string (required, == request.auth.uid, immutable)
+//   - title, goal_summary, source, prescription_id, room, book_ids,
+//     books_meta, start_date, end_date, status, blocks, recurrence_note,
+//     created_at, updated_at
+//
+// Collection: accountability_logs
+// Document ID: {logId}
+// Fields (owner CRUD where user_id == request.auth.uid, immutable user_id):
+//   - user_id: string (required, == request.auth.uid, immutable)
+//   - kind, date_ymd, book_id, book_title, slot_id, sprint_id, minutes_read,
+//     pages_read, page_start, page_end, takeaway, action_item,
+//     mood_or_obstacle, coach_reply, created_at, updated_at
+//
+// Collection: accountability_threads
+// Document ID: {threadId} (e.g. "${uid}_coach" or auto-ID)
+// Fields (owner CRUD where user_id == request.auth.uid or threadId == "${uid}_coach"):
+//   - user_id: string (required, == request.auth.uid, immutable)
+//   - active_commitment, PreferredCheckInTime, preferred_check_in_time,
+//     messages, created_at, updated_at
+//
+// Collection: book_wishlist
+// Document ID: {wishId}
+// Fields (owner CRUD where user_id == request.auth.uid; admin read & update):
+//   - user_id: string (required, immutable)
+//   - title, authors, why_needed, source, prescription_id, suggested_room,
+//     suggested_domain, priority, status, acquired_book_id,
+//     created_at, updated_at
+//
+// Collection: settings & voice_samples
+// Client access: Denied (Admin SDK only)
+//
+// ===============================================================
+
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isSignedIn() {
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
       return request.auth != null;
+    }
+
+    function isSignedIn() {
+      return isAuthenticated();
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocUserOwner() {
+      return isAuthenticated() && resource.data.user_id == request.auth.uid;
+    }
+
+    function incomingUserIdMatchesAuth() {
+      return ("user_id" in request.resource.data)
+        && request.resource.data.user_id is string
+        && request.resource.data.user_id == request.auth.uid;
+    }
+
+    function userIdNotModified() {
+      return !("user_id" in resource.data)
+        || request.resource.data.user_id == resource.data.user_id;
+    }
+
+    function hasUserDoc() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
     function userDoc() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
+    function isNotDisabled() {
+      return !("disabled" in userDoc()) || userDoc().disabled != true;
+    }
+
     function isAdmin() {
-      return isSignedIn() && userDoc().role == "admin";
+      return hasUserDoc() && isNotDisabled() && userDoc().role == "admin";
     }
 
     function isMember() {
-      return isSignedIn() && (userDoc().role == "member" || userDoc().role == "admin");
+      return hasUserDoc()
+        && isNotDisabled()
+        && (userDoc().role == "member" || userDoc().role == "admin");
     }
 
-    // USERS
+    // Strict schema helper:
+    // - On create: every field in the new document must be in `allowed`.
+    // - On update: every field added, modified, or removed by the client must be in `allowed`
+    //   (preventing schema pollution while remaining compatible with any pre-existing Admin-SDK fields).
+    function hasOnlyAllowedWriteKeys(allowed) {
+      return resource == null
+        ? request.resource.data.keys().hasOnly(allowed)
+        : request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowed);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isRequiredString(data, field, minLen, maxLen) {
+      return (field in data)
+        && data[field] is string
+        && data[field].size() >= minLen
+        && data[field].size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isRequiredEnum(data, field, allowedValues) {
+      return (field in data)
+        && data[field] is string
+        && data[field] in allowedValues;
+    }
+
+    function isOptionalEnum(data, field, allowedValues) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is string && data[field] in allowedValues);
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is number;
+    }
+
+    function isOptionalMinNumber(data, field, minVal) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is number && data[field] >= minVal);
+    }
+
+    function isOptionalNumberRange(data, field, minVal, maxVal) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is bool;
+    }
+
+    function isOptionalTimestamp(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is timestamp;
+    }
+
+    function isOptionalList(data, field, maxItems) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is list && data[field].size() <= maxItems);
+    }
+
+    function isOptionalMap(data, field, maxKeys) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is map && data[field].keys().size() <= maxKeys);
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update)
+    // ===============================================================
+
+    function isValidLifeProfile(lp) {
+      return lp is map
+        && lp.keys().hasOnly([
+          "current_stage",
+          "secondary_stages",
+          "worldview_preference",
+          "daily_minutes_target",
+          "daily_anchor_room",
+          "rotating_pillars",
+          "active_pillar_index",
+          "rotation_weeks_per_book",
+          "sprint_cadence",
+          "sprint_preferred_days",
+          "whatsapp_phone",
+          "reminder_email",
+          "preferred_voice",
+          "preferred_speed",
+          "theme_preference",
+          "paper_tint",
+          "updated_at_ms",
+          "updated_at"
+        ])
+        && isOptionalString(lp, "current_stage", 64)
+        && isOptionalList(lp, "secondary_stages", 10)
+        && isOptionalList(lp, "worldview_preference", 10)
+        && isOptionalNumberRange(lp, "daily_minutes_target", 0, 1440)
+        && isOptionalString(lp, "daily_anchor_room", 64)
+        && isOptionalList(lp, "rotating_pillars", 20)
+        && isOptionalNumberRange(lp, "active_pillar_index", 0, 100)
+        && isOptionalNumberRange(lp, "rotation_weeks_per_book", 0, 52)
+        && isOptionalEnum(lp, "sprint_cadence", ["weekly", "biweekly", "monthly", "custom"])
+        && isOptionalList(lp, "sprint_preferred_days", 14)
+        && isOptionalString(lp, "whatsapp_phone", 40)
+        && isOptionalString(lp, "reminder_email", 320)
+        && isOptionalString(lp, "preferred_voice", 120)
+        && isOptionalNumberRange(lp, "preferred_speed", 0.25, 4.0)
+        && isOptionalEnum(lp, "theme_preference", ["system", "light", "dark"])
+        && isOptionalEnum(lp, "paper_tint", ["crisp", "warm", "dim"])
+        && isOptionalMinNumber(lp, "updated_at_ms", 0)
+        && isOptionalTimestamp(lp, "updated_at");
+    }
+
+    function isValidUser(data, userId) {
+      return data.keys().size() <= 25
+        && hasOnlyAllowedWriteKeys([
+          "uid",
+          "email",
+          "display_name",
+          "photo_url",
+          "role",
+          "invited_by",
+          "joined_at",
+          "last_active_at",
+          "reading_days",
+          "disabled",
+          "life_profile",
+          "updated_at"
+        ])
+        && (!("uid" in data) || (data.uid is string && data.uid == userId))
+        && isOptionalString(data, "email", 320)
+        && isOptionalString(data, "display_name", 200)
+        && isOptionalString(data, "photo_url", 2048)
+        && isOptionalEnum(data, "role", ["admin", "member"])
+        && isOptionalString(data, "invited_by", 320)
+        && isOptionalTimestamp(data, "joined_at")
+        && isOptionalTimestamp(data, "last_active_at")
+        && isOptionalList(data, "reading_days", 5000)
+        && isOptionalBool(data, "disabled")
+        && (!("life_profile" in data) || data.life_profile == null || isValidLifeProfile(data.life_profile))
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidInvitation(data) {
+      return data.keys().size() <= 15
+        && hasOnlyAllowedWriteKeys([
+          "email",
+          "invited_by",
+          "role",
+          "status",
+          "created_at",
+          "accepted_at",
+          "expires_at"
+        ])
+        && isRequiredString(data, "email", 3, 320)
+        && isOptionalString(data, "invited_by", 320)
+        && isRequiredEnum(data, "role", ["admin", "member"])
+        && isRequiredEnum(data, "status", ["pending", "accepted", "revoked"])
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "accepted_at")
+        && isOptionalTimestamp(data, "expires_at");
+    }
+
+    function isValidBook(data) {
+      return data.keys().size() <= 65
+        && hasOnlyAllowedWriteKeys([
+          "id",
+          "title",
+          "subtitle",
+          "authors",
+          "description",
+          "cover_url",
+          "cover_public_id",
+          "isbn_10",
+          "isbn_13",
+          "publisher",
+          "publication_year",
+          "language",
+          "page_count",
+          "estimated_reading_time_hours",
+          "life_domains",
+          "life_stages",
+          "rooms",
+          "reader_level",
+          "reading_modes",
+          "cultural_contexts",
+          "outcomes",
+          "fields",
+          "pairs_with",
+          "parent_books",
+          "child_books",
+          "why_this_book",
+          "pdf_url",
+          "pdf_public_id",
+          "epub_url",
+          "epub_public_id",
+          "epub_converted_from_pdf",
+          "epub_chapter_map",
+          "audio_summary_url",
+          "audio_summary_public_id",
+          "audio_summary_duration_seconds",
+          "voice_segments",
+          "voice_provider",
+          "voice_total_seconds",
+          "voice_total_segments",
+          "voice_extraction_url",
+          "voice_id",
+          "voice_mode",
+          "amazon_url",
+          "okada_books_url",
+          "external_url",
+          "share_enabled",
+          "share_token",
+          "share_created_at",
+          "desktop_doc_id",
+          "desktop_file_sig",
+          "course_tag",
+          "smart_outline",
+          "preferred_studio_voice",
+          "added_by",
+          "added_at",
+          "created_by",
+          "created_at",
+          "published_at",
+          "updated_at",
+          "status"
+        ])
+        && isRequiredString(data, "title", 1, 500)
+        && isRequiredEnum(data, "status", ["draft", "published", "archived"])
+        && isOptionalString(data, "id", 200)
+        && isOptionalString(data, "subtitle", 1000)
+        && isOptionalList(data, "authors", 50)
+        && isOptionalString(data, "description", 30000)
+        && isOptionalString(data, "cover_url", 2048)
+        && isOptionalString(data, "cover_public_id", 500)
+        && isOptionalString(data, "isbn_10", 32)
+        && isOptionalString(data, "isbn_13", 32)
+        && isOptionalString(data, "publisher", 500)
+        && isOptionalNumberRange(data, "publication_year", 0, 3000)
+        && isOptionalString(data, "language", 32)
+        && isOptionalNumberRange(data, "page_count", 0, 100000)
+        && isOptionalNumberRange(data, "estimated_reading_time_hours", 0, 10000)
+        && isOptionalList(data, "life_domains", 40)
+        && isOptionalList(data, "life_stages", 20)
+        && isOptionalList(data, "rooms", 20)
+        && isOptionalString(data, "reader_level", 64)
+        && isOptionalList(data, "reading_modes", 20)
+        && isOptionalList(data, "cultural_contexts", 20)
+        && isOptionalList(data, "outcomes", 100)
+        && isOptionalList(data, "fields", 100)
+        && isOptionalList(data, "pairs_with", 100)
+        && isOptionalList(data, "parent_books", 100)
+        && isOptionalList(data, "child_books", 100)
+        && isOptionalString(data, "why_this_book", 20000)
+        && isOptionalString(data, "pdf_url", 2048)
+        && isOptionalString(data, "pdf_public_id", 500)
+        && isOptionalString(data, "epub_url", 2048)
+        && isOptionalString(data, "epub_public_id", 500)
+        && isOptionalBool(data, "epub_converted_from_pdf")
+        && isOptionalList(data, "epub_chapter_map", 2000)
+        && isOptionalString(data, "audio_summary_url", 2048)
+        && isOptionalString(data, "audio_summary_public_id", 500)
+        && isOptionalMinNumber(data, "audio_summary_duration_seconds", 0)
+        && isOptionalList(data, "voice_segments", 2000)
+        && isOptionalEnum(data, "voice_provider", ["google", "aws", "elevenlabs"])
+        && isOptionalMinNumber(data, "voice_total_seconds", 0)
+        && isOptionalMinNumber(data, "voice_total_segments", 0)
+        && isOptionalString(data, "voice_extraction_url", 2048)
+        && isOptionalString(data, "voice_id", 120)
+        && isOptionalEnum(data, "voice_mode", ["synced", "premium"])
+        && isOptionalString(data, "amazon_url", 2048)
+        && isOptionalString(data, "okada_books_url", 2048)
+        && isOptionalString(data, "external_url", 2048)
+        && isOptionalBool(data, "share_enabled")
+        && isOptionalString(data, "share_token", 128)
+        && isOptionalTimestamp(data, "share_created_at")
+        && isOptionalString(data, "desktop_doc_id", 200)
+        && isOptionalString(data, "desktop_file_sig", 200)
+        && isOptionalString(data, "course_tag", 200)
+        && isOptionalList(data, "smart_outline", 3000)
+        && isOptionalString(data, "preferred_studio_voice", 120)
+        && isOptionalString(data, "added_by", 128)
+        && isOptionalTimestamp(data, "added_at")
+        && isOptionalString(data, "created_by", 128)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "published_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidReadingProgress(data) {
+      return data.keys().size() <= 30
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "book_id",
+          "status",
+          "current_page",
+          "current_percent",
+          "current_cfi",
+          "current_audio_seconds",
+          "current_voice_segment_index",
+          "current_voice_seconds",
+          "started_at",
+          "last_read_at",
+          "finished_at",
+          "notes",
+          "rating",
+          "highlights",
+          "current_sentence",
+          "current_word",
+          "max_page_reached",
+          "total_minutes_spent",
+          "studied_chapters",
+          "bookmarks",
+          "preferred_voice",
+          "ink_annotations",
+          "updated_at"
+        ])
+        && (!("user_id" in data) || (data.user_id is string && data.user_id == request.auth.uid))
+        && isOptionalString(data, "book_id", 200)
+        && isOptionalEnum(data, "status", [
+          "want_to_read",
+          "currently_reading",
+          "finished",
+          "paused",
+          "abandoned"
+        ])
+        && isOptionalNumberRange(data, "current_page", 0, 100000)
+        && isOptionalNumberRange(data, "current_percent", 0, 100)
+        && isOptionalString(data, "current_cfi", 2000)
+        && isOptionalMinNumber(data, "current_audio_seconds", 0)
+        && isOptionalMinNumber(data, "current_voice_segment_index", 0)
+        && isOptionalMinNumber(data, "current_voice_seconds", 0)
+        && isOptionalTimestamp(data, "started_at")
+        && isOptionalTimestamp(data, "last_read_at")
+        && isOptionalTimestamp(data, "finished_at")
+        && isOptionalString(data, "notes", 100000)
+        && isOptionalNumberRange(data, "rating", 0, 5)
+        && isOptionalList(data, "highlights", 1000)
+        && isOptionalMinNumber(data, "current_sentence", 0)
+        && isOptionalMinNumber(data, "current_word", 0)
+        && isOptionalNumberRange(data, "max_page_reached", 0, 100000)
+        && isOptionalMinNumber(data, "total_minutes_spent", 0)
+        && isOptionalList(data, "studied_chapters", 1000)
+        && isOptionalList(data, "bookmarks", 1000)
+        && isOptionalString(data, "preferred_voice", 120)
+        && isOptionalMap(data, "ink_annotations", 2000)
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidBookNote(data) {
+      return data.keys().size() <= 25
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "book_id",
+          "user_book",
+          "type",
+          "color",
+          "quote",
+          "body",
+          "done",
+          "starred",
+          "anchor",
+          "order",
+          "underline",
+          "due_date",
+          "life_domain",
+          "last_recalled_ms",
+          "recall_count",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && data.user_id == request.auth.uid
+        && isRequiredString(data, "book_id", 1, 200)
+        && (!("user_book" in data) || (data.user_book is string && data.user_book == data.user_id + "_" + data.book_id))
+        && isOptionalEnum(data, "type", [
+          "highlight",
+          "insight",
+          "reflection",
+          "question",
+          "action",
+          "exercise",
+          "vocabulary",
+          "summary",
+          "meditation"
+        ])
+        && isOptionalString(data, "color", 40)
+        && isOptionalString(data, "quote", 50000)
+        && isOptionalString(data, "body", 100000)
+        && isOptionalBool(data, "done")
+        && isOptionalBool(data, "starred")
+        && isOptionalMap(data, "anchor", 20)
+        && isOptionalNumber(data, "order")
+        && isOptionalBool(data, "underline")
+        && isOptionalString(data, "due_date", 32)
+        && isOptionalString(data, "life_domain", 64)
+        && isOptionalMinNumber(data, "last_recalled_ms", 0)
+        && isOptionalMinNumber(data, "recall_count", 0)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidPrescription(data) {
+      return data.keys().size() <= 20
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "title",
+          "challenge_category",
+          "status",
+          "messages",
+          "diagnosis",
+          "items",
+          "total_course_length",
+          "signs_of_progress",
+          "follow_up_note",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && isOptionalString(data, "title", 500)
+        && isOptionalString(data, "challenge_category", 200)
+        && isOptionalEnum(data, "status", [
+          "consulting",
+          "prescribed",
+          "active",
+          "completed",
+          "archived"
+        ])
+        && isOptionalList(data, "messages", 500)
+        && isOptionalString(data, "diagnosis", 30000)
+        && isOptionalList(data, "items", 50)
+        && isOptionalString(data, "total_course_length", 500)
+        && isOptionalList(data, "signs_of_progress", 50)
+        && isOptionalString(data, "follow_up_note", 20000)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidTimetableSlot(data) {
+      return data.keys().size() <= 20
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "label",
+          "stream",
+          "room",
+          "book_id",
+          "book_title",
+          "days_of_week",
+          "start_time",
+          "duration_minutes",
+          "target_pages",
+          "reminder_channels",
+          "active",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && isOptionalString(data, "label", 300)
+        && isOptionalEnum(data, "stream", [
+          "anchor",
+          "rotating_pillar",
+          "prescription",
+          "academic",
+          "free"
+        ])
+        && isOptionalString(data, "room", 64)
+        && isOptionalString(data, "book_id", 200)
+        && isOptionalString(data, "book_title", 500)
+        && isOptionalList(data, "days_of_week", 7)
+        && isOptionalString(data, "start_time", 16)
+        && isOptionalNumberRange(data, "duration_minutes", 1, 1440)
+        && isOptionalNumberRange(data, "target_pages", 0, 10000)
+        && isOptionalList(data, "reminder_channels", 10)
+        && isOptionalBool(data, "active")
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidReadingSprint(data) {
+      return data.keys().size() <= 25
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "title",
+          "goal_summary",
+          "source",
+          "prescription_id",
+          "room",
+          "book_ids",
+          "books_meta",
+          "start_date",
+          "end_date",
+          "status",
+          "blocks",
+          "recurrence_note",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && isOptionalString(data, "title", 500)
+        && isOptionalString(data, "goal_summary", 10000)
+        && isOptionalEnum(data, "source", ["manual", "prescription", "balanced_plan"])
+        && isOptionalString(data, "prescription_id", 200)
+        && isOptionalString(data, "room", 64)
+        && isOptionalList(data, "book_ids", 50)
+        && isOptionalList(data, "books_meta", 50)
+        && isOptionalString(data, "start_date", 32)
+        && isOptionalString(data, "end_date", 32)
+        && isOptionalEnum(data, "status", [
+          "planned",
+          "active",
+          "completed",
+          "paused",
+          "archived",
+          "abandoned"
+        ])
+        && isOptionalList(data, "blocks", 500)
+        && isOptionalString(data, "recurrence_note", 2000)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidAccountabilityLog(data) {
+      return data.keys().size() <= 25
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "kind",
+          "date_ymd",
+          "book_id",
+          "book_title",
+          "slot_id",
+          "sprint_id",
+          "minutes_read",
+          "pages_read",
+          "page_start",
+          "page_end",
+          "takeaway",
+          "action_item",
+          "mood_or_obstacle",
+          "coach_reply",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && isOptionalEnum(data, "kind", ["session_checkout", "coach_checkin"])
+        && isOptionalString(data, "date_ymd", 32)
+        && isOptionalString(data, "book_id", 200)
+        && isOptionalString(data, "book_title", 500)
+        && isOptionalString(data, "slot_id", 200)
+        && isOptionalString(data, "sprint_id", 200)
+        && isOptionalNumberRange(data, "minutes_read", 0, 1440)
+        && isOptionalNumberRange(data, "pages_read", 0, 100000)
+        && isOptionalNumberRange(data, "page_start", 0, 100000)
+        && isOptionalNumberRange(data, "page_end", 0, 100000)
+        && isOptionalString(data, "takeaway", 20000)
+        && isOptionalString(data, "action_item", 10000)
+        && isOptionalString(data, "mood_or_obstacle", 10000)
+        && isOptionalString(data, "coach_reply", 30000)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidAccountabilityThread(data) {
+      return data.keys().size() <= 15
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "active_commitment",
+          "PreferredCheckInTime",
+          "preferred_check_in_time",
+          "messages",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && isOptionalString(data, "active_commitment", 5000)
+        && isOptionalString(data, "PreferredCheckInTime", 32)
+        && isOptionalString(data, "preferred_check_in_time", 32)
+        && isOptionalList(data, "messages", 1000)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    function isValidBookWishlist(data) {
+      return data.keys().size() <= 20
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "title",
+          "authors",
+          "why_needed",
+          "source",
+          "prescription_id",
+          "suggested_room",
+          "suggested_domain",
+          "priority",
+          "status",
+          "acquired_book_id",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && isRequiredString(data, "title", 1, 500)
+        && isOptionalList(data, "authors", 30)
+        && isOptionalString(data, "why_needed", 10000)
+        && isOptionalEnum(data, "source", ["prescriber", "balanced_plan", "manual"])
+        && isOptionalString(data, "prescription_id", 200)
+        && isOptionalString(data, "suggested_room", 64)
+        && isOptionalString(data, "suggested_domain", 64)
+        && isOptionalEnum(data, "priority", ["urgent", "high", "normal"])
+        && isOptionalEnum(data, "status", ["wanted", "acquired", "archived"])
+        && isOptionalString(data, "acquired_book_id", 200)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // USERS — owners read/update non-privileged fields (reading_days, life_profile,
+    // display_name, etc.); /api/users/onboard & /api/users/role use Admin SDK.
+    // Self-escalation to "admin" or clearing "disabled" is strictly forbidden.
     match /users/{userId} {
-      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
-      allow create: if isSignedIn() && request.auth.uid == userId;
-      allow update: if isAdmin() || (isSignedIn() && request.auth.uid == userId
-                                     && !("role" in request.resource.data.diff(resource.data).affectedKeys()));
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isValidUser(request.resource.data, userId)
+                    && (
+                      isAdmin()
+                      || (
+                        isOwner(userId)
+                        && (!("role" in request.resource.data) || request.resource.data.role == "member")
+                        && (!("disabled" in request.resource.data) || request.resource.data.disabled == false)
+                      )
+                    );
+      allow update: if isValidUser(request.resource.data, userId)
+                    && (
+                      isAdmin()
+                      || (
+                        isOwner(userId)
+                        && areImmutableFieldsUnchanged(["uid", "role", "disabled", "joined_at", "invited_by"])
+                      )
+                    );
       allow delete: if isAdmin();
     }
 
-    // INVITATIONS — admin-only from the client; the /api/users/onboard route
-    // uses the Admin SDK and is unaffected by these rules.
+    // INVITATIONS — admin-only from the client; /api/users/onboard uses Admin SDK.
     match /invitations/{inviteId} {
       allow read: if isAdmin();
-      allow create, update, delete: if isAdmin();
+      allow create, update: if isAdmin() && isValidInvitation(request.resource.data);
+      allow delete: if isAdmin();
     }
 
-    // BOOKS — members read published only, admins read everything; admins write
+    // BOOKS — active members read published books only; admins read/write all books.
     match /books/{bookId} {
-      allow read: if isMember() && (resource.data.status == "published" || isAdmin());
-      allow create, update, delete: if isAdmin();
-    }
-
-    // READING PROGRESS — owner-scoped writes by document-ID prefix; admins read
-    match /reading_progress/{progressId} {
-      allow read, write: if isSignedIn() && progressId.matches(request.auth.uid + "_.*");
+      allow read: if isMember() && resource.data.status == "published";
       allow read: if isAdmin();
+      allow create, update: if isAdmin() && isValidBook(request.resource.data);
+      allow delete: if isAdmin();
     }
 
-    // BOOK NOTES — a member's private notebook (Phase 9y). One doc per note.
-    // Owner-scoped by the user_id field: a member may only read/write notes
-    // they own, and may not reassign a note to someone else. Admins may read
-    // (e.g. for support) but not write.
-    match /book_notes/{noteId} {
-      allow read: if isSignedIn()
-                  && (resource.data.user_id == request.auth.uid || isAdmin());
+    // READING PROGRESS — owner-scoped by "${uid}_${bookId}" document ID prefix and
+    // user_id field (supporting both direct doc lookups and where("user_id", "==", uid)
+    // shelf/passport queries); admins may read.
+    match /reading_progress/{progressId} {
+      allow read: if isSignedIn() && progressId.matches(request.auth.uid + "_.*");
+      allow read: if isDocUserOwner();
+      allow read: if isAdmin();
       allow create: if isSignedIn()
-                    && request.resource.data.user_id == request.auth.uid;
+                    && progressId.matches(request.auth.uid + "_.*")
+                    && isValidReadingProgress(request.resource.data);
       allow update: if isSignedIn()
-                    && resource.data.user_id == request.auth.uid
-                    && request.resource.data.user_id == request.auth.uid;
-      allow delete: if isSignedIn() && resource.data.user_id == request.auth.uid;
+                    && progressId.matches(request.auth.uid + "_.*")
+                    && userIdNotModified()
+                    && isValidReadingProgress(request.resource.data);
+      allow delete: if isSignedIn() && progressId.matches(request.auth.uid + "_.*");
+    }
+
+    // BOOK NOTES — private member notebook & implementation actions.
+    // Supports both where("user_id", "==", uid) and where("user_book", "==", "${uid}_${bookId}").
+    // Owner CRUD with immutable user_id and book_id; admins may read.
+    match /book_notes/{noteId} {
+      allow read: if isDocUserOwner();
+      allow read: if isSignedIn() && resource.data.user_book.matches("^" + request.auth.uid + "_.*");
+      allow read: if isAdmin();
+      allow create: if isSignedIn()
+                    && incomingUserIdMatchesAuth()
+                    && isValidBookNote(request.resource.data);
+      allow update: if isDocUserOwner()
+                    && incomingUserIdMatchesAuth()
+                    && request.resource.data.book_id == resource.data.book_id
+                    && isValidBookNote(request.resource.data);
+      allow delete: if isDocUserOwner();
+    }
+
+    // PRESCRIPTIONS — Book Prescriber consultations & tailored reading courses.
+    match /prescriptions/{prescriptionId} {
+      allow read: if isDocUserOwner();
+      allow create: if isSignedIn()
+                    && incomingUserIdMatchesAuth()
+                    && isValidPrescription(request.resource.data);
+      allow update: if isDocUserOwner()
+                    && incomingUserIdMatchesAuth()
+                    && isValidPrescription(request.resource.data);
+      allow delete: if isDocUserOwner();
+    }
+
+    // READING TIMETABLE — recurring anchor, rotating-pillar, and study schedule slots.
+    match /reading_timetable/{slotId} {
+      allow read: if isDocUserOwner();
+      allow create: if isSignedIn()
+                    && incomingUserIdMatchesAuth()
+                    && isValidTimetableSlot(request.resource.data);
+      allow update: if isDocUserOwner()
+                    && incomingUserIdMatchesAuth()
+                    && isValidTimetableSlot(request.resource.data);
+      allow delete: if isDocUserOwner();
+    }
+
+    // READING SPRINTS — 1-2 day or focused multi-block Intense Reading Projects.
+    match /reading_sprints/{sprintId} {
+      allow read: if isDocUserOwner();
+      allow create: if isSignedIn()
+                    && incomingUserIdMatchesAuth()
+                    && isValidReadingSprint(request.resource.data);
+      allow update: if isDocUserOwner()
+                    && incomingUserIdMatchesAuth()
+                    && isValidReadingSprint(request.resource.data);
+      allow delete: if isDocUserOwner();
+    }
+
+    // ACCOUNTABILITY LOGS — session check-outs and coach check-in entries.
+    match /accountability_logs/{logId} {
+      allow read: if isDocUserOwner();
+      allow create: if isSignedIn()
+                    && incomingUserIdMatchesAuth()
+                    && isValidAccountabilityLog(request.resource.data);
+      allow update: if isDocUserOwner()
+                    && incomingUserIdMatchesAuth()
+                    && isValidAccountabilityLog(request.resource.data);
+      allow delete: if isDocUserOwner();
+    }
+
+    // ACCOUNTABILITY THREADS — persistent coach conversation thread per member.
+    // Supports deterministic "${uid}_coach" document ID lookups (even before doc
+    // creation) as well as owner-scoped user_id queries, while preventing ID squatting.
+    match /accountability_threads/{threadId} {
+      allow read: if isSignedIn() && threadId == request.auth.uid + "_coach";
+      allow read: if isDocUserOwner();
+      allow create: if isSignedIn()
+                    && (!threadId.matches(".*_coach") || threadId == request.auth.uid + "_coach")
+                    && incomingUserIdMatchesAuth()
+                    && isValidAccountabilityThread(request.resource.data);
+      allow update: if isSignedIn()
+                    && (!threadId.matches(".*_coach") || threadId == request.auth.uid + "_coach")
+                    && (isDocUserOwner() || (threadId == request.auth.uid + "_coach" && !("user_id" in resource.data)))
+                    && incomingUserIdMatchesAuth()
+                    && userIdNotModified()
+                    && isValidAccountabilityThread(request.resource.data);
+      allow delete: if isDocUserOwner()
+                    || (isSignedIn() && threadId == request.auth.uid + "_coach" && !("user_id" in resource.data));
+    }
+
+    // BOOK WISHLIST — missing high-impact books requested by members or the Prescriber.
+    // Owners have full CRUD; admins may read all requests and update acquisition status.
+    match /book_wishlist/{wishId} {
+      allow read: if isDocUserOwner();
+      allow read: if isAdmin();
+      allow create: if isSignedIn()
+                    && incomingUserIdMatchesAuth()
+                    && isValidBookWishlist(request.resource.data);
+      allow update: if isValidBookWishlist(request.resource.data)
+                    && (
+                      (isDocUserOwner() && incomingUserIdMatchesAuth())
+                      || (isAdmin() && userIdNotModified())
+                    );
+      allow delete: if isDocUserOwner();
+    }
+
+    // SETTINGS & SERVER CACHES — strictly inaccessible from client (Admin SDK only).
+    match /settings/{docId} {
+      allow read, write: if false;
+    }
+
+    match /voice_samples/{voiceId} {
+      allow read, write: if false;
+    }
+
+    // DEFAULT DENY — block all unmatched paths by default.
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }

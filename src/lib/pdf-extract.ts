@@ -70,6 +70,82 @@ export async function extractPdfText(
 }
 
 /**
+ * Extract first N pages of plain text, exact total page count, and flat
+ * embedded outline directly from an in-memory PDF buffer (used by Desktop
+ * Sync so uploaded PDFs get full AI classification & outline without a second
+ * download round-trip).
+ */
+export async function extractPdfMetaFromBuffer(
+  data: Uint8Array,
+  maxPages = MAX_PAGES_DEFAULT,
+): Promise<{
+  text: string;
+  pageCount: number;
+  outline: Array<{ level: number; title: string; page: number }>;
+}> {
+  try {
+    const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const doc = await pdfjs.getDocument({
+      data,
+      useWorkerFetch: false,
+      isEvalSupported: false,
+      useSystemFonts: true,
+      disableFontFace: true,
+    }).promise;
+
+    const totalPages = doc.numPages;
+    const limit = Math.min(totalPages, maxPages);
+    const chunks: string[] = [];
+
+    for (let i = 1; i <= limit; i++) {
+      try {
+        const page = await doc.getPage(i);
+        const content = await page.getTextContent();
+        const text = content.items
+          .map((it: unknown) => ((it as { str?: string }).str ?? ""))
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (text) chunks.push(`--- Page ${i} ---\n${text}`);
+        if (chunks.join("\n\n").length > MAX_CHARS) break;
+      } catch {}
+    }
+
+    const flatOutline: Array<{ level: number; title: string; page: number }> = [];
+    try {
+      const raw = await doc.getOutline();
+      if (raw && raw.length > 0) {
+        const tree = await resolveOutlineEntries(
+          raw as unknown as RawOutlineItem[],
+          doc as unknown as PdfDocLike,
+        );
+        const walk = (nodes: PdfOutlineEntry[], level: number) => {
+          for (const n of nodes) {
+            if (flatOutline.length >= 250) return;
+            flatOutline.push({ level, title: n.title, page: n.page });
+            if (n.children?.length) walk(n.children, level + 1);
+          }
+        };
+        walk(tree, 1);
+      }
+    } catch {}
+
+    try {
+      await doc.destroy();
+    } catch {}
+
+    return {
+      text: chunks.join("\n\n").slice(0, MAX_CHARS),
+      pageCount: totalPages,
+      outline: flatOutline,
+    };
+  } catch (err) {
+    console.warn("[pdf-extract] buffer extraction failed", err);
+    return { text: "", pageCount: 0, outline: [] };
+  }
+}
+
+/**
  * Build a single page's text WITH paragraph breaks reconstructed from
  * pdfjs text-item positions.
  *

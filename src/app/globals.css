@@ -3,12 +3,158 @@
 @tailwind utilities;
 
 /* ============================================================
+   DESIGN TOKENS — LIGHT & NOCTURNE DARK MODE + PAPER TINTS
+   ============================================================ */
+:root {
+  color-scheme: light dark;
+
+  /* Warm editorial parchment (Light default) */
+  --c-parchment-50: 253 251 245;
+  --c-parchment-100: 248 242 226;
+  --c-parchment-200: 241 232 206;
+  --c-parchment-300: 232 219 176;
+  --c-parchment-400: 217 198 138;
+
+  --c-ink-500: 122 102 80;
+  --c-ink-600: 92 74 58;
+  --c-ink-700: 61 46 34;
+  --c-ink-800: 42 31 24;
+  --c-ink-900: 26 20 16;
+
+  --c-oxblood-50: 250 240 239;
+  --c-oxblood-400: 160 70 63;
+  --c-oxblood-600: 123 45 38;
+  --c-oxblood-700: 92 32 27;
+  --c-oxblood-800: 63 22 18;
+
+  --c-forest-50: 238 243 239;
+  --c-forest-400: 60 110 80;
+  --c-forest-600: 31 61 47;
+  --c-forest-700: 21 42 32;
+  --c-forest-800: 13 27 21;
+
+  --c-gold-400: 201 169 97;
+  --c-gold-500: 184 149 73;
+  --c-gold-600: 156 126 61;
+
+  --brand-accent-light: #7B2D26;
+  --brand-accent-dark: #D98B7C;
+  --brand-accent: var(--brand-accent-light);
+  --hairline-border: rgba(122, 102, 80, 0.18);
+  --scrollbar-track: #F8F2E2;
+  --scrollbar-thumb: #9C8870;
+
+  accent-color: var(--brand-accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+/* System Dark preference when not pinned to light */
+@media (prefers-color-scheme: dark) {
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    --c-parchment-50: 20 18 16;
+    --c-parchment-100: 28 25 22;
+    --c-parchment-200: 38 33 29;
+    --c-parchment-300: 52 45 38;
+    --c-parchment-400: 74 63 51;
+
+    --c-ink-500: 168 153 136;
+    --c-ink-600: 192 178 160;
+    --c-ink-700: 215 203 187;
+    --c-ink-800: 233 224 210;
+    --c-ink-900: 247 241 230;
+
+    --c-oxblood-50: 54 27 24;
+    --c-oxblood-400: 217 125 114;
+    --c-oxblood-600: 184 82 72;
+    --c-oxblood-700: 226 138 128;
+    --c-oxblood-800: 242 182 175;
+
+    --c-forest-50: 22 42 32;
+    --c-forest-400: 96 168 126;
+    --c-forest-600: 112 184 142;
+    --c-forest-700: 146 210 172;
+    --c-forest-800: 185 232 204;
+
+    --c-gold-400: 214 178 96;
+    --c-gold-500: 224 190 112;
+    --c-gold-600: 235 206 138;
+
+    --brand-accent: var(--brand-accent-dark);
+    --hairline-border: rgba(215, 203, 187, 0.14);
+    --scrollbar-track: #1C1916;
+    --scrollbar-thumb: #6E6254;
+  }
+}
+
+/* Explicit Dark pin via <meta name="color-scheme" content="dark"> */
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --c-parchment-50: 20 18 16;
+  --c-parchment-100: 28 25 22;
+  --c-parchment-200: 38 33 29;
+  --c-parchment-300: 52 45 38;
+  --c-parchment-400: 74 63 51;
+
+  --c-ink-500: 168 153 136;
+  --c-ink-600: 192 178 160;
+  --c-ink-700: 215 203 187;
+  --c-ink-800: 233 224 210;
+  --c-ink-900: 247 241 230;
+
+  --c-oxblood-50: 54 27 24;
+  --c-oxblood-400: 217 125 114;
+  --c-oxblood-600: 184 82 72;
+  --c-oxblood-700: 226 138 128;
+  --c-oxblood-800: 242 182 175;
+
+  --c-forest-50: 22 42 32;
+  --c-forest-400: 96 168 126;
+  --c-forest-600: 112 184 142;
+  --c-forest-700: 146 210 172;
+  --c-forest-800: 185 232 204;
+
+  --c-gold-400: 214 178 96;
+  --c-gold-500: 224 190 112;
+  --c-gold-600: 235 206 138;
+
+  --brand-accent: var(--brand-accent-dark);
+  --hairline-border: rgba(215, 203, 187, 0.14);
+  --scrollbar-track: #1C1916;
+  --scrollbar-thumb: #6E6254;
+}
+
+/* Explicit Light pin via <meta name="color-scheme" content="light"> */
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --brand-accent: light-dark(var(--brand-accent-light), var(--brand-accent-dark));
+  }
+}
+
+/* Native modal dialog backdrop styling */
+dialog.studio-modal::backdrop {
+  background-color: rgba(16, 13, 10, 0.55);
+  backdrop-filter: blur(2.5px);
+}
+
+/* PDF Paper Tints (from Chapter Reader Studio) */
+[data-paper-tint="warm"] .react-pdf__Page__canvas {
+  filter: sepia(0.22) contrast(0.97) brightness(0.98);
+}
+[data-paper-tint="dim"] .react-pdf__Page__canvas {
+  filter: invert(0.89) hue-rotate(180deg) sepia(0.12) contrast(0.94);
+}
+
+/* ============================================================
    BASE
    ============================================================ */
 @layer base {
   html {
-    color: theme(colors.ink.900);
-    background-color: theme(colors.parchment.50);
+    color: rgb(var(--c-ink-900));
+    background-color: rgb(var(--c-parchment-50));
   }
 
   body {
@@ -19,7 +165,6 @@
     -moz-osx-font-smoothing: grayscale;
   }
 
-  /* Paper grain overlay — sits above the page background, below content */
   body::before {
     content: "";
     position: fixed;
@@ -28,11 +173,10 @@
     z-index: 0;
     background-image: theme(backgroundImage.paper-grain);
     background-repeat: repeat;
-    opacity: 0.07;
+    opacity: 0.055;
     mix-blend-mode: multiply;
   }
 
-  /* Ensure all real content sits above the grain */
   body > * {
     position: relative;
     z-index: 1;
@@ -40,20 +184,19 @@
 
   h1, h2, h3, h4 {
     font-family: theme(fontFamily.display);
-    color: theme(colors.ink.900);
+    color: rgb(var(--c-ink-900));
     font-weight: 500;
   }
 
-  /* Small vertical pattern of hairlines used as section dividers */
   hr {
     border: 0;
     height: 1px;
-    background-color: rgba(122, 102, 80, 0.18);
+    background-color: var(--hairline-border);
   }
 
   ::selection {
-    background-color: theme(colors.gold.400);
-    color: theme(colors.ink.900);
+    background-color: rgb(var(--c-gold-400) / 0.45);
+    color: rgb(var(--c-ink-900));
   }
 }
 
@@ -62,12 +205,12 @@
    ============================================================ */
 @layer components {
   .ml-hairline {
-    border-color: rgba(122, 102, 80, 0.18);
+    border-color: var(--hairline-border);
   }
 
   .ml-card {
-    background-color: theme(colors.parchment.50);
-    border: 1px solid rgba(122, 102, 80, 0.18);
+    background-color: rgb(var(--c-parchment-50));
+    border: 1px solid var(--hairline-border);
     box-shadow: theme(boxShadow.paper);
     border-radius: 4px;
   }
@@ -78,9 +221,9 @@
     gap: 0.3rem;
     padding: 0.18rem 0.55rem;
     border-radius: 999px;
-    background-color: theme(colors.parchment.100);
-    border: 1px solid rgba(122, 102, 80, 0.22);
-    color: theme(colors.ink.700);
+    background-color: rgb(var(--c-parchment-100));
+    border: 1px solid var(--hairline-border);
+    color: rgb(var(--c-ink-700));
     font-size: 0.72rem;
     letter-spacing: 0.01em;
     font-family: theme(fontFamily.sans);
@@ -88,55 +231,48 @@
   }
 
   .ml-chip--accent {
-    background-color: theme(colors.oxblood.50);
-    border-color: rgba(123, 45, 38, 0.4);
-    color: theme(colors.oxblood.700);
+    background-color: rgb(var(--c-oxblood-50));
+    border-color: rgb(var(--c-oxblood-600) / 0.4);
+    color: rgb(var(--c-oxblood-700));
   }
 
   .ml-chip--forest {
-    background-color: theme(colors.forest.50);
-    border-color: rgba(31, 61, 47, 0.35);
-    color: theme(colors.forest.600);
+    background-color: rgb(var(--c-forest-50));
+    border-color: rgb(var(--c-forest-600) / 0.35);
+    color: rgb(var(--c-forest-600));
   }
 
   .ml-chip--gold {
-    background-color: rgba(201, 169, 97, 0.18);
-    border-color: rgba(184, 149, 73, 0.5);
-    color: theme(colors.gold.600);
+    background-color: rgb(var(--c-gold-400) / 0.18);
+    border-color: rgb(var(--c-gold-500) / 0.5);
+    color: rgb(var(--c-gold-600));
   }
 
-  /* Drop-cap utility for prose intros */
   .ml-dropcap::first-letter {
     font-family: theme(fontFamily.display);
     font-size: 3.5em;
     line-height: 0.85;
     float: left;
     padding: 0.25rem 0.6rem 0 0;
-    color: theme(colors.oxblood.700);
+    color: rgb(var(--c-oxblood-700));
   }
 }
 
-/* ============================================================
-   UTILITIES
-   ============================================================ */
 @layer utilities {
   .ml-text-balance {
     text-wrap: balance;
   }
 
   .ml-rule-double {
-    border-top: 1px solid rgba(122, 102, 80, 0.4);
-    border-bottom: 1px solid rgba(122, 102, 80, 0.4);
-    box-shadow: inset 0 2px 0 theme(colors.parchment.50),
-                inset 0 -2px 0 theme(colors.parchment.50);
+    border-top: 1px solid var(--hairline-border);
+    border-bottom: 1px solid var(--hairline-border);
+    box-shadow: inset 0 2px 0 rgb(var(--c-parchment-50)),
+                inset 0 -2px 0 rgb(var(--c-parchment-50));
     padding: 0.3rem 0;
   }
 }
 
-/* ----- EPUB reader (react-reader) overrides ------------------------------
-   react-reader wraps the iframe in a "swipeable" component with padding that
-   reserves space for next/prev tap targets. On mobile this wastes 60-80px of
-   precious horizontal space. Reclaim it. */
+/* ----- EPUB reader (react-reader) overrides ------------------------------ */
 .epub-container .reactReaderContainer__viewerHolder,
 .epub-container .swipeable {
   padding-left: 14px !important;
@@ -148,26 +284,30 @@
     padding-left: 8px !important;
     padding-right: 8px !important;
   }
-}
-
-/* The internal arrow buttons get pushed off-screen on mobile; hide them so
-   the toolbar arrows are the canonical nav (cleaner UI). */
-@media (max-width: 640px) {
   .epub-container .arrow {
     display: none !important;
   }
 }
 
-/* ----- PDF voice-narration paragraph highlight ----------------------------
-   When the voice reader is playing and broadcasts which paragraph is currently
-   being narrated, PDFReader walks the rendered text layer and adds this class
-   to matching spans. The text layer is normally transparent (spans overlay
-   the canvas-rendered text for selection); adding a background color creates
-   a translucent gold highlight over the visible text on the canvas. */
+/* ----- PDF voice-narration paragraph & word highlight -------------------- */
 .react-pdf__Page__textContent .voice-para-highlight {
-  background-color: rgba(201, 169, 97, 0.45) !important;
+  background-color: rgba(201, 169, 97, 0.38) !important;
   border-radius: 2px;
-  /* Slight outline helps the highlight register even on the lightest spans */
-  box-shadow: 0 0 0 1px rgba(156, 126, 61, 0.25);
-  transition: background-color 0.25s ease;
+  box-shadow: 0 0 0 1px rgba(156, 126, 61, 0.28);
+  transition: background-color 0.2s ease;
+}
+
+/* Legacy scrollbar fallback */
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 5px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
 }
