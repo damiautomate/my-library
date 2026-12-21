@@ -157,6 +157,7 @@ export async function fetchOrCacheStudioTts(opts: {
   wordStarts: number[];
   voiceId: string;
   speed: number;
+  engine?: string;
 }> {
   const hit = await getCachedTtsClip(opts.voice, opts.speed, opts.text);
   if (hit) {
@@ -167,6 +168,7 @@ export async function fetchOrCacheStudioTts(opts: {
       wordStarts: hit.wordStarts,
       voiceId: hit.voiceId,
       speed: hit.speed,
+      engine: "cache",
     };
   }
 
@@ -198,6 +200,7 @@ export async function fetchOrCacheStudioTts(opts: {
     wordStarts?: number[];
     voiceId?: string;
     speed?: number;
+    engine?: string;
     error?: string;
   };
 
@@ -213,6 +216,7 @@ export async function fetchOrCacheStudioTts(opts: {
     wordStarts: data.wordStarts ?? [0],
     voiceId: data.voiceId ?? opts.voice,
     speed: data.speed ?? opts.speed,
+    engine: data.engine,
   };
 
   void putCachedTtsClip(out, opts.text);

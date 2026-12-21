@@ -6,31 +6,28 @@ import { adminDb } from "@/lib/firebase/admin";
  * variables only — never from Firestore, so an admin who can flip the
  * provider still can't read the credentials.
  */
-export type AiProvider = "anthropic" | "openai";
+export type AiProvider = "openrouter" | "anthropic" | "openai";
 
 /**
- * "smart" is the book classifier: a long taxonomy prompt returning a large
- * JSON object, where quality matters. "fast" is the narrator suggester: a
- * short prompt returning two fields, where latency and cost matter more.
+ * "smart" powers Book Prescriber & full book taxonomy classification.
+ * "fast" powers Accountability Coach, Ask This Book, and narrator suggestions.
  */
 export type ModelTier = "smart" | "fast";
 
 export interface AiSettings {
   provider: AiProvider;
+  openrouterSmartModel: string;
+  openrouterFastModel: string;
   anthropicSmartModel: string;
   anthropicFastModel: string;
   openaiSmartModel: string;
   openaiFastModel: string;
 }
 
-/**
- * Anthropic defaults preserve exactly what the routes used before this
- * became switchable, so flipping to OpenAI and back is a no-op. All four are
- * editable from /admin/ai, which matters because model availability differs
- * per account and changing one shouldn't need a redeploy.
- */
 export const DEFAULT_AI_SETTINGS: AiSettings = {
-  provider: "anthropic",
+  provider: "openrouter",
+  openrouterSmartModel: "anthropic/claude-sonnet-4.5",
+  openrouterFastModel: "openai/gpt-4o-mini",
   anthropicSmartModel: "claude-sonnet-4-6",
   anthropicFastModel: "claude-haiku-4-5-20251001",
   openaiSmartModel: "gpt-4o",
@@ -39,21 +36,66 @@ export const DEFAULT_AI_SETTINGS: AiSettings = {
 
 const SETTINGS_DOC = "settings/ai";
 
+/** Per-instance cooldown cache when a vendor reports exhausted credits/quota. */
+const exhaustedUntil = new Map<AiProvider, number>();
+const EXHAUSTED_COOLDOWN_MS = 15 * 60 * 1000;
+
+function openRouterKey(): string | undefined {
+  if (process.env.OPENROUTER_API_KEY?.trim()) {
+    return process.env.OPENROUTER_API_KEY.trim();
+  }
+  // Also recognize OpenRouter keys stored in OPENAI_API_KEY (sk-or-...)
+  const oai = process.env.OPENAI_API_KEY?.trim();
+  if (oai && oai.startsWith("sk-or-")) return oai;
+  return undefined;
+}
+
+/** Which providers have a key present. Never returns the keys themselves. */
+export function configuredProviders(): Record<AiProvider, boolean> {
+  const oai = process.env.OPENAI_API_KEY?.trim() ?? "";
+  return {
+    openrouter: Boolean(openRouterKey()),
+    anthropic: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
+    openai: Boolean(oai && !oai.startsWith("sk-or-")),
+  };
+}
+
 /** Read the saved provider settings, falling back to defaults per field. */
 export async function getAiSettings(): Promise<AiSettings> {
+  const defaultProvider: AiProvider = configuredProviders().openrouter
+    ? "openrouter"
+    : configuredProviders().anthropic
+      ? "anthropic"
+      : "openai";
+
+  const fallbackDefaults: AiSettings = {
+    ...DEFAULT_AI_SETTINGS,
+    provider: defaultProvider,
+  };
+
   try {
     const snap = await adminDb.doc(SETTINGS_DOC).get();
-    if (!snap.exists) return DEFAULT_AI_SETTINGS;
+    if (!snap.exists) return fallbackDefaults;
     const d = snap.data() ?? {};
 
-    const provider: AiProvider =
-      d.provider === "openai" ? "openai" : "anthropic";
+    let provider: AiProvider = defaultProvider;
+    if (d.provider === "openrouter") provider = "openrouter";
+    else if (d.provider === "openai") provider = "openai";
+    else if (d.provider === "anthropic") provider = "anthropic";
 
     const str = (v: unknown, fallback: string) =>
       typeof v === "string" && v.trim() ? v.trim() : fallback;
 
     return {
       provider,
+      openrouterSmartModel: str(
+        d.openrouter_smart_model,
+        DEFAULT_AI_SETTINGS.openrouterSmartModel,
+      ),
+      openrouterFastModel: str(
+        d.openrouter_fast_model,
+        DEFAULT_AI_SETTINGS.openrouterFastModel,
+      ),
       anthropicSmartModel: str(
         d.anthropic_smart_model,
         DEFAULT_AI_SETTINGS.anthropicSmartModel,
@@ -72,74 +114,93 @@ export async function getAiSettings(): Promise<AiSettings> {
       ),
     };
   } catch (err) {
-    // A settings read failure must not take the AI features down — the
-    // previous behaviour (Anthropic, fixed models) is a safe fallback.
     console.warn("[ai] could not read settings, using defaults", err);
-    return DEFAULT_AI_SETTINGS;
+    return fallbackDefaults;
   }
 }
 
-/** Which providers have a key present. Never returns the keys themselves. */
-export function configuredProviders(): Record<AiProvider, boolean> {
-  return {
-    anthropic: !!process.env.ANTHROPIC_API_KEY,
-    openai: !!process.env.OPENAI_API_KEY,
-  };
-}
-
+const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION = "2023-06-01";
 const OPENAI_URL = "https://api.openai.com/v1/chat/completions";
 
-/** Statuses worth retrying: rate limit, overloaded, and transient 5xx. */
+class ProviderQuotaError extends Error {
+  provider: AiProvider;
+  constructor(provider: AiProvider, message: string) {
+    super(message);
+    this.provider = provider;
+  }
+}
+
+function looksLikeQuotaOrBillingError(status: number, body: string): boolean {
+  if (status === 402 || status === 401 || status === 403) return true;
+  const low = body.toLowerCase();
+  return (
+    low.includes("insufficient_quota") ||
+    low.includes("no credits") ||
+    low.includes("credit balance") ||
+    low.includes("billing") ||
+    low.includes("exceeded your current quota") ||
+    low.includes("invalid_api_key")
+  );
+}
+
+/** Statuses worth retrying: transient rate limit, overloaded, and 5xx. */
 function isRetryable(status: number): boolean {
   return status === 429 || status === 529 || (status >= 500 && status < 600);
 }
 
-/**
- * POST with retry-on-rate-limit using exponential backoff.
- *
- * Anthropic Tier 1 allows ~5 requests/minute, which a bulk import of 10+
- * books hits routinely; OpenAI's free-tier limits are comparable. Five
- * attempts with backoff gets a slow book through rather than failing the
- * whole import.
- */
 async function postWithRetry(
   url: string,
   headers: Record<string, string>,
   body: object,
-  label: string,
+  provider: AiProvider,
 ): Promise<Response> {
   let lastErr = "";
 
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
 
+    if (res.ok) return res;
+
+    // Never retry quota / billing / auth failures — fail fast so automatic failover triggers immediately!
+    if (res.status === 401 || res.status === 402 || res.status === 403) {
+      const errBody = await res.text().catch(() => "");
+      throw new ProviderQuotaError(
+        provider,
+        `${provider} API ${res.status}: ${errBody.slice(0, 260)}`,
+      );
+    }
+
     if (!isRetryable(res.status)) return res;
 
     lastErr = await res.text().catch(() => "");
+    if (looksLikeQuotaOrBillingError(res.status, lastErr)) {
+      throw new ProviderQuotaError(
+        provider,
+        `${provider} quota/credits exhausted (${res.status}): ${lastErr.slice(0, 220)}`,
+      );
+    }
+
     const retryAfter = Number(res.headers.get("retry-after"));
-    const fallback = Math.min(
-      2 ** attempt * 1000 + Math.random() * 1000,
-      30_000,
-    );
+    const fallback = Math.min(2 ** attempt * 1000 + Math.random() * 500, 6_000);
     const waitMs =
-      Number.isFinite(retryAfter) && retryAfter > 0
+      Number.isFinite(retryAfter) && retryAfter > 0 && retryAfter <= 10
         ? retryAfter * 1000
         : fallback;
 
     console.warn(
-      `[${label}] ${res.status} on attempt ${attempt + 1}, waiting ${Math.round(waitMs / 1000)}s`,
+      `[${provider}] ${res.status} on attempt ${attempt + 1}, waiting ${Math.round(waitMs / 1000)}s`,
     );
     await new Promise((r) => setTimeout(r, waitMs));
   }
 
   throw new Error(
-    `${label} rate-limited after 5 attempts. Last body: ${lastErr.slice(0, 200)}`,
+    `${provider} rate-limited after 3 attempts. Last body: ${lastErr.slice(0, 220)}`,
   );
 }
 
@@ -154,19 +215,90 @@ export function stripFences(s: string): string {
 
 function keyFor(provider: AiProvider): string {
   const key =
-    provider === "openai"
-      ? process.env.OPENAI_API_KEY
-      : process.env.ANTHROPIC_API_KEY;
+    provider === "openrouter"
+      ? openRouterKey()
+      : provider === "openai"
+        ? process.env.OPENAI_API_KEY?.trim()
+        : process.env.ANTHROPIC_API_KEY?.trim();
 
   if (!key) {
     const envName =
-      provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
-    throw new Error(
-      `${envName} is not set, but ${provider} is the selected AI provider. ` +
-        `Add it to your Vercel environment variables, or switch provider at /admin/ai.`,
+      provider === "openrouter"
+        ? "OPENROUTER_API_KEY"
+        : provider === "openai"
+          ? "OPENAI_API_KEY"
+          : "ANTHROPIC_API_KEY";
+    throw new ProviderQuotaError(
+      provider,
+      `${envName} is not set, but ${provider} is the selected AI provider.`,
     );
   }
   return key;
+}
+
+async function callOpenRouter(
+  model: string,
+  system: string,
+  user: string,
+  maxTokens: number,
+  jsonMode = true,
+): Promise<string> {
+  const headers = {
+    Authorization: `Bearer ${keyFor("openrouter")}`,
+    "HTTP-Referer": "https://my-library-gold.vercel.app",
+    "X-Title": "My Library Studio",
+  };
+  const messages = [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+
+  // Note: Anthropic models via OpenRouter sometimes reject response_format: json_object,
+  // so only pass response_format for OpenAI/Google/Qwen/DeepSeek models, or retry cleanly without it.
+  const wantsJsonFormat =
+    jsonMode && !model.toLowerCase().startsWith("anthropic/");
+
+  let body: Record<string, unknown> = {
+    model,
+    messages,
+    max_tokens: maxTokens,
+    ...(wantsJsonFormat ? { response_format: { type: "json_object" } } : {}),
+  };
+
+  let res = await postWithRetry(OPENROUTER_URL, headers, body, "openrouter");
+
+  if (res.status === 400) {
+    const errText = await res.text();
+    if (errText.includes("response_format") || errText.includes("json_object")) {
+      body = { model, messages, max_tokens: maxTokens };
+      res = await postWithRetry(OPENROUTER_URL, headers, body, "openrouter");
+    } else {
+      throw new Error(`OpenRouter API 400: ${errText.slice(0, 300)}`);
+    }
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    if (looksLikeQuotaOrBillingError(res.status, errText)) {
+      throw new ProviderQuotaError(
+        "openrouter",
+        `OpenRouter API ${res.status}: ${errText.slice(0, 300)}`,
+      );
+    }
+    throw new Error(`OpenRouter API ${res.status}: ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    error?: { message?: string };
+  };
+  const text = data.choices?.[0]?.message?.content;
+  if (!text) {
+    throw new Error(
+      data.error?.message ?? "OpenRouter returned no message content",
+    );
+  }
+  return text;
 }
 
 async function callAnthropic(
@@ -191,9 +323,14 @@ async function callAnthropic(
   );
 
   if (!res.ok) {
-    throw new Error(
-      `Anthropic API ${res.status}: ${(await res.text()).slice(0, 300)}`,
-    );
+    const errText = await res.text().catch(() => "");
+    if (looksLikeQuotaOrBillingError(res.status, errText)) {
+      throw new ProviderQuotaError(
+        "anthropic",
+        `Anthropic API ${res.status}: ${errText.slice(0, 300)}`,
+      );
+    }
+    throw new Error(`Anthropic API ${res.status}: ${errText.slice(0, 300)}`);
   }
 
   const data = (await res.json()) as {
@@ -211,21 +348,23 @@ async function callOpenAi(
   maxTokens: number,
   jsonMode = true,
 ): Promise<string> {
-  const headers = { Authorization: `Bearer ${keyFor("openai")}` };
+  const key = keyFor("openai");
+  if (key.startsWith("sk-or-")) {
+    return callOpenRouter(
+      model.includes("/") ? model : `openai/${model}`,
+      system,
+      user,
+      maxTokens,
+      jsonMode,
+    );
+  }
+
+  const headers = { Authorization: `Bearer ${key}` };
   const messages = [
     { role: "system", content: system },
     { role: "user", content: user },
   ];
 
-  /**
-   * Two incompatibilities across OpenAI model generations, both of which
-   * surface as a 400 rather than anything detectable up front:
-   *   - reasoning-era models reject `max_tokens` and want
-   *     `max_completion_tokens`
-   *   - older models reject `response_format: json_object`
-   * Rather than hard-coding which model is which — a list that goes stale —
-   * try the modern shape and adapt once based on what the API objects to.
-   */
   let body: Record<string, unknown> = {
     model,
     messages,
@@ -237,7 +376,6 @@ async function callOpenAi(
 
   if (res.status === 400) {
     const errText = await res.text();
-
     const wantsCompletionTokens = errText.includes("max_completion_tokens");
     const rejectsJsonMode = errText.includes("response_format");
 
@@ -245,11 +383,9 @@ async function callOpenAi(
       body = { model, messages };
       if (wantsCompletionTokens) body.max_completion_tokens = maxTokens;
       else body.max_tokens = maxTokens;
-      if (jsonMode && !rejectsJsonMode) body.response_format = { type: "json_object" };
+      if (jsonMode && !rejectsJsonMode)
+        body.response_format = { type: "json_object" };
 
-      console.warn(
-        `[openai] retrying ${model} with adjusted parameters: ${errText.slice(0, 160)}`,
-      );
       res = await postWithRetry(OPENAI_URL, headers, body, "openai");
     } else {
       throw new Error(`OpenAI API 400: ${errText.slice(0, 300)}`);
@@ -257,9 +393,14 @@ async function callOpenAi(
   }
 
   if (!res.ok) {
-    throw new Error(
-      `OpenAI API ${res.status}: ${(await res.text()).slice(0, 300)}`,
-    );
+    const errText = await res.text().catch(() => "");
+    if (looksLikeQuotaOrBillingError(res.status, errText)) {
+      throw new ProviderQuotaError(
+        "openai",
+        `OpenAI API ${res.status}: ${errText.slice(0, 300)}`,
+      );
+    }
+    throw new Error(`OpenAI API ${res.status}: ${errText.slice(0, 300)}`);
   }
 
   const data = (await res.json()) as {
@@ -270,40 +411,104 @@ async function callOpenAi(
   return text;
 }
 
+async function runOnProvider(
+  provider: AiProvider,
+  settings: AiSettings,
+  opts: { system: string; user: string; maxTokens: number; tier: ModelTier; jsonMode?: boolean },
+): Promise<string> {
+  const jsonMode = opts.jsonMode ?? true;
+  if (provider === "openrouter") {
+    const model =
+      opts.tier === "fast"
+        ? settings.openrouterFastModel
+        : settings.openrouterSmartModel;
+    return callOpenRouter(model, opts.system, opts.user, opts.maxTokens, jsonMode);
+  }
+  if (provider === "openai") {
+    const model =
+      opts.tier === "fast" ? settings.openaiFastModel : settings.openaiSmartModel;
+    return callOpenAi(model, opts.system, opts.user, opts.maxTokens, jsonMode);
+  }
+  const model =
+    opts.tier === "fast"
+      ? settings.anthropicFastModel
+      : settings.anthropicSmartModel;
+  return callAnthropic(model, opts.system, opts.user, opts.maxTokens);
+}
+
 /**
- * Run a system+user prompt through whichever provider is configured and
- * return the raw text. Callers parse it; `stripFences` handles models that
- * wrap JSON in a code fence.
+ * Run a system+user prompt through the configured provider, with instant
+ * automatic failover to OpenRouter (or any other configured vendor) if the
+ * primary vendor's key is missing or out of credits.
  */
 export async function complete(opts: {
   system: string;
   user: string;
   maxTokens: number;
   tier: ModelTier;
-  /** Pass a pre-read settings object to avoid a second Firestore read. */
   settings?: AiSettings;
-  /** Defaults to true (JSON object output). Set false for conversational Markdown replies. */
   jsonMode?: boolean;
 }): Promise<string> {
   const settings = opts.settings ?? (await getAiSettings());
-  const { provider } = settings;
+  const configured = configuredProviders();
+  const now = Date.now();
 
-  const model =
-    provider === "openai"
-      ? opts.tier === "fast"
-        ? settings.openaiFastModel
-        : settings.openaiSmartModel
-      : opts.tier === "fast"
-        ? settings.anthropicFastModel
-        : settings.anthropicSmartModel;
+  // Build ordered candidate list: selected provider first (unless recently marked quota-exhausted),
+  // then OpenRouter (primary universal gateway), then remaining configured providers.
+  const order: AiProvider[] = [];
+  const pushIfReady = (p: AiProvider) => {
+    if (!configured[p] || order.includes(p)) return;
+    order.push(p);
+  };
 
-  return provider === "openai"
-    ? callOpenAi(
-        model,
-        opts.system,
-        opts.user,
-        opts.maxTokens,
-        opts.jsonMode ?? true,
-      )
-    : callAnthropic(model, opts.system, opts.user, opts.maxTokens);
+  const selectedExhausted = (exhaustedUntil.get(settings.provider) ?? 0) > now;
+  if (!selectedExhausted) {
+    pushIfReady(settings.provider);
+  }
+  pushIfReady("openrouter");
+  pushIfReady("anthropic");
+  pushIfReady("openai");
+  // If every configured provider was marked exhausted, still try the selected one last
+  if (order.length === 0) {
+    order.push(settings.provider);
+  }
+
+  let lastErr: Error | null = null;
+  for (const candidate of order) {
+    try {
+      return await runOnProvider(candidate, settings, opts);
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (err instanceof ProviderQuotaError) {
+        exhaustedUntil.set(candidate, Date.now() + EXHAUSTED_COOLDOWN_MS);
+        console.warn(
+          `[ai] ${candidate} unavailable (${lastErr.message.slice(0, 120)}); trying next provider…`,
+        );
+        continue;
+      }
+      // For OpenRouter model 404/400 fallback to gpt-4o-mini before giving up
+      if (candidate === "openrouter" && opts.tier === "smart") {
+        try {
+          console.warn(
+            `[ai] OpenRouter smart model failed (${lastErr.message.slice(0, 100)}), retrying with openai/gpt-4o-mini`,
+          );
+          return await callOpenRouter(
+            "openai/gpt-4o-mini",
+            opts.system,
+            opts.user,
+            opts.maxTokens,
+            opts.jsonMode ?? true,
+          );
+        } catch (fallbackErr) {
+          lastErr =
+            fallbackErr instanceof Error
+              ? fallbackErr
+              : new Error(String(fallbackErr));
+        }
+      }
+      continue;
+    }
+  }
+
+  throw lastErr ?? new Error("No AI provider succeeded");
 }

@@ -722,13 +722,13 @@ export async function synthesizeStudioNeural(opts: {
   }
 
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
         edgeVoice: voiceInfo.edgeVoice,
         rateStr,
-        timeoutMs: 22_000,
+        timeoutMs: 11_000,
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =

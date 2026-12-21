@@ -11,7 +11,7 @@ import {
   Columns2,
   FileText,
   Headphones,
-  Mic,
+  Loader2,
   NotebookPen,
   Palette,
   Pause,
@@ -57,13 +57,14 @@ const AudioPlayer = dynamic(
 
 function ReaderSkeleton({ kind }: { kind: string }) {
   return (
-    <div className="flex h-[60vh] items-center justify-center font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
-      Loading {kind} reader…
+    <div className="flex h-[65vh] flex-col items-center justify-center gap-3 text-ink-500">
+      <Loader2 size={22} className="animate-spin text-oxblood-600" />
+      <span className="text-xs font-medium">Opening {kind} workspace…</span>
     </div>
   );
 }
 
-type Mode = "pdf" | "voice" | "epub" | "audio";
+type Mode = "pdf" | "epub" | "audio";
 
 export default function ReadPage() {
   return (
@@ -77,8 +78,7 @@ function ReadContent() {
   const params = useParams<{ bookId: string }>();
   const bookId = params?.bookId;
   const search = useSearchParams();
-  const requestedMode = search.get("mode") as Mode | null;
-  const autoOpenVoice = search.get("voice") === "1";
+  const rawMode = search.get("mode");
   const requestedMinutes = Number(search.get("minutes") || 0);
   const { firebaseUser } = useAuth();
   const router = useRouter();
@@ -92,8 +92,9 @@ function ReadContent() {
 
   const audio = useBookAudio();
   const [proxyUrls, setProxyUrls] = useState<Partial<Record<Mode, string>>>({});
+  const [fileError, setFileError] = useState<string | null>(null);
 
-  // Studio Panels: Study Timer, Split View, Ask Book, Appearance, Session Check-Out
+  // Study Block Timer
   const [timerPresetMin, setTimerPresetMin] = useState<number>(() =>
     requestedMinutes >= 5 && requestedMinutes <= 240 ? requestedMinutes : 45,
   );
@@ -106,14 +107,14 @@ function ReadContent() {
   );
   const [checkoutOpen, setCheckoutOpen] = useState(false);
 
+  // Ask Book AI Companion & Appearance
   const [askOpen, setAskOpen] = useState(false);
   const [askPassage, setAskPassage] = useState<string | null>(null);
-
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [scheme, setScheme] = useState<AppThemeMode>("light");
   const [paperTint, setPaperTint] = useState<"crisp" | "warm" | "dim">("crisp");
 
-  // Side-by-Side Split View (same book reference page OR any other library book!)
+  // Side-by-Side Split View (Desktop)
   const [splitOpen, setSplitOpen] = useState(false);
   const [allBooks, setAllBooks] = useState<Book[]>([]);
   const [splitBookId, setSplitBookId] = useState<string>("");
@@ -123,13 +124,6 @@ function ReadContent() {
     setScheme(getAppTheme());
     setPaperTint(getAppPaperTint());
   }, []);
-
-  // Auto-expand voice dock if launched with ?voice=1
-  useEffect(() => {
-    if (autoOpenVoice) {
-      audio.setExpanded(true);
-    }
-  }, [autoOpenVoice, audio]);
 
   // Study Block Timer countdown
   useEffect(() => {
@@ -147,10 +141,11 @@ function ReadContent() {
     return () => window.clearInterval(id);
   }, [timerRunning]);
 
-  // Offline-first file resolution (checks IndexedDB offline cache before network proxy!)
+  // Offline-first file resolution
   useEffect(() => {
     if (!book || !firebaseUser) return;
     let cancelled = false;
+    setFileError(null);
     (async () => {
       const next: Partial<Record<Mode, string>> = {};
       if (book.pdf_url) {
@@ -165,7 +160,13 @@ function ReadContent() {
         next.audio = await proxyFileUrl(book.id, "audio");
       }
       if (!cancelled) setProxyUrls(next);
-    })().catch((err) => console.warn("[read] file resolve failed", err));
+    })().catch((err) => {
+      if (!cancelled) {
+        setFileError(
+          err instanceof Error ? err.message : "Could not open book file.",
+        );
+      }
+    });
     return () => {
       cancelled = true;
     };
@@ -199,7 +200,7 @@ function ReadContent() {
     };
   }, [splitOpen, splitBookId, book, proxyUrls.pdf]);
 
-  // Keyboard shortcut Ctrl+\ for Split View
+  // Ctrl+\ toggles Split View
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === "\\") {
@@ -240,11 +241,9 @@ function ReadContent() {
 
   if (book === undefined) {
     return (
-      <main className="mx-auto max-w-5xl px-6 py-16">
-        <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
-          Pulling the volume…
-        </p>
-      </main>
+      <div className="flex min-h-screen items-center justify-center bg-parchment-50 text-ink-500">
+        <Loader2 size={22} className="animate-spin text-oxblood-600" />
+      </div>
     );
   }
   if (book === null) return notFound();
@@ -256,26 +255,30 @@ function ReadContent() {
 
   const available: Mode[] = [];
   if (book.pdf_url) available.push("pdf");
-  if (hasVoice) available.push("voice");
   if (book.epub_url) available.push("epub");
   if (book.audio_summary_url) available.push("audio");
 
   if (available.length === 0) {
     return (
-      <main className="mx-auto max-w-3xl px-6 py-16">
-        <div className="ml-card mt-8 p-8 text-center">
-          <p className="font-display text-2xl">Nothing to read yet.</p>
-          <p className="mt-3 text-sm text-ink-600">
-            Upload a PDF, EPUB, or audio summary to begin reading.
+      <main className="mx-auto max-w-2xl px-6 py-20">
+        <div className="ml-card p-8 text-center">
+          <p className="text-xl font-bold text-ink-900">Nothing to read yet</p>
+          <p className="mt-2 text-sm text-ink-600">
+            Upload a PDF, EPUB, or audio summary to start reading in Studio.
           </p>
+          <Link href={`/book/${bookId}`} className="mt-5 inline-block">
+            <Button variant="primary">Back to Book</Button>
+          </Link>
         </div>
       </main>
     );
   }
 
+  // Legacy ?mode=voice links cleanly open PDF (where Studio Voice Dock lives) or EPUB
+  const normalizedRequested = rawMode === "voice" ? "pdf" : (rawMode as Mode | null);
   const mode: Mode =
-    requestedMode && available.includes(requestedMode)
-      ? requestedMode
+    normalizedRequested && available.includes(normalizedRequested)
+      ? normalizedRequested
       : available[0];
 
   const timerMM = Math.floor(timerRemainingSec / 60)
@@ -293,49 +296,80 @@ function ReadContent() {
   );
 
   return (
-    <main
-      className={
-        "mx-auto pb-24 pt-5 sm:px-6 " +
-        (splitOpen ? "max-w-[1600px] px-2" : "max-w-6xl px-3")
-      }
-    >
-      {/* Top Studio Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b ml-hairline pb-3">
+    <div className="min-h-screen bg-parchment-100/75 pb-36">
+      {/* ONE Clean Persistent Chapter-Reader-Style Top Workspace Bar */}
+      <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b ml-hairline bg-surface/95 px-3 backdrop-blur-md sm:px-5">
+        {/* Left: Back + Book Title + Live % */}
         <div className="flex min-w-0 items-center gap-2.5">
           <Link
             href={`/book/${bookId}`}
-            className="flex items-center gap-1.5 text-sm text-ink-700 hover:text-ink-900"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ml-hairline bg-parchment-50 text-ink-700 transition-colors hover:bg-parchment-100 hover:text-ink-900"
+            title="Back to book details"
+            aria-label="Back to book"
           >
-            <ArrowLeft size={14} />
-            <span className="truncate font-display text-base">{book.title}</span>
+            <ArrowLeft size={15} />
           </Link>
-          {livePct !== null && (
-            <div className="hidden items-center gap-1.5 sm:flex">
-              <div className="h-1 w-20 overflow-hidden rounded-full bg-parchment-200">
-                <div
-                  className="h-full bg-oxblood-600"
-                  style={{ width: `${livePct}%` }}
-                />
+          <div className="min-w-0">
+            <h1 className="truncate text-sm font-semibold text-ink-900 sm:text-[0.95rem]">
+              {book.title}
+            </h1>
+            {livePct !== null && (
+              <div className="flex items-center gap-1.5">
+                <div className="h-1 w-16 overflow-hidden rounded-full bg-parchment-200">
+                  <div
+                    className="h-full bg-oxblood-600 transition-all"
+                    style={{ width: `${livePct}%` }}
+                  />
+                </div>
+                <span className="font-mono text-[0.65rem] text-ink-500">
+                  {livePct}%
+                </span>
               </div>
-              <span className="font-mono text-[0.65rem] text-ink-600">
-                {livePct}%
-              </span>
-            </div>
-          )}
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Center: Format Switcher (ONLY when multiple formats exist) */}
+        {available.length > 1 && (
+          <div className="hidden items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5 text-xs md:flex">
+            {available.map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() =>
+                  router.replace(`/book/${bookId}/read?mode=${m}`, {
+                    scroll: false,
+                  })
+                }
+                className={
+                  "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-medium uppercase transition-colors " +
+                  (mode === m
+                    ? "bg-surface text-ink-900 shadow-sm"
+                    : "text-ink-500 hover:text-ink-800")
+                }
+              >
+                {m === "pdf" && <FileText size={12} />}
+                {m === "epub" && <BookOpen size={12} />}
+                {m === "audio" && <Headphones size={12} />}
+                {m === "audio" ? "Summary" : m}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Right: Study Timer, Check Out, Ask Book, Split, Appearance, Notes */}
+        <div className="flex shrink-0 items-center gap-1.5">
           {/* Study Block Timer */}
-          <div className="inline-flex items-center gap-1 rounded-full border border-ink-500/25 bg-parchment-50 px-2 py-0.5 font-mono text-[0.62rem]">
+          <div className="hidden items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2 py-1 font-mono text-xs sm:inline-flex">
             <Timer
               size={12}
-              className={timerRunning ? "text-oxblood-700" : "text-ink-500"}
+              className={timerRunning ? "text-oxblood-600" : "text-ink-500"}
             />
             <button
               type="button"
               onClick={() => setTimerRunning((r) => !r)}
-              className="inline-flex items-center gap-1 font-medium text-ink-800 hover:text-oxblood-700"
-              title={timerRunning ? "Pause Study Block Timer" : "Start Study Block Timer"}
+              className="inline-flex items-center gap-1 font-semibold text-ink-800 hover:text-oxblood-700"
+              title={timerRunning ? "Pause Study Timer" : "Start Study Timer"}
             >
               {timerRunning ? <Pause size={10} /> : <Play size={10} />}
               {timerMM}:{timerSS}
@@ -349,7 +383,7 @@ function ReadContent() {
                 setTimerRemainingSec(m * 60);
                 setTimerRunning(false);
               }}
-              className="bg-transparent text-[0.6rem] text-ink-600 focus:outline-none"
+              className="bg-transparent text-[0.68rem] text-ink-500 focus:outline-none"
             >
               <option value={25}>25m</option>
               <option value={45}>45m</option>
@@ -363,127 +397,104 @@ function ReadContent() {
                 setTimerRemainingSec(timerPresetMin * 60);
               }}
               aria-label="Reset study timer"
-              title="Reset study timer"
-              className="text-ink-500 hover:text-ink-900"
+              className="text-ink-400 hover:text-ink-900"
             >
               <RotateCcw size={10} />
             </button>
           </div>
 
-          {/* 30-Second Session Check-Out */}
           <button
             type="button"
             onClick={() => setCheckoutOpen(true)}
-            className="inline-flex items-center gap-1 rounded-full border border-forest-600/35 bg-forest-50 px-2.5 py-1 font-mono text-[0.6rem] uppercase tracking-[0.12em] text-forest-700 hover:bg-forest-400/15"
-            title="Log your session takeaway & action item"
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-forest-600/30 bg-forest-50 px-2.5 text-xs font-semibold text-forest-700 hover:bg-forest-100/70"
+            title="Log session takeaway & action item"
           >
-            <CheckCircle2 size={12} />
-            <span className="hidden sm:inline">Check Out</span>
+            <CheckCircle2 size={13} />
+            <span className="hidden lg:inline">Check Out</span>
           </button>
 
-          {/* Ask This Book AI Study Companion */}
           <button
             type="button"
             onClick={() => setAskOpen(true)}
-            className="inline-flex items-center gap-1 rounded-full border border-oxblood-600/40 bg-oxblood-50 px-2.5 py-1 font-mono text-[0.6rem] uppercase tracking-[0.12em] text-oxblood-700 hover:bg-oxblood-400/20"
-            title="Ask questions about this book or passage"
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-oxblood-600/35 bg-oxblood-50 px-2.5 text-xs font-semibold text-oxblood-700 hover:bg-oxblood-100/80"
+            title="Ask AI Study Companion about this book"
           >
-            <Sparkles size={12} />
-            <span>Ask Book</span>
+            <Sparkles size={13} />
+            <span className="hidden sm:inline">Ask Book</span>
           </button>
 
-          {/* Side-by-Side Split View (Desktop) */}
-          {book.pdf_url && (
+          {book.pdf_url && mode === "pdf" && (
             <button
               type="button"
               onClick={() => setSplitOpen((v) => !v)}
               className={
-                "hidden items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-[0.6rem] uppercase tracking-[0.12em] lg:inline-flex " +
+                "hidden h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium lg:inline-flex " +
                 (splitOpen
-                  ? "border-oxblood-700 bg-oxblood-600 text-parchment-50"
-                  : "border-ink-500/25 bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                  ? "border-transparent bg-oxblood-600 text-white"
+                  : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
               }
               title="Toggle Side-by-Side Split View (Ctrl+\)"
             >
-              <Columns2 size={12} />
+              <Columns2 size={13} />
               Split
             </button>
           )}
 
-          {/* Appearance & Paper Tint */}
           <button
             type="button"
             onClick={() => setAppearanceOpen(true)}
-            className="inline-flex items-center gap-1 rounded-full border border-ink-500/25 bg-parchment-50 px-2.5 py-1 font-mono text-[0.6rem] uppercase tracking-[0.12em] text-ink-700 hover:bg-parchment-100"
+            className="inline-flex h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-semibold text-ink-700 hover:bg-parchment-100"
             title="Theme & PDF Paper Tint"
           >
-            <Palette size={12} />
-            Aa
+            <Palette size={13} />
+            <span>Aa</span>
           </button>
 
-          {/* Notebook */}
           <Link
             href={`/book/${bookId}/notes`}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ink-500/25 bg-parchment-50 px-2.5 py-1 font-mono text-[0.6rem] uppercase tracking-[0.12em] text-ink-700 hover:bg-parchment-100"
+            className="inline-flex h-8 items-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-medium text-ink-700 hover:bg-parchment-100"
+            title="Open Book Notebook"
           >
-            <NotebookPen size={12} />
-            <span className="hidden sm:inline">Notes</span>
+            <NotebookPen size={13} />
+            <span className="hidden md:inline">Notes</span>
           </Link>
         </div>
-      </div>
+      </header>
 
-      {/* Mode switcher */}
+      {/* Mobile Format Switcher (only if multiple formats exist) */}
       {available.length > 1 && (
-        <div className="my-3 flex flex-wrap items-center gap-1.5 font-mono text-[0.62rem] uppercase tracking-[0.15em]">
+        <div className="flex items-center justify-center gap-1.5 border-b ml-hairline bg-surface px-3 py-1.5 md:hidden">
           {available.map((m) => (
             <button
               key={m}
               type="button"
-              onClick={() => {
-                if (m === "voice") {
-                  audio.setExpanded(true);
-                  if (book.pdf_url) {
-                    router.replace(`/book/${bookId}/read?mode=pdf&voice=1`, {
-                      scroll: false,
-                    });
-                    return;
-                  }
-                }
+              onClick={() =>
                 router.replace(`/book/${bookId}/read?mode=${m}`, {
                   scroll: false,
-                });
-              }}
+                })
+              }
               className={
-                "flex items-center gap-1.5 rounded-full border px-2.5 py-1 " +
+                "inline-flex items-center gap-1 rounded-lg px-3 py-1 text-xs font-medium uppercase " +
                 (mode === m
-                  ? "border-oxblood-600/60 bg-oxblood-50 text-oxblood-700"
-                  : "border-ink-500/25 bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                  ? "bg-oxblood-600 text-white"
+                  : "bg-parchment-100 text-ink-600")
               }
             >
-              {m === "pdf" && <FileText size={11} />}
-              {m === "voice" && <Mic size={11} />}
-              {m === "epub" && <BookOpen size={11} />}
-              {m === "audio" && <Headphones size={11} />}
-              {m === "audio"
-                ? "summary"
-                : m === "voice"
-                  ? "studio voice"
-                  : m}
+              {m === "audio" ? "Summary" : m}
             </button>
           ))}
         </div>
       )}
 
-      {/* Primary + Optional Split-View Stage */}
-      <div
-        className={
-          "mt-3 " +
-          (splitOpen && mode === "pdf"
-            ? "grid grid-cols-1 gap-4 lg:grid-cols-2"
-            : "")
-        }
-      >
+      {/* Main Reading Stage */}
+      <main className={splitOpen && mode === "pdf" ? "grid grid-cols-1 lg:grid-cols-2" : ""}>
         <div>
+          {fileError && (
+            <div className="mx-auto my-8 max-w-md rounded-2xl border border-oxblood-600/30 bg-oxblood-50 p-5 text-center text-sm text-oxblood-700">
+              {fileError}
+            </div>
+          )}
+
           {mode === "pdf" && proxyUrls.pdf && (
             <PDFReader
               url={proxyUrls.pdf}
@@ -491,17 +502,12 @@ function ReadContent() {
               bookId={book.id}
               bookTitle={book.title}
               initialPage={livePage ?? progress?.current_page}
+              onPdfDocReady={audio.registerPdfDoc}
+              onRegisterLocate={audio.registerLocateHandler}
               currentReadingPage={audio.narratingPage}
               currentReadingParagraph={audio.narratingParagraph}
               studioVoiceBbox={audio.studioState?.bbox ?? null}
               voicePlaying={audio.playing}
-              onVoiceTogglePlay={hasVoice ? audio.toggle : undefined}
-              onVoiceNudgeBackward={
-                hasVoice ? () => audio.stepParagraph(-1) : undefined
-              }
-              onVoiceNudgeForward={
-                hasVoice ? () => audio.stepParagraph(1) : undefined
-              }
               onPlayFromPage={hasVoice ? audio.playFromPage : undefined}
               onAskBookPassage={(txt) => {
                 setAskPassage(txt);
@@ -518,79 +524,58 @@ function ReadContent() {
           )}
 
           {mode === "epub" && proxyUrls.epub && (
-            <EPUBReader
-              url={proxyUrls.epub}
-              userId={firebaseUser.uid}
-              bookId={book.id}
-              initialCfi={progress?.current_cfi}
-              chapterMap={book.epub_chapter_map}
-              externalPage={livePage}
-              currentReadingPage={audio.narratingPage}
-              currentReadingParagraph={audio.narratingParagraph}
-              onPercentChange={setLivePct}
-              onAskBookPassage={(txt) => {
-                setAskPassage(txt);
-                setAskOpen(true);
-              }}
-              enableStandaloneNeuralTts={!hasVoice}
-              idTokenGetter={idTokenGetter}
-            />
-          )}
-
-          {mode === "voice" && (
-            <div className="ml-card mt-2 px-6 py-12 text-center">
-              <p className="font-display text-xl text-ink-800">
-                {hasVoice
-                  ? "Studio Neural narration plays in the dock below."
-                  : "No narration available for this book yet."}
-              </p>
-              {hasVoice && (
-                <button
-                  type="button"
-                  onClick={() => audio.setExpanded(true)}
-                  className="mt-4 inline-flex items-center gap-1.5 rounded-sm border border-oxblood-700 bg-oxblood-600 px-4 py-2 text-sm font-medium text-parchment-50 hover:bg-oxblood-700"
-                >
-                  Open Voice & Sleep Timer
-                </button>
-              )}
+            <div className="mx-auto max-w-5xl px-3 py-5 sm:px-6">
+              <EPUBReader
+                url={proxyUrls.epub}
+                userId={firebaseUser.uid}
+                bookId={book.id}
+                initialCfi={progress?.current_cfi}
+                chapterMap={book.epub_chapter_map}
+                externalPage={livePage}
+                currentReadingPage={audio.narratingPage}
+                currentReadingParagraph={audio.narratingParagraph}
+                onPercentChange={setLivePct}
+                onAskBookPassage={(txt) => {
+                  setAskPassage(txt);
+                  setAskOpen(true);
+                }}
+                enableStandaloneNeuralTts={!hasVoice}
+                idTokenGetter={idTokenGetter}
+              />
             </div>
           )}
 
           {mode === "audio" && proxyUrls.audio && (
-            <AudioPlayer
-              url={proxyUrls.audio}
-              userId={firebaseUser.uid}
-              bookId={book.id}
-              initialSeconds={progress?.current_audio_seconds}
-              durationHint={book.audio_summary_duration_seconds}
-              onPercentChange={setLivePct}
-            />
+            <div className="mx-auto max-w-3xl px-4 py-8">
+              <AudioPlayer
+                url={proxyUrls.audio}
+                userId={firebaseUser.uid}
+                bookId={book.id}
+                initialSeconds={progress?.current_audio_seconds}
+                durationHint={book.audio_summary_duration_seconds}
+                onPercentChange={setLivePct}
+              />
+            </div>
           )}
 
-          {mode !== "voice" && !proxyUrls[mode as Exclude<Mode, "voice">] && (
-            <p className="py-10 text-center font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
-              Preparing the {mode} reader…
-            </p>
-          )}
+          {!fileError && !proxyUrls[mode] && <ReaderSkeleton kind={mode.toUpperCase()} />}
         </div>
 
-        {/* Secondary Split-View Pane */}
+        {/* Optional Split-View Secondary Pane (Desktop) */}
         {splitOpen && mode === "pdf" && (
-          <div className="hidden rounded-sm border ml-hairline bg-parchment-100/30 p-2 lg:block">
-            <div className="mb-2 flex items-center justify-between gap-2 border-b ml-hairline pb-2">
+          <div className="hidden border-l ml-hairline bg-parchment-50/50 lg:block">
+            <div className="sticky top-14 z-20 flex items-center justify-between gap-2 border-b ml-hairline bg-surface/95 px-3 py-2 backdrop-blur-md">
               <div className="flex min-w-0 flex-1 items-center gap-2">
-                <span className="font-mono text-[0.58rem] uppercase tracking-[0.15em] text-oxblood-700">
-                  Split Pane:
+                <span className="shrink-0 text-xs font-semibold text-oxblood-700">
+                  Split Pane
                 </span>
                 <select
                   aria-label="Secondary split pane book"
                   value={splitBookId}
                   onChange={(e) => setSplitBookId(e.target.value)}
-                  className="min-w-0 flex-1 rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-1 text-xs text-ink-900"
+                  className="min-w-0 flex-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1 text-xs text-ink-900"
                 >
-                  <option value={book.id}>
-                    {book.title} (Reference / Another Page)
-                  </option>
+                  <option value={book.id}>{book.title} (Reference Page)</option>
                   {allBooks
                     .filter((b) => b.id !== book.id)
                     .map((b) => (
@@ -603,9 +588,9 @@ function ReadContent() {
               <button
                 type="button"
                 onClick={() => setSplitOpen(false)}
-                className="rounded-sm px-2 py-0.5 font-mono text-xs text-ink-600 hover:bg-parchment-100"
+                className="rounded-lg px-2 py-1 text-xs font-medium text-ink-600 hover:bg-parchment-100"
               >
-                ✕ Close
+                Close
               </button>
             </div>
             {splitUrl ? (
@@ -621,28 +606,28 @@ function ReadContent() {
                 compact
               />
             ) : (
-              <p className="py-12 text-center font-mono text-xs text-ink-500">
-                Opening secondary pane…
-              </p>
+              <ReaderSkeleton kind="Split Pane" />
             )}
           </div>
         )}
-      </div>
+      </main>
 
-      {/* Mark-as-finished prompt */}
+      {/* Near-Finished Banner */}
       {livePct !== null && livePct >= 95 && progress?.status !== "finished" && (
-        <div className="mt-6 flex items-center justify-between gap-3 rounded-sm border border-forest-600/40 bg-forest-50 px-5 py-4">
-          <div>
-            <p className="font-display text-lg text-forest-600">
-              You’re nearly through. Mark as finished?
-            </p>
-            <p className="mt-1 text-xs text-ink-600">
-              You’ll be prompted for a rating and a closing note.
-            </p>
+        <div className="mx-auto mt-6 max-w-3xl px-4">
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-forest-600/35 bg-forest-50 px-5 py-4">
+            <div>
+              <p className="text-base font-semibold text-forest-700">
+                You’re nearly finished! Mark this book complete?
+              </p>
+              <p className="mt-0.5 text-xs text-ink-600">
+                Capture your rating and closing takeaway for your Passport.
+              </p>
+            </div>
+            <Link href={`/book/${bookId}?finish=1`}>
+              <Button variant="primary">Mark Finished</Button>
+            </Link>
           </div>
-          <Link href={`/book/${bookId}?finish=1`}>
-            <Button variant="primary">Mark finished</Button>
-          </Link>
         </div>
       )}
 
@@ -678,7 +663,7 @@ function ReadContent() {
       >
         <div className="space-y-5">
           <div>
-            <span className="block text-xs font-medium text-ink-700">
+            <span className="block text-xs font-semibold text-ink-700">
               Studio Theme
             </span>
             <div className="mt-2 grid grid-cols-3 gap-2">
@@ -700,7 +685,7 @@ function ReadContent() {
                     "rounded-xl border py-2 text-xs font-semibold transition-colors " +
                     (scheme === opt.id
                       ? "border-transparent bg-oxblood-600 text-white"
-                      : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                      : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
                   }
                 >
                   {opt.label}
@@ -710,11 +695,11 @@ function ReadContent() {
           </div>
 
           <div>
-            <span className="block text-xs font-medium text-ink-700">
+            <span className="block text-xs font-semibold text-ink-700">
               PDF Page Tint
             </span>
             <p className="mt-0.5 text-xs text-ink-500">
-              Reduces glare during long evening or weekend sprint blocks.
+              Reduces glare during evening sessions or weekend reading sprints.
             </p>
             <div className="mt-2 grid grid-cols-3 gap-2">
               {(
@@ -735,7 +720,7 @@ function ReadContent() {
                     "rounded-xl border py-2 text-xs font-semibold transition-colors " +
                     (paperTint === opt.id
                       ? "border-transparent bg-oxblood-600 text-white"
-                      : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                      : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
                   }
                 >
                   {opt.label}
@@ -745,6 +730,6 @@ function ReadContent() {
           </div>
         </div>
       </StudioDialog>
-    </main>
+    </div>
   );
 }

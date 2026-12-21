@@ -1,4 +1,4 @@
-const CACHE_NAME = "my-library-shell-v2";
+const CACHE_NAME = "my-library-shell-v3";
 const PRECACHE = ["/library", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
@@ -44,7 +44,8 @@ self.addEventListener("fetch", (event) => {
   if (
     url.pathname.startsWith("/_next/static/") ||
     url.pathname === "/icon.svg" ||
-    url.pathname === "/manifest.json"
+    url.pathname === "/manifest.json" ||
+    url.pathname === "/pdf.worker.min.mjs"
   ) {
     event.respondWith(
       caches.match(req).then(

@@ -2,23 +2,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { adminAuth, adminDb } from "@/lib/firebase/admin";
 import {
   DEFAULT_AI_SETTINGS,
+  complete,
   configuredProviders,
   getAiSettings,
+  type AiProvider,
 } from "@/lib/ai/provider";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-
-/**
- * GET  /api/admin/ai-settings — current provider + models, and which keys exist
- * PUT  /api/admin/ai-settings — save provider + model overrides
- *
- * Admin only. The settings doc is read and written exclusively through the
- * Admin SDK, so no Firestore rule grants clients access to it.
- *
- * API keys are never stored here or returned by this route — only booleans
- * saying whether each provider's environment variable is present.
- */
 
 async function requireAdmin(req: NextRequest) {
   const authHeader = req.headers.get("authorization") ?? "";
@@ -64,28 +55,34 @@ export async function PUT(req: NextRequest) {
 
   const body = (await req.json().catch(() => ({}))) as {
     provider?: string;
+    openrouter_smart_model?: string;
+    openrouter_fast_model?: string;
     anthropic_smart_model?: string;
     anthropic_fast_model?: string;
     openai_smart_model?: string;
     openai_fast_model?: string;
   };
 
-  if (body.provider !== "anthropic" && body.provider !== "openai") {
+  const validProviders: AiProvider[] = ["openrouter", "anthropic", "openai"];
+  if (!body.provider || !validProviders.includes(body.provider as AiProvider)) {
     return NextResponse.json(
-      { error: "provider must be 'anthropic' or 'openai'" },
+      { error: "provider must be 'openrouter', 'anthropic', or 'openai'" },
       { status: 400 },
     );
   }
+  const provider = body.provider as AiProvider;
 
-  // Refuse to select a provider whose key is missing — otherwise the failure
-  // surfaces later as a confusing 500 in the middle of an import.
   const configured = configuredProviders();
-  if (!configured[body.provider]) {
+  if (!configured[provider]) {
     const envName =
-      body.provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY";
+      provider === "openrouter"
+        ? "OPENROUTER_API_KEY"
+        : provider === "openai"
+          ? "OPENAI_API_KEY"
+          : "ANTHROPIC_API_KEY";
     return NextResponse.json(
       {
-        error: `Can't switch to ${body.provider}: ${envName} is not set. Add it to your Vercel environment variables and redeploy first.`,
+        error: `Can't switch to ${provider}: ${envName} is not set on Vercel.`,
       },
       { status: 409 },
     );
@@ -96,7 +93,15 @@ export async function PUT(req: NextRequest) {
 
   await adminDb.doc("settings/ai").set(
     {
-      provider: body.provider,
+      provider,
+      openrouter_smart_model: clean(
+        body.openrouter_smart_model,
+        DEFAULT_AI_SETTINGS.openrouterSmartModel,
+      ),
+      openrouter_fast_model: clean(
+        body.openrouter_fast_model,
+        DEFAULT_AI_SETTINGS.openrouterFastModel,
+      ),
       anthropic_smart_model: clean(
         body.anthropic_smart_model,
         DEFAULT_AI_SETTINGS.anthropicSmartModel,
@@ -120,4 +125,35 @@ export async function PUT(req: NextRequest) {
   );
 
   return NextResponse.json({ ok: true, settings: await getAiSettings() });
+}
+
+/** POST /api/admin/ai-settings — run a live connection test against the active AI provider. */
+export async function POST(req: NextRequest) {
+  const auth = await requireAdmin(req);
+  if (auth instanceof NextResponse) return auth;
+
+  const t0 = Date.now();
+  try {
+    const reply = await complete({
+      system: "You are a health check.",
+      user: "Reply with exactly: OK",
+      maxTokens: 20,
+      tier: "fast",
+      jsonMode: false,
+    });
+    return NextResponse.json({
+      ok: true,
+      reply: reply.trim().slice(0, 60),
+      ms: Date.now() - t0,
+    });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        ms: Date.now() - t0,
+      },
+      { status: 502 },
+    );
+  }
 }

@@ -227,7 +227,8 @@ function isHeaderOrFooterLine(
 
 export class StudioPdfModel {
   private doc: PdfJsDocLike;
-  private repeatedMarginsPromise: Promise<Set<string>> | null = null;
+  private repeatedMarginsCache: Set<string> = new Set();
+  private repeatedMarginsStarted = false;
   private sentenceCache = new Map<number, StudioSentence[]>();
   private smartTocPromise: Promise<SmartTocEntry[]> | null = null;
 
@@ -239,18 +240,23 @@ export class StudioPdfModel {
     return this.doc.numPages;
   }
 
-  private async getRepeatedMargins(): Promise<Set<string>> {
-    if (this.repeatedMarginsPromise) return this.repeatedMarginsPromise;
-    this.repeatedMarginsPromise = (async () => {
-      if (this.doc.numPages < 4) return new Set<string>();
+  /**
+   * Kick off lightweight background margin sampling AFTER first page plays,
+   * never blocking immediate first-sentence playback!
+   */
+  private warmRepeatedMarginsInBackground(): void {
+    if (this.repeatedMarginsStarted || this.doc.numPages < 6) return;
+    this.repeatedMarginsStarted = true;
+    void (async () => {
       const interior: number[] = [];
-      for (let p = 2; p < this.doc.numPages; p++) interior.push(p);
-      const step = Math.max(1, Math.floor(interior.length / 18));
-      const sampled = interior.filter((_, idx) => idx % step === 0).slice(0, 18);
+      for (let p = 3; p < this.doc.numPages; p++) interior.push(p);
+      const step = Math.max(1, Math.floor(interior.length / 8));
+      const sampled = interior.filter((_, idx) => idx % step === 0).slice(0, 8);
 
       const counts = new Map<string, number>();
       for (const p of sampled) {
         try {
+          await new Promise((r) => setTimeout(r, 80));
           const lines = await extractPageLines(this.doc, p);
           const seen = new Set<string>();
           for (const ln of lines) {
@@ -265,14 +271,15 @@ export class StudioPdfModel {
         } catch {}
       }
 
-      const threshold = sampled.length <= 6 ? 2 : 3;
+      const threshold = sampled.length <= 5 ? 2 : 3;
       const out = new Set<string>();
       for (const [norm, c] of counts.entries()) {
         if (c >= threshold) out.add(norm);
       }
-      return out;
+      if (out.size > 0) {
+        this.repeatedMarginsCache = out;
+      }
     })();
-    return this.repeatedMarginsPromise;
   }
 
   async getPageSentences(pageNumber: number): Promise<StudioSentence[]> {
@@ -280,7 +287,8 @@ export class StudioPdfModel {
     const hit = this.sentenceCache.get(pageNumber);
     if (hit) return hit;
 
-    const repeated = await this.getRepeatedMargins();
+    this.warmRepeatedMarginsInBackground();
+    const repeated = this.repeatedMarginsCache;
     const rawLines = await extractPageLines(this.doc, pageNumber);
     const bodyLines = rawLines.filter(
       (ln) => !isHeaderOrFooterLine(ln, pageNumber, repeated),
@@ -417,6 +425,9 @@ export class StudioPdfModel {
 
       for (let p = 1; p <= maxScan; p += step) {
         try {
+          if (p % 8 === 0) {
+            await new Promise((r) => setTimeout(r, 15));
+          }
           const lines = await extractPageLines(this.doc, p);
           for (let li = 0; li < Math.min(12, lines.length); li++) {
             const txt = lines[li].text.trim();

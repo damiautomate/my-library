@@ -131,15 +131,17 @@ export function AskBookDrawer({
         className="fixed inset-0 z-40 bg-ink-900/35 backdrop-blur-[1px]"
         onClick={onClose}
       />
-      <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l ml-hairline bg-parchment-50 shadow-paper-lg">
-        <header className="flex items-center justify-between border-b ml-hairline px-4 py-3.5">
-          <div className="flex items-center gap-2">
-            <Sparkles size={16} className="text-oxblood-700" />
+      <aside className="fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l ml-hairline bg-surface shadow-paper-lg">
+        <header className="flex items-center justify-between border-b ml-hairline px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-oxblood-50 text-oxblood-600">
+              <Sparkles size={16} />
+            </div>
             <div>
-              <h2 className="font-display text-lg leading-tight text-ink-900">
+              <h2 className="text-base font-bold leading-tight text-ink-900">
                 Ask This Book
               </h2>
-              <p className="font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-500">
+              <p className="text-xs text-ink-500">
                 Page {currentPage}
                 {chap.title ? ` · ${chap.title}` : ""}
               </p>
@@ -149,7 +151,7 @@ export function AskBookDrawer({
             type="button"
             onClick={onClose}
             aria-label="Close Study Companion"
-            className="rounded-sm p-1.5 text-ink-600 hover:bg-parchment-100"
+            className="rounded-lg p-1.5 text-ink-500 hover:bg-parchment-100"
           >
             <XIcon size={16} />
           </button>
@@ -260,7 +262,7 @@ export function AskBookDrawer({
             e.preventDefault();
             void askQuestion(input);
           }}
-          className="border-t ml-hairline bg-parchment-50 p-3"
+          className="border-t ml-hairline bg-surface p-3"
         >
           <div className="flex items-center gap-2">
             <input
@@ -268,13 +270,13 @@ export function AskBookDrawer({
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="Ask anything about this chapter or passage…"
-              className="flex-1 rounded-sm border border-ink-500/30 bg-parchment-50 px-3 py-2 text-sm text-ink-900 placeholder:text-ink-500/70 focus:border-ink-700 focus:outline-none"
+              className="flex-1 rounded-xl border ml-hairline bg-parchment-50 px-3.5 py-2 text-sm text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600 focus:outline-none"
             />
             <button
               type="submit"
               disabled={busy || !input.trim()}
               aria-label="Send question"
-              className="inline-flex items-center justify-center rounded-sm border border-oxblood-700 bg-oxblood-600 px-3 py-2 text-parchment-50 hover:bg-oxblood-700 disabled:opacity-40"
+              className="inline-flex items-center justify-center rounded-xl bg-oxblood-600 px-3.5 py-2 text-white hover:bg-oxblood-700 disabled:opacity-40"
             >
               <Send size={15} />
             </button>

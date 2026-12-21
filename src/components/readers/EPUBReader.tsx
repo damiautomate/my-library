@@ -211,10 +211,22 @@ export function EPUBReader({
               speed: epubSpeed,
             }),
           });
-          const data = await res.json();
-          if (!res.ok || !data.audioBase64) break;
+          const data = (await res.json()) as {
+            audioBase64?: string;
+            engine?: string;
+            error?: string;
+          };
+          if (!res.ok || !data.audioBase64) {
+            setSavedToast(data.error ?? `Voice error (${res.status})`);
+            setTimeout(() => setSavedToast(null), 3500);
+            break;
+          }
           b64Audio = data.audioBase64;
-        } catch {
+        } catch (e) {
+          setSavedToast(
+            e instanceof Error ? e.message : "Voice synthesis failed",
+          );
+          setTimeout(() => setSavedToast(null), 3500);
           break;
         } finally {
           setEpubTtsLoading(false);
@@ -851,7 +863,7 @@ export function EPUBReader({
   return (
     <div className="flex w-full flex-col gap-2">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-sm border ml-hairline bg-parchment-50 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border ml-hairline bg-surface px-3.5 py-2.5 shadow-paper">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
@@ -976,7 +988,7 @@ export function EPUBReader({
         </div>
       </div>
 
-      <div className="epub-container relative h-[calc(100vh-220px)] min-h-[480px] w-full overflow-hidden rounded-sm border ml-hairline bg-parchment-50 shadow-paper-lg md:h-[calc(100vh-200px)]">
+      <div className="epub-container relative h-[calc(100vh-220px)] min-h-[480px] w-full overflow-hidden rounded-2xl border ml-hairline bg-surface shadow-paper-lg md:h-[calc(100vh-200px)]">
       <ReactReader
         url={url}
         location={location}

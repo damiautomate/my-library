@@ -1,22 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
-import { synthesizeStudioNeural } from "@/lib/edge-tts";
 import { STUDIO_VOICES } from "@/lib/studio-voices";
+import { synthesizeWithFallback } from "@/lib/studio-tts-server";
 import { verifyRequestUser, verifyShareGrant } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-/**
- * GET /api/studio-tts — Return available Studio Neural voices.
- */
+/** GET /api/studio-tts — Return available Studio Neural voices. */
 export async function GET() {
   return NextResponse.json({ voices: STUDIO_VOICES });
 }
 
 /**
  * POST /api/studio-tts
- * Zero-cost Studio Neural speech synthesis with exact WordBoundary timing.
+ * Zero-cost Studio Neural speech synthesis with WordBoundary timing and
+ * automatic cloud neural failover so voice never breaks on any server IP.
  */
 export async function POST(req: NextRequest) {
   let body: {
@@ -50,9 +49,9 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const res = await synthesizeStudioNeural({
+    const res = await synthesizeWithFallback({
       text,
-      voiceId: body.voice,
+      voice: body.voice,
       speed: body.speed,
     });
 
@@ -64,6 +63,7 @@ export async function POST(req: NextRequest) {
       wordStarts: res.wordStarts,
       voiceId: res.voiceId,
       speed: res.speed,
+      engine: res.engine,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
