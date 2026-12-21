@@ -36,7 +36,7 @@ import { SessionCheckoutModal } from "@/components/readers/SessionCheckoutModal"
 import { Button } from "@/components/ui/Button";
 import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
-import { getBook, listBooks } from "@/lib/books";
+import { getBook, getCachedBook, listBooks } from "@/lib/books";
 import { proxyFileUrl } from "@/lib/cloudinary";
 import { getOfflineBookBlobUrl } from "@/lib/offline-cache";
 import { getProgress } from "@/lib/progress";
@@ -87,7 +87,9 @@ function ReadContent() {
   const { firebaseUser } = useAuth();
   const router = useRouter();
 
-  const [book, setBook] = useState<Book | null | undefined>(undefined);
+  const [book, setBook] = useState<Book | null | undefined>(() =>
+    bookId ? (getCachedBook(bookId) ?? undefined) : undefined,
+  );
   const [progress, setProgress] = useState<ReadingProgressDoc | null>(null);
   const [progressLoaded, setProgressLoaded] = useState<boolean>(false);
   const [livePct, setLivePct] = useState<number | null>(null);

@@ -17,8 +17,37 @@ export function PwaRegistrar() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     applyDomTheme(getAppTheme());
+    let cleanupSw: (() => void) | undefined;
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let reloaded = false;
+      const onControllerChange = () => {
+        if (!hadController || reloaded) return;
+        try {
+          const last = Number(
+            window.sessionStorage.getItem("ml.sw.reloaded") || "0",
+          );
+          if (Date.now() - last < 15000) return;
+          window.sessionStorage.setItem("ml.sw.reloaded", String(Date.now()));
+        } catch {}
+        reloaded = true;
+        window.location.reload();
+      };
+      navigator.serviceWorker.addEventListener(
+        "controllerchange",
+        onControllerChange,
+      );
+      cleanupSw = () =>
+        navigator.serviceWorker.removeEventListener(
+          "controllerchange",
+          onControllerChange,
+        );
+      navigator.serviceWorker
+        .register("/sw.js")
+        .then((reg) => {
+          void reg.update().catch(() => {});
+        })
+        .catch(() => {});
     }
     const onStorage = (ev: StorageEvent) => {
       if (ev.key === "ml-theme") {
@@ -35,7 +64,10 @@ export function PwaRegistrar() {
       }
     };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    return () => {
+      cleanupSw?.();
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
   return null;

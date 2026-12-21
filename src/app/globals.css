@@ -353,7 +353,7 @@ dialog.studio-modal::backdrop {
 @keyframes recallSlideNext {
   0% {
     opacity: 0;
-    transform: translateX(18px);
+    transform: translateX(26px);
   }
   100% {
     opacity: 1;
@@ -364,7 +364,7 @@ dialog.studio-modal::backdrop {
 @keyframes recallSlidePrev {
   0% {
     opacity: 0;
-    transform: translateX(-18px);
+    transform: translateX(-26px);
   }
   100% {
     opacity: 1;
@@ -382,16 +382,16 @@ dialog.studio-modal::backdrop {
 }
 
 .animate-recall-next {
-  animation: recallSlideNext 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: recallSlideNext 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-recall-prev {
-  animation: recallSlidePrev 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: recallSlidePrev 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-recall-progress {
   transform-origin: left center;
-  animation: recallProgressFill 8000ms linear forwards;
+  animation: recallProgressFill 5500ms linear forwards;
 }
 
 /* Legacy scrollbar fallback */

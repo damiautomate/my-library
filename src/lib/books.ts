@@ -158,6 +158,12 @@ export async function deleteBookForever(id: string): Promise<void> {
   clearPublishedBooksCache();
 }
 
+/** Instant synchronous lookup of a single published book from cache (0ms render on /book/[id] & /read). */
+export function getCachedBook(id: string): Book | null {
+  const list = getCachedPublishedBooks();
+  return list.find((b) => b.id === id) ?? null;
+}
+
 export async function getBook(id: string): Promise<Book | null> {
   const snap = await getDoc(doc(db, BOOKS, id));
   if (!snap.exists()) return null;

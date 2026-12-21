@@ -89,6 +89,7 @@ if (typeof window !== "undefined") {
 type MarkupTool = "read" | "highlight" | "underline" | "ink" | "text" | "eraser";
 type SwatchName = "yellow" | "green" | "blue" | "pink" | "violet";
 type ViewMode = "scroll" | "single";
+type ZoomMode = "percent" | "fit-width" | "fit-page";
 type DockTab = "toc" | "notes" | "search";
 
 const STUDIO_SWATCHES: Array<{ name: SwatchName; hex: string; label: string }> = [
@@ -99,7 +100,7 @@ const STUDIO_SWATCHES: Array<{ name: SwatchName; hex: string; label: string }> =
   { name: "violet", hex: "#8B5CF6", label: "Violet" },
 ];
 
-const ZOOM_PRESETS = [0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0] as const;
+const ZOOM_PRESETS = [0.75, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0] as const;
 
 export interface PDFReaderProps {
   url: string;
@@ -259,9 +260,33 @@ export function PDFReader({
 
   const [numPages, setNumPages] = useState<number | null>(null);
   const [page, setPage] = useState<number>(Math.max(1, initialPage ?? 1));
+  const [naturalPagePt, setNaturalPagePt] = useState<{
+    w: number;
+    h: number;
+  } | null>(null);
+  const [pageMetricsReady, setPageMetricsReady] = useState<boolean>(false);
   const [pageAspectRatio, setPageAspectRatio] = useState<number>(1.38);
   const [containerWidth, setContainerWidth] = useState<number>(760);
-  const [scale, setScale] = useState<number>(1);
+  const [viewportHeight, setViewportHeight] = useState<number>(800);
+  const [zoomMode, setZoomMode] = useState<ZoomMode>(() => {
+    if (typeof window !== "undefined") {
+      const saved = window.localStorage.getItem("ml.reader.zoomMode");
+      if (saved === "percent" || saved === "fit-width" || saved === "fit-page") {
+        return saved;
+      }
+    }
+    return "percent";
+  });
+  const [scale, setScale] = useState<number>(() => {
+    if (typeof window !== "undefined") {
+      const saved = Number(window.localStorage.getItem("ml.reader.zoomScale"));
+      if (Number.isFinite(saved) && saved >= MIN_SCALE && saved <= MAX_SCALE) {
+        return saved;
+      }
+    }
+    // 115% natural point scale matches Chapter Reader Studio's crisp paperback & textbook sizing
+    return 1.15;
+  });
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (typeof window !== "undefined") {
       const saved = window.localStorage.getItem("ml.reader.viewMode");
@@ -346,8 +371,12 @@ export function PDFReader({
   const containerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const pageSlotRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const programmaticScrollUntilRef = useRef<number>(0);
+  const programmaticScrollUntilRef = useRef<number>(
+    (initialPage ?? 1) > 1 ? Date.now() + 3000 : 0,
+  );
   const initialScrolledRef = useRef(false);
+  const zoomAnchorRef = useRef<{ page: number; relY: number } | null>(null);
+  const prevRenderSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const pinchStartRef = useRef<{ dist: number; baseScale: number } | null>(null);
   const isPointerSelectingRef = useRef(false);
   const pendingSingleScrollRef = useRef<{
@@ -425,8 +454,11 @@ export function PDFReader({
     function measure() {
       if (!stageRef.current) return;
       const w = stageRef.current.clientWidth;
-      const maxReadable = compact ? w - 12 : Math.min(980, w - 24);
+      const maxReadable = compact ? w - 12 : Math.min(1100, w - 28);
       setContainerWidth(Math.max(280, maxReadable));
+      if (typeof window !== "undefined") {
+        setViewportHeight(window.innerHeight);
+      }
     }
     measure();
     const ro =
@@ -440,6 +472,79 @@ export function PDFReader({
       window.removeEventListener("resize", measure);
     };
   }, [compact, dockOpen, zenMode]);
+
+  // Capture exact scroll anchor on current page BEFORE any zoom/layout resize so zooming NEVER jumps pages!
+  const captureZoomAnchor = useCallback(() => {
+    if (viewMode !== "scroll" || !numPages) return;
+    const curPg = pageRef.current;
+    const slot = pageSlotRefs.current.get(curPg);
+    const topOffset = compact ? 16 : isFullscreen ? 64 : 112;
+    let relY = 0;
+    if (slot) {
+      const r = slot.getBoundingClientRect();
+      relY = Math.max(
+        0,
+        Math.min(0.92, (topOffset - r.top) / Math.max(1, r.height)),
+      );
+    }
+    zoomAnchorRef.current = { page: curPg, relY };
+    programmaticScrollUntilRef.current = Date.now() + 1200;
+  }, [viewMode, numPages, compact, isFullscreen]);
+
+  const applyZoomPercent = useCallback(
+    (nextScale: number) => {
+      const clamped = Math.max(
+        MIN_SCALE,
+        Math.min(MAX_SCALE, Number(nextScale.toFixed(2))),
+      );
+      captureZoomAnchor();
+      setZoomMode("percent");
+      setScale(clamped);
+      try {
+        window.localStorage.setItem("ml.reader.zoomMode", "percent");
+        window.localStorage.setItem("ml.reader.zoomScale", String(clamped));
+      } catch {}
+    },
+    [captureZoomAnchor],
+  );
+
+  const applyZoomMode = useCallback(
+    (mode: ZoomMode) => {
+      captureZoomAnchor();
+      setZoomMode(mode);
+      try {
+        window.localStorage.setItem("ml.reader.zoomMode", mode);
+      } catch {}
+    },
+    [captureZoomAnchor],
+  );
+
+  const stepZoom = useCallback(
+    (dir: -1 | 1) => {
+      if (zoomMode !== "percent") {
+        // From fit-width / fit-page step around 115% (matching Chapter Reader Studio)
+        const baseIdx = ZOOM_PRESETS.indexOf(1.15);
+        const target =
+          ZOOM_PRESETS[
+            Math.max(0, Math.min(ZOOM_PRESETS.length - 1, baseIdx + dir))
+          ];
+        applyZoomPercent(target);
+        return;
+      }
+      const next = Number((scale + dir * SCALE_STEP).toFixed(2));
+      applyZoomPercent(next);
+    },
+    [zoomMode, scale, applyZoomPercent],
+  );
+
+  // Reset metrics cleanly when switching PDFs
+  useEffect(() => {
+    initialScrolledRef.current = false;
+    prevRenderSizeRef.current = { w: 0, h: 0 };
+    zoomAnchorRef.current = null;
+    setPageMetricsReady(false);
+    setNaturalPagePt(null);
+  }, [url]);
 
   const switchViewMode = useCallback((next: ViewMode) => {
     setViewMode(next);
@@ -669,18 +774,24 @@ export function PDFReader({
       },
     ) => {
       setLoadError(null);
-      setNumPages(info.numPages);
       onPdfDocReady?.(info);
 
+      // Sample body/current page point dimensions BEFORE committing numPages so paperbacks render at natural book width and initial scroll hits exact page!
+      const startPage = Math.max(1, Math.min(info.numPages, pageRef.current));
+      const samplePageNum =
+        startPage > 1 ? startPage : info.numPages >= 5 ? 5 : 1;
       try {
-        const p1 = await info.getPage(1);
-        const vp = p1.getViewport({ scale: 1 });
+        const pSample = await info.getPage(samplePageNum);
+        const vp = pSample.getViewport({ scale: 1 });
         if (vp.width > 0 && vp.height > 0) {
+          setNaturalPagePt({ w: vp.width, h: vp.height });
           setPageAspectRatio(vp.height / vp.width);
         }
       } catch {}
 
-      const startPage = Math.max(1, Math.min(info.numPages, pageRef.current));
+      setNumPages(info.numPages);
+      setPageMetricsReady(true);
+
       const pct = Math.round(
         ((startPage - 1) / Math.max(1, info.numPages - 1)) * 100,
       );
@@ -717,25 +828,36 @@ export function PDFReader({
     };
   }, [onPdfDocReady]);
 
-  // Scroll to resumed page once numPages is ready (shield IntersectionObserver during jump!)
+  // Scroll to resumed page once BOTH numPages and natural page dimensions are ready (shield IntersectionObserver during jump!)
   useEffect(() => {
     if (
       viewMode !== "scroll" ||
       !numPages ||
+      !pageMetricsReady ||
       initialScrolledRef.current ||
       page <= 1
     ) {
       return;
     }
     initialScrolledRef.current = true;
-    programmaticScrollUntilRef.current = Date.now() + 2000;
-    const t = window.setTimeout(() => {
-      programmaticScrollUntilRef.current = Date.now() + 1200;
+    const scrollToResume = () => {
+      programmaticScrollUntilRef.current = Date.now() + 1400;
       const slot = pageSlotRefs.current.get(page);
-      slot?.scrollIntoView({ behavior: "auto", block: "start" });
-    }, 140);
-    return () => window.clearTimeout(t);
-  }, [viewMode, numPages, page]);
+      if (slot) {
+        const topOffset = compact ? 16 : isFullscreen ? 64 : 112;
+        const targetY =
+          slot.getBoundingClientRect().top + window.scrollY - topOffset;
+        window.scrollTo({ top: Math.max(0, targetY), behavior: "auto" });
+      }
+    };
+    scrollToResume();
+    const t1 = window.setTimeout(scrollToResume, 120);
+    const t2 = window.setTimeout(scrollToResume, 360);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [viewMode, numPages, pageMetricsReady, page, compact, isFullscreen]);
 
   // Lazy Smart Auto-TOC: ONLY scan document headings if user opens Contents & no embedded TOC exists
   useEffect(() => {
@@ -787,6 +909,7 @@ export function PDFReader({
           else visibleRatios.delete(pg);
         }
         if (Date.now() < programmaticScrollUntilRef.current) return;
+        if (pageRef.current > 1 && !initialScrolledRef.current) return;
         let bestPage: number | null = null;
         let bestRatio = -1;
         visibleRatios.forEach((ratio, pg) => {
@@ -990,15 +1113,15 @@ export function PDFReader({
         jumpTo(numPages);
       } else if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
-        setScale((s) => Math.min(MAX_SCALE, Number((s + SCALE_STEP).toFixed(2))));
+        stepZoom(1);
       } else if ((e.ctrlKey || e.metaKey) && e.key === "-") {
         e.preventDefault();
-        setScale((s) => Math.max(MIN_SCALE, Number((s - SCALE_STEP).toFixed(2))));
+        stepZoom(-1);
       }
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [compact, go, jumpTo, jumpBack, jumpForward, numPages, toggleBookmark, showMarkupBar]);
+  }, [compact, go, jumpTo, jumpBack, jumpForward, numPages, toggleBookmark, showMarkupBar, stepZoom]);
 
   // Two-finger pinch-to-zoom on touch devices
   function onTouchStart(e: React.TouchEvent) {
@@ -1014,14 +1137,9 @@ export function PDFReader({
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       const dist = Math.hypot(dx, dy);
       if (pinchStartRef.current.dist > 10) {
-        const nextScale = Math.max(
-          MIN_SCALE,
-          Math.min(
-            MAX_SCALE,
-            pinchStartRef.current.baseScale * (dist / pinchStartRef.current.dist),
-          ),
-        );
-        setScale(Number(nextScale.toFixed(2)));
+        const nextScale =
+          pinchStartRef.current.baseScale * (dist / pinchStartRef.current.dist);
+        applyZoomPercent(nextScale);
       }
     }
   }
@@ -1396,8 +1514,62 @@ export function PDFReader({
     else setPageInput(String(page));
   }
 
-  const renderWidth = Math.round(containerWidth * scale);
+  // Natural PDF dimensions matching Chapter Reader Studio (wPt * 1.18 * scale) so paperbacks stay sleek and textbooks stay crisp!
+  const renderWidth = useMemo(() => {
+    if (zoomMode === "fit-width") {
+      return Math.max(260, Math.min(1040, containerWidth));
+    }
+    if (zoomMode === "fit-page") {
+      const availH = Math.max(320, viewportHeight - (compact ? 110 : 175));
+      return Math.max(
+        260,
+        Math.min(containerWidth, Math.round(availH / Math.max(0.4, pageAspectRatio))),
+      );
+    }
+    const basePtW = naturalPagePt?.w ?? 520;
+    const naturalPx = Math.round(basePtW * 1.18 * scale);
+    // On narrow phones/split-pane at default zoom (<= 115%), fit cleanly within stage; allow full zoom-in above 115%
+    if (scale <= 1.16 && (compact || containerWidth < 680)) {
+      return Math.max(260, Math.min(containerWidth, naturalPx));
+    }
+    return Math.max(260, Math.min(1680, naturalPx));
+  }, [zoomMode, containerWidth, viewportHeight, compact, pageAspectRatio, naturalPagePt, scale]);
+
   const placeholderHeight = Math.round(renderWidth * pageAspectRatio);
+
+  // Restore exact anchored page & vertical fraction synchronously whenever zoom or viewport width resizes!
+  useLayoutEffect(() => {
+    if (viewMode !== "scroll" || !numPages) return;
+    const prev = prevRenderSizeRef.current;
+    const sizeChanged =
+      prev.w > 0 && (prev.w !== renderWidth || prev.h !== placeholderHeight);
+    prevRenderSizeRef.current = { w: renderWidth, h: placeholderHeight };
+
+    const anchor =
+      zoomAnchorRef.current ??
+      (sizeChanged && (initialScrolledRef.current || pageRef.current === 1)
+        ? { page: pageRef.current, relY: 0 }
+        : null);
+    if (!anchor) return;
+    zoomAnchorRef.current = null;
+
+    programmaticScrollUntilRef.current = Date.now() + 1200;
+    const restore = () => {
+      const slot = pageSlotRefs.current.get(anchor.page);
+      if (!slot) return;
+      const topOffset = compact ? 16 : isFullscreen ? 64 : 112;
+      const targetY =
+        slot.getBoundingClientRect().top +
+        window.scrollY +
+        anchor.relY * slot.offsetHeight -
+        topOffset;
+      window.scrollTo({ top: Math.max(0, targetY), behavior: "auto" });
+    };
+    restore();
+    const raf = window.requestAnimationFrame(restore);
+    return () => window.cancelAnimationFrame(raf);
+  }, [renderWidth, placeholderHeight, viewMode, numPages, compact, isFullscreen]);
+
   const swatchHexFor = (name: SwatchName) =>
     STUDIO_SWATCHES.find((s) => s.name === name)?.hex ?? "#E8C766";
 
@@ -1706,49 +1878,55 @@ export function PDFReader({
             <div className="flex items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5">
               <button
                 type="button"
-                onClick={() =>
-                  setScale((s) =>
-                    Math.max(MIN_SCALE, Number((s - SCALE_STEP).toFixed(2))),
-                  )
-                }
+                onClick={() => stepZoom(-1)}
                 className="rounded-lg p-1 text-ink-700 hover:bg-surface"
                 aria-label="Zoom out"
+                title="Zoom out (Ctrl+-)"
               >
                 <ZoomOut size={14} />
               </button>
               <select
                 aria-label="Zoom level"
                 value={
-                  ZOOM_PRESETS.some((z) => Math.abs(z - scale) < 0.02)
-                    ? String(
-                        ZOOM_PRESETS.find((z) => Math.abs(z - scale) < 0.02),
-                      )
-                    : "custom"
+                  zoomMode === "fit-width"
+                    ? "fit-width"
+                    : zoomMode === "fit-page"
+                      ? "fit-page"
+                      : ZOOM_PRESETS.some((z) => Math.abs(z - scale) < 0.02)
+                        ? String(
+                            ZOOM_PRESETS.find((z) => Math.abs(z - scale) < 0.02),
+                          )
+                        : "custom"
                 }
                 onChange={(e) => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) setScale(v);
+                  const val = e.target.value;
+                  if (val === "fit-width" || val === "fit-page") {
+                    applyZoomMode(val);
+                  } else {
+                    const v = Number(val);
+                    if (Number.isFinite(v)) applyZoomPercent(v);
+                  }
                 }}
                 className="bg-transparent px-1 font-mono text-[0.7rem] font-semibold text-ink-800 focus:outline-none"
               >
-                {!ZOOM_PRESETS.some((z) => Math.abs(z - scale) < 0.02) && (
-                  <option value="custom">{Math.round(scale * 100)}%</option>
-                )}
+                {zoomMode === "percent" &&
+                  !ZOOM_PRESETS.some((z) => Math.abs(z - scale) < 0.02) && (
+                    <option value="custom">{Math.round(scale * 100)}%</option>
+                  )}
                 {ZOOM_PRESETS.map((z) => (
                   <option key={z} value={String(z)}>
-                    {z === 1.0 ? "Fit 100%" : `${Math.round(z * 100)}%`}
+                    {Math.round(z * 100)}%
                   </option>
                 ))}
+                <option value="fit-width">Fit width</option>
+                <option value="fit-page">Fit page</option>
               </select>
               <button
                 type="button"
-                onClick={() =>
-                  setScale((s) =>
-                    Math.min(MAX_SCALE, Number((s + SCALE_STEP).toFixed(2))),
-                  )
-                }
+                onClick={() => stepZoom(1)}
                 className="rounded-lg p-1 text-ink-700 hover:bg-surface"
                 aria-label="Zoom in"
+                title="Zoom in (Ctrl++)"
               >
                 <ZoomIn size={14} />
               </button>
@@ -2244,7 +2422,9 @@ export function PDFReader({
                     className="relative scroll-mt-28 overflow-hidden rounded-lg bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.05)] ring-1 ring-ink-900/5"
                     style={{
                       width: renderWidth,
-                      minHeight: shouldRender ? undefined : placeholderHeight,
+                      minHeight: shouldRender
+                        ? Math.round(placeholderHeight * 0.96)
+                        : placeholderHeight,
                     }}
                   >
                     {shouldRender ? (

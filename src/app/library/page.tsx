@@ -325,7 +325,7 @@ function TodayDeskWorkspace() {
         ]
       : null;
 
-  // Auto-advance Daily Recall smoothly every 8 seconds (pauses on hover, pause toggle, or expanded modal!)
+  // Auto-advance Daily Recall smoothly every 5.5 seconds (pauses on hover, pause toggle, or expanded modal!)
   useEffect(() => {
     if (
       !recallAutoPlay ||
@@ -335,11 +335,11 @@ function TodayDeskWorkspace() {
     ) {
       return;
     }
-    const id = window.setInterval(() => {
+    const id = window.setTimeout(() => {
       setRecallSlideDir("next");
       setRecallIndex((i) => i + 1);
-    }, 8000);
-    return () => window.clearInterval(id);
+    }, 5500);
+    return () => window.clearTimeout(id);
   }, [
     recallAutoPlay,
     recallHoverPaused,
@@ -758,6 +758,12 @@ function TodayDeskWorkspace() {
                         ({(((recallIndex % recallCandidates.length) + recallCandidates.length) % recallCandidates.length) + 1}/{recallCandidates.length})
                       </span>
                     )}
+                    {recallCandidates.length > 1 &&
+                      (!recallAutoPlay || recallHoverPaused) && (
+                        <span className="rounded-full bg-parchment-100 px-1.5 py-0.5 text-[10px] font-medium text-ink-500">
+                          Paused
+                        </span>
+                      )}
                   </span>
                   <div className="flex items-center gap-0.5">
                     {recallCandidates.length > 1 && (
@@ -890,15 +896,15 @@ function TodayDeskWorkspace() {
                   </Link>
                 </div>
 
-                {/* Subtle Auto-Slide Timer Bar along bottom edge */}
+                {/* Auto-Slide Timer Bar along bottom edge */}
                 {recallAutoPlay &&
                   !recallHoverPaused &&
                   expandedRecallNote === null &&
                   recallCandidates.length > 1 && (
-                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-parchment-200/60">
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] bg-parchment-200/70">
                       <div
                         key={`prog-${dailyRecallGem.id}-${recallIndex}`}
-                        className="animate-recall-progress h-full w-full bg-forest-600/65"
+                        className="animate-recall-progress h-full w-full bg-forest-600/80"
                       />
                     </div>
                   )}

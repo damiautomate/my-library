@@ -30,7 +30,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { Textarea } from "@/components/ui/Input";
 import { ReadingProgress } from "@/components/library/ReadingProgress";
-import { getBook } from "@/lib/books";
+import { getBook, getCachedBook } from "@/lib/books";
 import { useAuth } from "@/contexts/AuthContext";
 import {
   setStatus,
@@ -77,7 +77,9 @@ function BookDetailContent() {
   const bookId = params?.bookId;
   const { isAdmin, firebaseUser } = useAuth();
 
-  const [book, setBook] = useState<Book | null | undefined>(undefined);
+  const [book, setBook] = useState<Book | null | undefined>(() =>
+    bookId ? (getCachedBook(bookId) ?? undefined) : undefined,
+  );
   const [progress, setProgress] = useState<ReadingProgressDoc | null>(null);
   const [showFinish, setShowFinish] = useState(false);
   const [savedOffline, setSavedOffline] = useState(false);

@@ -4,8 +4,10 @@ import {
   Lora,
   JetBrains_Mono,
 } from "next/font/google";
+import { Suspense } from "react";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { PwaRegistrar } from "@/components/pwa/PwaRegistrar";
+import { NavigationProgress } from "@/components/ui/NavigationProgress";
 import "./globals.css";
 
 const jakartaSans = Plus_Jakarta_Sans({
@@ -70,6 +72,9 @@ export default function RootLayout({
       </head>
       <body className="font-sans text-ink-900 antialiased">
         <PwaRegistrar />
+        <Suspense fallback={null}>
+          <NavigationProgress />
+        </Suspense>
         <AuthProvider>{children}</AuthProvider>
       </body>
     </html>
