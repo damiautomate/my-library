@@ -60,6 +60,7 @@ function normTitle(s: string): string {
     .replace(/^_?oceanofpdf\.com[_-]?/i, "")
     .replace(/\b(z-lib\.org|libgen|pdfdrive)\b/gi, "")
     .replace(/\.[a-z0-9]{2,4}$/i, "")
+    .replace(/['’`]/g, "")
     .replace(/[_]+/g, " ")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
