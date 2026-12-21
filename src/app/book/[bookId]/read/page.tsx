@@ -82,12 +82,14 @@ function ReadContent() {
   const bookId = params?.bookId;
   const search = useSearchParams();
   const rawMode = search.get("mode");
+  const requestedPageParam = Number(search.get("page") || 0);
   const requestedMinutes = Number(search.get("minutes") || 0);
   const { firebaseUser } = useAuth();
   const router = useRouter();
 
   const [book, setBook] = useState<Book | null | undefined>(undefined);
   const [progress, setProgress] = useState<ReadingProgressDoc | null>(null);
+  const [progressLoaded, setProgressLoaded] = useState<boolean>(false);
   const [livePct, setLivePct] = useState<number | null>(null);
   const [livePage, setLivePage] = useState<number | null>(null);
   const [sessionStartPage, setSessionStartPage] = useState<number>(1);
@@ -253,13 +255,71 @@ function ReadContent() {
 
   useEffect(() => {
     if (!firebaseUser || !bookId) return;
-    getProgress(firebaseUser.uid, bookId).then((p) => {
-      setProgress(p);
-      setLivePct(p?.current_percent ?? null);
-      setLivePage(p?.current_page ?? null);
-      setSessionStartPage(p?.current_page ?? 1);
-    });
-  }, [firebaseUser, bookId]);
+    let cancelled = false;
+    setProgressLoaded(false);
+
+    // Check instant localStorage fallback (in case user exited and reopened immediately)
+    let localPage: number | null = null;
+    let localTs = 0;
+    try {
+      const raw = window.localStorage.getItem(
+        `ml.resume.${firebaseUser.uid}.${bookId}`,
+      );
+      if (raw) {
+        const parsed = JSON.parse(raw) as { page?: number; updatedAt?: number };
+        if (typeof parsed.page === "number" && parsed.page >= 1) {
+          localPage = parsed.page;
+          localTs = parsed.updatedAt ?? 0;
+        }
+      }
+      const vraw = window.localStorage.getItem(
+        `ml.voiceCursor.${firebaseUser.uid}.${bookId}`,
+      );
+      if (vraw) {
+        const vp = JSON.parse(vraw) as { page?: number; updatedAt?: number };
+        if (
+          typeof vp.page === "number" &&
+          vp.page >= 1 &&
+          (vp.updatedAt ?? 0) > localTs
+        ) {
+          localPage = vp.page;
+          localTs = vp.updatedAt ?? 0;
+        }
+      }
+    } catch {}
+
+    getProgress(firebaseUser.uid, bookId)
+      .then((p) => {
+        if (cancelled) return;
+        setProgress(p);
+        setLivePct(p?.current_percent ?? null);
+        const cloudMs =
+          (
+            p?.last_read_at as { toMillis?: () => number } | undefined
+          )?.toMillis?.() ?? 0;
+        const resolvedPage =
+          requestedPageParam >= 1
+            ? requestedPageParam
+            : localPage && localTs > cloudMs + 1500
+              ? localPage
+              : (p?.current_page ?? localPage ?? 1);
+        setLivePage(resolvedPage);
+        setSessionStartPage(resolvedPage);
+        setProgressLoaded(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          const fallback =
+            requestedPageParam >= 1 ? requestedPageParam : (localPage ?? 1);
+          setLivePage(fallback);
+          setSessionStartPage(fallback);
+          setProgressLoaded(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, bookId, requestedPageParam]);
 
   const idTokenGetter = useCallback(async () => {
     if (!firebaseUser) return null;
@@ -570,13 +630,13 @@ function ReadContent() {
             </div>
           )}
 
-          {mode === "pdf" && proxyUrls.pdf && (
+          {mode === "pdf" && proxyUrls.pdf && progressLoaded && (
             <PDFReader
               url={proxyUrls.pdf}
               userId={firebaseUser.uid}
               bookId={book.id}
               bookTitle={book.title}
-              initialPage={livePage ?? progress?.current_page}
+              initialPage={livePage ?? progress?.current_page ?? 1}
               onPdfDocReady={audio.registerPdfDoc}
               onRegisterLocate={audio.registerLocateHandler}
               currentReadingPage={audio.narratingPage}
@@ -604,7 +664,7 @@ function ReadContent() {
             />
           )}
 
-          {mode === "epub" && proxyUrls.epub && (
+          {mode === "epub" && proxyUrls.epub && progressLoaded && (
             <div className="mx-auto max-w-5xl px-3 py-5 sm:px-6">
               <EPUBReader
                 url={proxyUrls.epub}
@@ -639,7 +699,9 @@ function ReadContent() {
             </div>
           )}
 
-          {!fileError && !proxyUrls[mode] && <ReaderSkeleton kind={mode.toUpperCase()} />}
+          {!fileError && (!proxyUrls[mode] || !progressLoaded) && (
+            <ReaderSkeleton kind={mode.toUpperCase()} />
+          )}
         </div>
 
         {/* Optional Split-View Secondary Pane (Desktop) */}

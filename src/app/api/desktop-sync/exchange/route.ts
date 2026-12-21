@@ -466,12 +466,15 @@ export async function POST(req: NextRequest) {
         // Highlights, Underlines, and Text Callouts ALSO sync into `book_notes` so they
         // appear in Book Notebook, PDFReader highlights, AND Daily Recall!
         const quoteText = typeof item.quote === "string" ? item.quote.trim() : "";
+        const rawNoteField = (item as unknown as Record<string, unknown>).note;
         const commentText =
-          typeof item.comment === "string"
+          typeof item.comment === "string" && item.comment.trim()
             ? item.comment.trim()
-            : typeof item.text === "string"
-              ? item.text.trim()
-              : "";
+            : typeof rawNoteField === "string" && rawNoteField.trim()
+              ? rawNoteField.trim()
+              : typeof item.text === "string"
+                ? item.text.trim()
+                : "";
 
         if (
           (item.type === "highlight" ||
@@ -483,15 +486,18 @@ export async function POST(req: NextRequest) {
           const prevNote = existingNoteDocs.get(hlDocId);
           const hexColor = SWATCH_TO_HEX[item.color] ?? "#E8C766";
           const noteRects = desktopRectsToNoteRects(item.rects);
+          // Any highlight/underline carrying a personal comment is promoted to "insight"
+          // so personal notes stand out clearly alongside highlights (while keeping rects on-page!).
           const noteType =
             item.type === "text"
               ? "reflection"
-              : commentText && !quoteText
-                ? "reflection"
+              : commentText
+                ? "insight"
                 : "highlight";
 
           const needsWrite =
             !prevNote ||
+            String(prevNote.type ?? "") !== noteType ||
             String(prevNote.quote ?? "") !== quoteText ||
             String(prevNote.body ?? "") !== commentText;
 
@@ -602,11 +608,22 @@ export async function POST(req: NextRequest) {
     for (const [page0Key, rawVal] of Object.entries(desktopNotesRaw)) {
       const page0 = Number(page0Key);
       if (!Number.isInteger(page0) || page0 < 0) continue;
-      const text = typeof rawVal === "string" ? rawVal.trim() : "";
+      const text =
+        typeof rawVal === "string"
+          ? rawVal.trim()
+          : rawVal &&
+              typeof rawVal === "object" &&
+              typeof (rawVal as { text?: unknown }).text === "string"
+            ? String((rawVal as { text?: string }).text).trim()
+            : "";
       const existingCloud = cloudPageNotes[page0Key];
       const noteDocId = `${ownerUid}_desk_${bookId}_p${page0 + 1}`;
       if (text) {
-        if (!existingCloud || dNotesSec >= existingCloud.updatedSec) {
+        if (
+          !existingCloud ||
+          dNotesSec === 0 ||
+          dNotesSec >= existingCloud.updatedSec
+        ) {
           mergedPageNotes[page0Key] = text;
           if (existingCloud?.text !== text) {
             await adminDb

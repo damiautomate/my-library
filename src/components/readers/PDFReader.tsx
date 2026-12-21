@@ -376,6 +376,25 @@ export function PDFReader({
     [userId, bookId],
   );
 
+  // Flush exact page progress to Firestore + localStorage on exit / tab switch so returning ALWAYS picks up where you stopped!
+  useEffect(() => {
+    if (isGuest) return;
+    const flushPage = () => {
+      try {
+        window.localStorage.setItem(
+          `ml.resume.${userId}.${bookId}`,
+          JSON.stringify({ page: pageRef.current, updatedAt: Date.now() }),
+        );
+      } catch {}
+      void saver.flush();
+    };
+    window.addEventListener("pagehide", flushPage);
+    return () => {
+      window.removeEventListener("pagehide", flushPage);
+      flushPage();
+    };
+  }, [isGuest, userId, bookId, saver]);
+
   // Hydrate progress extras
   useEffect(() => {
     if (isGuest) return;
@@ -435,9 +454,17 @@ export function PDFReader({
       const pct = Math.round(((newPage - 1) / Math.max(1, numPages - 1)) * 100);
       onPercentChange?.(pct);
       onPageChange?.(newPage);
+      if (!isGuest) {
+        try {
+          window.localStorage.setItem(
+            `ml.resume.${userId}.${bookId}`,
+            JSON.stringify({ page: newPage, updatedAt: Date.now() }),
+          );
+        } catch {}
+      }
       saver.save({ current_page: newPage, current_percent: pct });
     },
-    [numPages, onPercentChange, onPageChange, saver],
+    [numPages, onPercentChange, onPageChange, saver, isGuest, userId, bookId],
   );
   const persistProgressRef = useRef(persistProgress);
   persistProgressRef.current = persistProgress;
@@ -690,7 +717,7 @@ export function PDFReader({
     };
   }, [onPdfDocReady]);
 
-  // Scroll to resumed page once numPages is ready
+  // Scroll to resumed page once numPages is ready (shield IntersectionObserver during jump!)
   useEffect(() => {
     if (
       viewMode !== "scroll" ||
@@ -701,11 +728,12 @@ export function PDFReader({
       return;
     }
     initialScrolledRef.current = true;
+    programmaticScrollUntilRef.current = Date.now() + 2000;
     const t = window.setTimeout(() => {
-      programmaticScrollUntilRef.current = Date.now() + 900;
+      programmaticScrollUntilRef.current = Date.now() + 1200;
       const slot = pageSlotRefs.current.get(page);
       slot?.scrollIntoView({ behavior: "auto", block: "start" });
-    }, 120);
+    }, 140);
     return () => window.clearTimeout(t);
   }, [viewMode, numPages, page]);
 
@@ -3030,7 +3058,7 @@ function TocEntry({
  */
 function PageKaraokeOverlay({ page }: { page: number }) {
   const k = useBookKaraoke();
-  if (!k.playing || k.spokenPage !== page) return null;
+  if (k.spokenPage !== page) return null;
   if (k.lineRects.length === 0 && !k.wordRect) return null;
 
   return (
@@ -3040,10 +3068,10 @@ function PageKaraokeOverlay({ page }: { page: number }) {
           key={`sent-${idx}`}
           className="studio-sent-band"
           style={{
-            left: `${Math.max(0, ln[0] * 100 - 0.35)}%`,
-            top: `${Math.max(0, ln[1] * 100 - 0.15)}%`,
-            width: `${Math.min(100, (ln[2] - ln[0]) * 100 + 0.7)}%`,
-            height: `${Math.max(1.2, (ln[3] - ln[1]) * 100 + 0.3)}%`,
+            left: `${Math.max(0, ln[0] * 100 - 0.18)}%`,
+            top: `${Math.max(0, ln[1] * 100 - 0.1)}%`,
+            width: `${Math.min(100, (ln[2] - ln[0]) * 100 + 0.36)}%`,
+            height: `${Math.max(1.0, (ln[3] - ln[1]) * 100 + 0.2)}%`,
           }}
         />
       ))}
@@ -3051,10 +3079,10 @@ function PageKaraokeOverlay({ page }: { page: number }) {
         <div
           className="studio-word-pill"
           style={{
-            left: `${Math.max(0, k.wordRect[0] * 100 - 0.2)}%`,
-            top: `${Math.max(0, k.wordRect[1] * 100 - 0.12)}%`,
-            width: `${Math.max(1.2, (k.wordRect[2] - k.wordRect[0]) * 100 + 0.4)}%`,
-            height: `${Math.max(1.2, (k.wordRect[3] - k.wordRect[1]) * 100 + 0.24)}%`,
+            left: `${Math.max(0, k.wordRect[0] * 100 - 0.06)}%`,
+            top: `${Math.max(0, k.wordRect[1] * 100 - 0.08)}%`,
+            width: `${Math.max(0.6, (k.wordRect[2] - k.wordRect[0]) * 100 + 0.12)}%`,
+            height: `${Math.max(1.0, (k.wordRect[3] - k.wordRect[1]) * 100 + 0.16)}%`,
           }}
         />
       )}

@@ -166,6 +166,7 @@ export function BookAudioProvider({
   const [resume, setResume] = useState<{
     initialPage?: number;
     initialSentence?: number;
+    initialWord?: number | null;
     initialVoice?: string;
     initialSegmentIndex?: number;
     initialSeconds?: number;
@@ -236,20 +237,70 @@ export function BookAudioProvider({
   useEffect(() => {
     if (!firebaseUser || !bookId) return;
     let cancelled = false;
+    // Read local instant cursor mirror in case user exited and returned quickly
+    let localCursor: {
+      page?: number;
+      sentence?: number;
+      word?: number | null;
+      seconds?: number;
+      updatedAt?: number;
+    } | null = null;
+    try {
+      const raw = window.localStorage.getItem(
+        `ml.voiceCursor.${firebaseUser.uid}.${bookId}`,
+      );
+      if (raw) localCursor = JSON.parse(raw);
+    } catch {}
+
     getProgress(firebaseUser.uid, bookId)
       .then((p) => {
         if (cancelled) return;
+        const cloudMs =
+          (
+            p?.last_read_at as { toMillis?: () => number } | undefined
+          )?.toMillis?.() ?? 0;
+        const useLocal =
+          localCursor &&
+          typeof localCursor.page === "number" &&
+          localCursor.page >= 1 &&
+          (localCursor.updatedAt ?? 0) > cloudMs + 1500;
+
+        const chosenPage = useLocal
+          ? localCursor!.page
+          : (p?.current_page ?? localCursor?.page);
+        const chosenSent = useLocal
+          ? localCursor!.sentence
+          : (p?.current_sentence ?? localCursor?.sentence);
+        const chosenWord = useLocal
+          ? localCursor!.word
+          : (p?.current_word ?? localCursor?.word ?? null);
+        const chosenSec = useLocal
+          ? localCursor!.seconds
+          : (p?.current_voice_seconds ?? localCursor?.seconds);
+
         setResume({
-          initialPage: p?.current_page,
-          initialSentence: p?.current_sentence,
+          initialPage: chosenPage,
+          initialSentence: chosenSent,
+          initialWord: chosenWord,
           initialVoice: p?.preferred_voice,
           initialSegmentIndex: p?.current_voice_segment_index,
-          initialSeconds: p?.current_voice_seconds,
+          initialSeconds: chosenSec,
         });
-        setPage(p?.current_page ?? null);
+        setPage(chosenPage ?? null);
       })
       .catch(() => {
-        if (!cancelled) setResume({});
+        if (!cancelled) {
+          setResume(
+            localCursor
+              ? {
+                  initialPage: localCursor.page,
+                  initialSentence: localCursor.sentence,
+                  initialWord: localCursor.word,
+                  initialSeconds: localCursor.seconds,
+                }
+              : {},
+          );
+        }
       });
     return () => {
       cancelled = true;
@@ -497,6 +548,8 @@ export function BookAudioProvider({
             sharedPdfDoc={sharedPdfDoc}
             initialPage={resume!.initialPage}
             initialSentence={resume!.initialSentence}
+            initialWord={resume!.initialWord}
+            initialSeconds={resume!.initialSeconds}
             initialVoice={resume!.initialVoice}
             externalPage={playing ? null : externalPage}
             chapterMap={book!.epub_chapter_map}

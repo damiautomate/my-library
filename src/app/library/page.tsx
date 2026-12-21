@@ -17,6 +17,8 @@ import {
   Headphones,
   LayoutGrid,
   Library,
+  Maximize2,
+  Pause,
   Play,
   Sparkles,
   Stethoscope,
@@ -28,9 +30,11 @@ import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
 import { BookGrid } from "@/components/library/BookGrid";
 import { RoomCard } from "@/components/library/RoomCard";
+import { Button } from "@/components/ui/Button";
+import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { db } from "@/lib/firebase/client";
-import { listBooks } from "@/lib/books";
+import { getCachedPublishedBooks, listBooks } from "@/lib/books";
 import { removeFromShelf, watchUserProgress } from "@/lib/progress";
 import {
   isRecallDismissed,
@@ -94,19 +98,24 @@ function greetingFor(d: Date): string {
 
 function TodayDeskWorkspace() {
   const { firebaseUser, userDoc } = useAuth();
-  const [books, setBooks] = useState<Book[]>([]);
+  const [books, setBooks] = useState<Book[]>(() => getCachedPublishedBooks());
   const [progressDocs, setProgressDocs] = useState<ReadingProgressDoc[]>([]);
+  const [progressLoaded, setProgressLoaded] = useState<boolean>(false);
   const [slots, setSlots] = useState<TimetableSlot[]>([]);
   const [sprints, setSprints] = useState<ReadingSprint[]>([]);
   const [allNotes, setAllNotes] = useState<Note[]>([]);
   const [liveUser, setLiveUser] = useState<UserDoc | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => getCachedPublishedBooks().length === 0);
 
   // Shelf interactive controls right on Today's Desk
   const [selectedRoom, setSelectedRoom] = useState<Room | "all">("all");
   const [shelfView, setShelfView] = useState<"books" | "rooms">("books");
   const [recalledIds, setRecalledIds] = useState<Set<string>>(() => new Set());
   const [recallIndex, setRecallIndex] = useState<number>(0);
+  const [recallSlideDir, setRecallSlideDir] = useState<"next" | "prev">("next");
+  const [recallAutoPlay, setRecallAutoPlay] = useState<boolean>(true);
+  const [recallHoverPaused, setRecallHoverPaused] = useState<boolean>(false);
+  const [expandedRecallNote, setExpandedRecallNote] = useState<Note | null>(null);
   const [recallDaySeed] = useState<number>(() => {
     const d = new Date();
     // Rotates naturally every 4 hours AND every day so Today's Daily Recall always stays fresh!
@@ -118,6 +127,32 @@ function TodayDeskWorkspace() {
     );
   });
 
+  // Hydrate instant local snapshot of user's reading progress + notes for 0ms Continue Reading!
+  useEffect(() => {
+    if (!firebaseUser) return;
+    try {
+      const rawProg = window.localStorage.getItem(
+        `ml.todayProg.${firebaseUser.uid}`,
+      );
+      if (rawProg) {
+        const parsed = JSON.parse(rawProg) as ReadingProgressDoc[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setProgressDocs(parsed);
+          setProgressLoaded(true);
+        }
+      }
+      const rawNotes = window.localStorage.getItem(
+        `ml.todayNotes.${firebaseUser.uid}`,
+      );
+      if (rawNotes) {
+        const parsed = JSON.parse(rawNotes) as Note[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setAllNotes(parsed);
+        }
+      }
+    } catch {}
+  }, [firebaseUser]);
+
   useEffect(() => {
     listBooks({ status: "published" })
       .then(setBooks)
@@ -127,10 +162,37 @@ function TodayDeskWorkspace() {
   useEffect(() => {
     if (!firebaseUser) return;
     const unsubs = [
-      watchUserProgress(firebaseUser.uid, setProgressDocs),
+      watchUserProgress(firebaseUser.uid, (docs) => {
+        setProgressDocs(docs);
+        setProgressLoaded(true);
+        try {
+          // Cache lightweight progress snapshot with numeric last_read_at_ms preserved
+          const slim = docs.map((d) => ({
+            ...d,
+            last_read_at: {
+              _ms:
+                (
+                  d.last_read_at as { toMillis?: () => number; _ms?: number } | undefined
+                )?.toMillis?.() ?? 0,
+            },
+          }));
+          window.localStorage.setItem(
+            `ml.todayProg.${firebaseUser.uid}`,
+            JSON.stringify(slim),
+          );
+        } catch {}
+      }),
       watchTimetableSlots(firebaseUser.uid, setSlots),
       watchReadingSprints(firebaseUser.uid, setSprints),
-      watchAllUserNotes(firebaseUser.uid, setAllNotes),
+      watchAllUserNotes(firebaseUser.uid, (notes) => {
+        setAllNotes(notes);
+        try {
+          window.localStorage.setItem(
+            `ml.todayNotes.${firebaseUser.uid}`,
+            JSON.stringify(notes.slice(0, 60)),
+          );
+        } catch {}
+      }),
       onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
         if (snap.exists()) setLiveUser(snap.data() as UserDoc);
       }),
@@ -154,17 +216,17 @@ function TodayDeskWorkspace() {
     [liveUser, userDoc],
   );
 
-  // Active reading list (most recently read first)
+  // Active reading list (most recently read first — supports both live Timestamp and cached _ms)
   const activeReads = useMemo(() => {
+    const msOf = (p: ReadingProgressDoc) => {
+      const lr = p.last_read_at as
+        | { toMillis?: () => number; _ms?: number }
+        | undefined;
+      return lr?.toMillis?.() ?? lr?._ms ?? 0;
+    };
     return progressDocs
       .filter((p) => p.status === "currently_reading")
-      .sort((a, b) => {
-        const at =
-          (a.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-        const bt =
-          (b.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-        return bt - at;
-      })
+      .sort((a, b) => msOf(b) - msOf(a))
       .map((p) => {
         const b = bookMap.get(p.book_id);
         return b ? { book: b, progress: p } : null;
@@ -263,6 +325,29 @@ function TodayDeskWorkspace() {
         ]
       : null;
 
+  // Auto-advance Daily Recall smoothly every 8 seconds (pauses on hover, pause toggle, or expanded modal!)
+  useEffect(() => {
+    if (
+      !recallAutoPlay ||
+      recallHoverPaused ||
+      expandedRecallNote !== null ||
+      recallCandidates.length <= 1
+    ) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      setRecallSlideDir("next");
+      setRecallIndex((i) => i + 1);
+    }, 8000);
+    return () => window.clearInterval(id);
+  }, [
+    recallAutoPlay,
+    recallHoverPaused,
+    expandedRecallNote,
+    recallCandidates.length,
+    recallIndex,
+  ]);
+
   const roomCounts = useMemo(() => {
     const m: Record<string, number> = {};
     for (const b of books) {
@@ -359,7 +444,21 @@ function TodayDeskWorkspace() {
       <section className="mb-10 grid grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Left 7 Cols: Active Book Spotlight */}
         <div className="ml-card flex flex-col justify-between p-5 sm:p-6 lg:col-span-7">
-          {spotlight ? (
+          {!spotlight && (loading || !progressLoaded) ? (
+            <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
+              <div className="mx-auto aspect-[2/3] w-28 flex-shrink-0 animate-pulse rounded-xl bg-parchment-100 sm:mx-0 sm:w-32" />
+              <div className="flex-1 space-y-3 pt-1">
+                <div className="h-5 w-36 animate-pulse rounded-full bg-parchment-100" />
+                <div className="h-7 w-2/3 animate-pulse rounded-lg bg-parchment-100" />
+                <div className="h-4 w-1/3 animate-pulse rounded-lg bg-parchment-100" />
+                <div className="h-2 w-full animate-pulse rounded-full bg-parchment-100 pt-2" />
+                <div className="flex gap-2 pt-2">
+                  <div className="h-9 w-32 animate-pulse rounded-xl bg-parchment-100" />
+                  <div className="h-9 w-36 animate-pulse rounded-xl bg-parchment-100" />
+                </div>
+              </div>
+            </div>
+          ) : spotlight ? (
             <>
               <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
                 <Link
@@ -642,8 +741,12 @@ function TodayDeskWorkspace() {
             )}
           </div>
 
-          {/* Daily Recall Flashcard OR Action/Prescriber Nudge */}
-          <div className="ml-card p-5">
+          {/* Animated Auto-Sliding Daily Recall Card */}
+          <div
+            className="ml-card relative overflow-hidden p-5"
+            onMouseEnter={() => setRecallHoverPaused(true)}
+            onMouseLeave={() => setRecallHoverPaused(false)}
+          >
             {dailyRecallGem ? (
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
@@ -656,12 +759,32 @@ function TodayDeskWorkspace() {
                       </span>
                     )}
                   </span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-0.5">
                     {recallCandidates.length > 1 && (
                       <>
                         <button
                           type="button"
-                          onClick={() => setRecallIndex((i) => i - 1)}
+                          onClick={() => setRecallAutoPlay((v) => !v)}
+                          aria-label={
+                            recallAutoPlay
+                              ? "Pause auto-slide"
+                              : "Resume auto-slide"
+                          }
+                          title={
+                            recallAutoPlay
+                              ? "Pause auto-advance"
+                              : "Resume auto-advance"
+                          }
+                          className="rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
+                        >
+                          {recallAutoPlay ? <Pause size={12} /> : <Play size={12} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecallSlideDir("prev");
+                            setRecallIndex((i) => i - 1);
+                          }}
                           aria-label="Previous recall quote"
                           title="Previous quote"
                           className="rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
@@ -670,7 +793,10 @@ function TodayDeskWorkspace() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => setRecallIndex((i) => i + 1)}
+                          onClick={() => {
+                            setRecallSlideDir("next");
+                            setRecallIndex((i) => i + 1);
+                          }}
                           aria-label="Next recall quote"
                           title="Next quote"
                           className="rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
@@ -690,20 +816,69 @@ function TodayDeskWorkspace() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void handleQuickRecall(dailyRecallGem)}
-                      className="inline-flex items-center gap-1 rounded-full bg-forest-50 px-2.5 py-0.5 text-[11px] font-semibold text-forest-700 hover:bg-forest-100"
+                      onClick={() => {
+                        setRecallSlideDir("next");
+                        void handleQuickRecall(dailyRecallGem);
+                      }}
+                      className="ml-1 inline-flex items-center gap-1 rounded-full bg-forest-50 px-2.5 py-0.5 text-[11px] font-semibold text-forest-700 hover:bg-forest-100"
                     >
                       <Check size={11} />
                       Got it
                     </button>
                   </div>
                 </div>
-                <p className="line-clamp-3 font-display text-[15px] italic leading-snug text-ink-900">
-                  &ldquo;{dailyRecallGem.quote || dailyRecallGem.body}&rdquo;
-                </p>
-                <div className="flex items-center justify-between text-[11px] text-ink-500">
+
+                {/* Smooth Directional Sliding Quote Content */}
+                {(() => {
+                  const fullText = (
+                    dailyRecallGem.quote ||
+                    dailyRecallGem.body ||
+                    ""
+                  ).trim();
+                  const extraNote =
+                    dailyRecallGem.quote && dailyRecallGem.body
+                      ? dailyRecallGem.body.trim()
+                      : "";
+                  const isLong = fullText.length > 145 || Boolean(extraNote);
+                  return (
+                    <div
+                      key={`${dailyRecallGem.id}-${recallIndex}`}
+                      className={
+                        recallSlideDir === "prev"
+                          ? "animate-recall-prev space-y-1.5"
+                          : "animate-recall-next space-y-1.5"
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setExpandedRecallNote(dailyRecallGem)}
+                        className="block w-full text-left"
+                        title="Click to read full highlight & note"
+                      >
+                        <p className="line-clamp-3 font-display text-[15px] italic leading-snug text-ink-900">
+                          &ldquo;{fullText}&rdquo;
+                        </p>
+                      </button>
+                      {isLong && (
+                        <button
+                          type="button"
+                          onClick={() => setExpandedRecallNote(dailyRecallGem)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-oxblood-700 hover:underline"
+                        >
+                          <Maximize2 size={10} />
+                          Show full{extraNote ? " + your note" : ""}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+
+                <div className="flex items-center justify-between pt-0.5 text-[11px] text-ink-500">
                   <span className="truncate">
                     {bookMap.get(dailyRecallGem.book_id)?.title ?? "Your Notes"}
+                    {dailyRecallGem.anchor?.page
+                      ? ` · p.${dailyRecallGem.anchor.page}`
+                      : ""}
                   </span>
                   <Link
                     href="/library/coach"
@@ -711,9 +886,22 @@ function TodayDeskWorkspace() {
                   >
                     {openActionsCount > 0
                       ? `${openActionsCount} open action${openActionsCount === 1 ? "" : "s"} →`
-                      : "Coach & Recall →"}
+                      : "All Recall →"}
                   </Link>
                 </div>
+
+                {/* Subtle Auto-Slide Timer Bar along bottom edge */}
+                {recallAutoPlay &&
+                  !recallHoverPaused &&
+                  expandedRecallNote === null &&
+                  recallCandidates.length > 1 && (
+                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-parchment-200/60">
+                      <div
+                        key={`prog-${dailyRecallGem.id}-${recallIndex}`}
+                        className="animate-recall-progress h-full w-full bg-forest-600/65"
+                      />
+                    </div>
+                  )}
               </div>
             ) : (
               <div className="flex items-center justify-between gap-3">
@@ -877,6 +1065,83 @@ function TodayDeskWorkspace() {
           </div>
         )}
       </section>
+      {/* Full Daily Recall Reader Modal */}
+      <StudioDialog
+        open={expandedRecallNote !== null}
+        onClose={() => setExpandedRecallNote(null)}
+        title={
+          expandedRecallNote
+            ? (bookMap.get(expandedRecallNote.book_id)?.title ?? "Daily Recall")
+            : "Daily Recall"
+        }
+        subtitle={
+          expandedRecallNote?.anchor?.page
+            ? `Page ${expandedRecallNote.anchor.page} · Full Highlight & Note`
+            : "Full Highlight & Reflection"
+        }
+        maxWidthClass="max-w-lg"
+      >
+        {expandedRecallNote && (
+          <div className="space-y-4">
+            {expandedRecallNote.quote && (
+              <blockquote className="border-l-2 border-oxblood-600/45 pl-4 font-display text-lg italic leading-relaxed text-ink-900">
+                &ldquo;{expandedRecallNote.quote}&rdquo;
+              </blockquote>
+            )}
+            {expandedRecallNote.body && (
+              <div className="rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-sm leading-relaxed text-ink-800 whitespace-pre-wrap">
+                {expandedRecallNote.body}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t ml-hairline pt-3">
+              {bookMap.get(expandedRecallNote.book_id) ? (
+                <Link
+                  href={`/book/${expandedRecallNote.book_id}/read${
+                    expandedRecallNote.anchor?.page
+                      ? `?page=${expandedRecallNote.anchor.page}`
+                      : ""
+                  }`}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-oxblood-700 hover:underline"
+                >
+                  <BookOpen size={13} />
+                  Open in Book
+                  {expandedRecallNote.anchor?.page
+                    ? ` (p.${expandedRecallNote.anchor.page})`
+                    : ""}
+                </Link>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    void handleDismissRecall(expandedRecallNote);
+                    setExpandedRecallNote(null);
+                  }}
+                >
+                  <EyeOff size={12} />
+                  Hide
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    void handleQuickRecall(expandedRecallNote);
+                    setExpandedRecallNote(null);
+                  }}
+                >
+                  <Check size={12} />
+                  Got it
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </StudioDialog>
     </main>
   );
 }

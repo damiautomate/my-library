@@ -19,6 +19,67 @@ import type { Book, BookDoc, BookStatus } from "./types";
 import type { LifeDomain, LifeStage, Room } from "./taxonomy";
 
 const BOOKS = "books";
+const PUBLISHED_CACHE_KEY = "ml.publishedBooks.v1";
+
+let memPublishedBooks: Book[] | null = null;
+
+/** Instant synchronous lookup of cached published books (memory -> sessionStorage) for 0ms Today rendering. */
+export function getCachedPublishedBooks(): Book[] {
+  if (memPublishedBooks && memPublishedBooks.length > 0) {
+    return memPublishedBooks;
+  }
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.sessionStorage.getItem(PUBLISHED_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Book[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      memPublishedBooks = parsed;
+      return parsed;
+    }
+  } catch {}
+  return [];
+}
+
+function writePublishedCache(books: Book[]): void {
+  memPublishedBooks = books;
+  if (typeof window === "undefined") return;
+  try {
+    // Store lightweight metadata fields (omit bulky voice_segments/smart_outline to keep sessionStorage snappy)
+    const slim = books.map((b) => ({
+      id: b.id,
+      title: b.title,
+      subtitle: b.subtitle,
+      authors: b.authors,
+      cover_url: b.cover_url,
+      page_count: b.page_count,
+      rooms: b.rooms,
+      life_domains: b.life_domains,
+      life_stages: b.life_stages,
+      pdf_url: b.pdf_url,
+      epub_url: b.epub_url,
+      status: b.status,
+      language: b.language,
+      reader_level: b.reader_level,
+      reading_modes: b.reading_modes,
+      cultural_contexts: b.cultural_contexts,
+      outcomes: b.outcomes,
+      fields: b.fields,
+      pairs_with: b.pairs_with,
+      parent_books: b.parent_books,
+      child_books: b.child_books,
+    }));
+    window.sessionStorage.setItem(PUBLISHED_CACHE_KEY, JSON.stringify(slim));
+  } catch {}
+}
+
+export function clearPublishedBooksCache(): void {
+  memPublishedBooks = null;
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(PUBLISHED_CACHE_KEY);
+  } catch {}
+}
 
 /** Generate a new book ID without writing anything — used to pre-allocate
  *  before file uploads on the new-book form. */
@@ -56,6 +117,7 @@ export async function createBook(
     updated_at: serverTimestamp(),
     status: data.status ?? "draft",
   });
+  clearPublishedBooksCache();
   return ref.id;
 }
 
@@ -72,6 +134,7 @@ export async function createBookWithId(
     updated_at: serverTimestamp(),
     status: data.status ?? "draft",
   });
+  clearPublishedBooksCache();
 }
 
 export async function updateBook(
@@ -82,14 +145,17 @@ export async function updateBook(
     ...data,
     updated_at: serverTimestamp(),
   });
+  clearPublishedBooksCache();
 }
 
 export async function archiveBook(id: string): Promise<void> {
   await updateBook(id, { status: "archived" });
+  clearPublishedBooksCache();
 }
 
 export async function deleteBookForever(id: string): Promise<void> {
   await deleteDoc(doc(db, BOOKS, id));
+  clearPublishedBooksCache();
 }
 
 export async function getBook(id: string): Promise<Book | null> {
@@ -129,6 +195,10 @@ export async function listBooks(opts: ListBooksOptions = {}): Promise<Book[]> {
     const bt = (b.added_at as Timestamp | undefined)?.toMillis?.() ?? 0;
     return bt - at;
   });
+
+  if (opts.status === "published" && !opts.room && !opts.domain && !opts.stage) {
+    writePublishedCache(books);
+  }
 
   return books;
 }

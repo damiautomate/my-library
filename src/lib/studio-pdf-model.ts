@@ -41,6 +41,7 @@ export interface PdfJsPageLike {
       width?: number;
       height?: number;
       hasEOL?: boolean;
+      fontName?: string;
     }>;
   }>;
 }
@@ -119,9 +120,70 @@ interface RawLine {
   words: RawWordToken[];
 }
 
+let _measureCtx: CanvasRenderingContext2D | null = null;
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (typeof document === "undefined") return null;
+  if (!_measureCtx) {
+    const canvas = document.createElement("canvas");
+    _measureCtx = canvas.getContext("2d");
+  }
+  return _measureCtx;
+}
+
+/** Fallback proportional glyph weight when offscreen Canvas is unavailable. */
+function charWeight(ch: string): number {
+  if ("ilIjtf.,;:'\"!|()[]` ".includes(ch)) return 0.42;
+  if ("r-–".includes(ch)) return 0.56;
+  if ("MWmwGOQD@—".includes(ch)) return 1.38;
+  if (ch >= "A" && ch <= "Z") return 1.12;
+  return 0.88;
+}
+
 /**
- * Extract horizontal lines WITH exact per-word bounding boxes derived directly
- * from each individual PDF.js text item (not interpolated across the entire line).
+ * Compute proportional cumulative width fractions [0..1] for each character index
+ * inside a PDF.js text run so word boxes hug the exact glyph boundaries in serif/sans fonts.
+ */
+function computeCharFractions(raw: string, fontName?: string): number[] {
+  const n = raw.length;
+  const fracs = new Array<number>(n + 1);
+  fracs[0] = 0;
+
+  const ctx = getMeasureCtx();
+  if (ctx) {
+    const isSans = Boolean(
+      fontName && /sans|arial|helv|calibri|inter|goth|verd/i.test(fontName),
+    );
+    ctx.font = isSans
+      ? "16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif"
+      : "16px Georgia, 'Times New Roman', Cambria, serif";
+    const totalW = Math.max(0.01, ctx.measureText(raw).width);
+    for (let i = 1; i <= n; i++) {
+      fracs[i] = Math.min(1, ctx.measureText(raw.slice(0, i)).width / totalW);
+    }
+    fracs[n] = 1;
+    return fracs;
+  }
+
+  let acc = 0;
+  const weights = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const w = charWeight(raw[i]);
+    weights[i] = w;
+    acc += w;
+  }
+  const total = Math.max(0.01, acc);
+  let cur = 0;
+  for (let i = 0; i < n; i++) {
+    cur += weights[i];
+    fracs[i + 1] = cur / total;
+  }
+  fracs[n] = 1;
+  return fracs;
+}
+
+/**
+ * Extract horizontal lines WITH exact proportional per-word bounding boxes derived
+ * directly from each PDF.js text item and real proportional font advance widths.
  */
 async function extractPageLines(
   doc: PdfJsDocLike,
@@ -145,20 +207,20 @@ async function extractPageLines(
 
     // Tight visual glyph box (slight vertical padding for descenders/ascenders)
     const yBottomPdf = ty - h * 0.16;
-    const yTopPdf = ty + h * 0.96;
+    const yTopPdf = ty + h * 0.94;
     const y0 = Math.max(0, Math.min(1, 1 - yTopPdf / ph));
     const y1 = Math.max(0, Math.min(1, 1 - yBottomPdf / ph));
     const itemX0 = Math.max(0, Math.min(1, tx / pw));
     const itemX1 = Math.max(0, Math.min(1, (tx + w) / pw));
     const itemW = Math.max(0.002, itemX1 - itemX0);
 
-    // Split this individual text run into words keeping exact character offsets inside the run
-    const totalLen = Math.max(1, raw.length);
+    // Split text run into words using exact proportional character width fractions!
+    const fracs = computeCharFractions(raw, item.fontName);
     const wordRe = /\S+/g;
     let m: RegExpExecArray | null;
     while ((m = wordRe.exec(raw)) !== null) {
-      const startFrac = m.index / totalLen;
-      const endFrac = (m.index + m[0].length) / totalLen;
+      const startFrac = fracs[m.index] ?? 0;
+      const endFrac = fracs[m.index + m[0].length] ?? 1;
       rawWords.push({
         word: m[0],
         x0: itemX0 + startFrac * itemW,

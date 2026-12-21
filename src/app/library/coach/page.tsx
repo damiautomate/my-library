@@ -158,6 +158,9 @@ function CoachHubWorkspace() {
     return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
   });
   const [showHiddenRecall, setShowHiddenRecall] = useState(false);
+  const [expandedCoachNoteIds, setExpandedCoachNoteIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [promoteNote, setPromoteNote] = useState<Note | null>(null);
   const [promoteActionText, setPromoteActionText] = useState("");
   const [promoteDueDate, setPromoteDueDate] = useState("");
@@ -279,7 +282,7 @@ function CoachHubWorkspace() {
       );
     });
     return {
-      recallDeck: sorted.slice(0, 12),
+      recallDeck: sorted,
       hiddenRecallNotes: hidden,
     };
   }, [allNotes, recallShuffleSeed]);
@@ -1147,17 +1150,53 @@ function CoachHubWorkspace() {
                         </div>
                       </div>
 
-                      {note.quote && (
-                        <blockquote className="font-display text-lg italic leading-snug text-ink-900">
-                          &ldquo;{note.quote}&rdquo;
-                        </blockquote>
-                      )}
+                      {(() => {
+                        const isExpanded = expandedCoachNoteIds.has(note.id);
+                        const qLong = (note.quote?.length ?? 0) > 240;
+                        const bLong = (note.body?.length ?? 0) > 240;
+                        return (
+                          <>
+                            {note.quote && (
+                              <blockquote
+                                className={
+                                  "font-display text-lg italic leading-snug text-ink-900 " +
+                                  (!isExpanded && qLong ? "line-clamp-4" : "")
+                                }
+                              >
+                                &ldquo;{note.quote}&rdquo;
+                              </blockquote>
+                            )}
 
-                      {note.body && (
-                        <p className="text-sm leading-relaxed text-ink-700">
-                          {note.body}
-                        </p>
-                      )}
+                            {note.body && (
+                              <p
+                                className={
+                                  "whitespace-pre-wrap text-sm leading-relaxed text-ink-700 " +
+                                  (!isExpanded && bLong ? "line-clamp-4" : "")
+                                }
+                              >
+                                {note.body}
+                              </p>
+                            )}
+
+                            {(qLong || bLong) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedCoachNoteIds((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(note.id)) next.delete(note.id);
+                                    else next.add(note.id);
+                                    return next;
+                                  })
+                                }
+                                className="text-xs font-semibold text-oxblood-700 hover:underline"
+                              >
+                                {isExpanded ? "Show less" : "Show full"}
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
 
                       {book && (
                         <Link
