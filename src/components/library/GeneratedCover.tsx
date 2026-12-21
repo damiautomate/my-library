@@ -10,24 +10,24 @@ const COVER_THEME: Record<
   Room,
   { ground: string; rule: string; title: string; meta: string; roman: string }
 > = {
-  hall_of_awakening: { ground: "#FAF0EF", rule: "#A0463F", title: "#3F1612", meta: "#7B2D26", roman: "I" },
-  foundation_room:   { ground: "#F8F2E2", rule: "#9C7E3D", title: "#2A1F18", meta: "#5C4A3A", roman: "II" },
-  workshop:          { ground: "#F1E8CE", rule: "#5C4A3A", title: "#1A1410", meta: "#5C4A3A", roman: "III" },
-  counting_room:     { ground: "#F0EBD8", rule: "#B89549", title: "#2A1F18", meta: "#9C7E3D", roman: "IV" },
-  chapel:            { ground: "#EEF3EF", rule: "#3C6E50", title: "#0D1B15", meta: "#1F3D2F", roman: "V" },
-  drawing_room:      { ground: "#FAF0EF", rule: "#A0463F", title: "#3F1612", meta: "#7B2D26", roman: "VI" },
-  war_room:          { ground: "#EDE9E3", rule: "#2A1F18", title: "#1A1410", meta: "#3D2E22", roman: "VII" },
-  observatory:       { ground: "#E7EDE9", rule: "#1F3D2F", title: "#0D1B15", meta: "#1F3D2F", roman: "VIII" },
-  garden:            { ground: "#EEF3EF", rule: "#3C6E50", title: "#0D1B15", meta: "#1F3D2F", roman: "IX" },
-  hall_of_elders:    { ground: "#F0EBD8", rule: "#B89549", title: "#2A1F18", meta: "#9C7E3D", roman: "X" },
-  childrens_wing:    { ground: "#F8F2E2", rule: "#9C7E3D", title: "#2A1F18", meta: "#5C4A3A", roman: "XI" },
+  hall_of_awakening: { ground: "#EEF2FF", rule: "#4F46E5", title: "#1E1B4B", meta: "#4338CA", roman: "01" },
+  foundation_room:   { ground: "#ECFDF5", rule: "#059669", title: "#064E3B", meta: "#047857", roman: "02" },
+  workshop:          { ground: "#EFF6FF", rule: "#2563EB", title: "#1E3A8A", meta: "#1D4ED8", roman: "03" },
+  counting_room:     { ground: "#FFFBEB", rule: "#D97706", title: "#451A03", meta: "#B45309", roman: "04" },
+  chapel:            { ground: "#F5F3FF", rule: "#7C3AED", title: "#2E1065", meta: "#6D28D9", roman: "05" },
+  drawing_room:      { ground: "#FFF1F2", rule: "#E11D48", title: "#4C0519", meta: "#BE123C", roman: "06" },
+  war_room:          { ground: "#F1F5F9", rule: "#334155", title: "#0F172A", meta: "#475569", roman: "07" },
+  observatory:       { ground: "#ECFEFF", rule: "#0891B2", title: "#164E63", meta: "#0E7490", roman: "08" },
+  garden:            { ground: "#F0FDFA", rule: "#0D9488", title: "#134E4A", meta: "#0F766E", roman: "09" },
+  hall_of_elders:    { ground: "#FFF7ED", rule: "#EA580C", title: "#431407", meta: "#C2410C", roman: "10" },
+  childrens_wing:    { ground: "#F0F9FF", rule: "#0284C7", title: "#0C4A6E", meta: "#0369A1", roman: "11" },
 };
 
 const NEUTRAL = {
-  ground: "#F1E8CE",
-  rule: "#7A6650",
-  title: "#1A1410",
-  meta: "#5C4A3A",
+  ground: "#F1F5F9",
+  rule: "#475569",
+  title: "#0F172A",
+  meta: "#475569",
   roman: "",
 };
 

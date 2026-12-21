@@ -19,7 +19,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       {label && (
         <label
           htmlFor={inputId}
-          className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-600"
+          className="text-xs font-medium text-ink-700"
         >
           {label}
         </label>
@@ -28,16 +28,16 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
         ref={ref}
         id={inputId}
         className={clsx(
-          "w-full rounded-sm border bg-parchment-50 px-3 py-2 text-sm text-ink-900 placeholder:text-ink-500/70 focus:outline-none focus:ring-1",
+          "w-full rounded-lg border bg-surface px-3.5 py-2 text-sm text-ink-900 placeholder:text-ink-400 transition-colors focus:outline-none focus:ring-2",
           error
-            ? "border-oxblood-600 focus:border-oxblood-700 focus:ring-oxblood-600/30"
-            : "border-ink-500/25 focus:border-ink-700 focus:ring-ink-700/20",
+            ? "border-red-500 focus:border-red-600 focus:ring-red-500/20"
+            : "border-ink-500/20 focus:border-oxblood-600 focus:ring-oxblood-600/15",
           className,
         )}
         {...rest}
       />
       {error ? (
-        <p className="text-xs text-oxblood-700">{error}</p>
+        <p className="text-xs text-red-600">{error}</p>
       ) : hint ? (
         <p className="text-xs text-ink-500">{hint}</p>
       ) : null}
@@ -62,7 +62,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
         {label && (
           <label
             htmlFor={inputId}
-            className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-600"
+            className="text-xs font-medium text-ink-700"
           >
             {label}
           </label>
@@ -72,16 +72,16 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
           id={inputId}
           rows={rows}
           className={clsx(
-            "w-full rounded-sm border bg-parchment-50 px-3 py-2 text-sm text-ink-900 placeholder:text-ink-500/70 focus:outline-none focus:ring-1",
+            "w-full rounded-lg border bg-surface px-3.5 py-2 text-sm text-ink-900 placeholder:text-ink-400 transition-colors focus:outline-none focus:ring-2",
             error
-              ? "border-oxblood-600 focus:border-oxblood-700 focus:ring-oxblood-600/30"
-              : "border-ink-500/25 focus:border-ink-700 focus:ring-ink-700/20",
+              ? "border-red-500 focus:border-red-600 focus:ring-red-500/20"
+              : "border-ink-500/20 focus:border-oxblood-600 focus:ring-oxblood-600/15",
             className,
           )}
           {...rest}
         />
         {error ? (
-          <p className="text-xs text-oxblood-700">{error}</p>
+          <p className="text-xs text-red-600">{error}</p>
         ) : hint ? (
           <p className="text-xs text-ink-500">{hint}</p>
         ) : null}

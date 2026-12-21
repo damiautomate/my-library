@@ -2,18 +2,29 @@
 
 import { useEffect } from "react";
 
+export type AppThemeMode = "light" | "warm" | "dark";
+
+function applyDomTheme(mode: AppThemeMode) {
+  if (typeof document === "undefined") return;
+  document.documentElement.dataset.theme = mode;
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) {
+    meta.setAttribute("content", mode === "dark" ? "dark" : "light");
+  }
+}
+
 export function PwaRegistrar() {
   useEffect(() => {
     if (typeof window === "undefined") return;
+    applyDomTheme(getAppTheme());
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key === "color-scheme") {
-        const meta = document.querySelector('meta[name="color-scheme"]');
-        if (meta) {
-          meta.setAttribute("content", ev.newValue || "light dark");
-        }
+      if (ev.key === "ml-theme") {
+        const next =
+          ev.newValue === "dark" || ev.newValue === "warm" ? ev.newValue : "light";
+        applyDomTheme(next);
       }
       if (ev.key === "ml-paper-tint") {
         if (ev.newValue) {
@@ -30,28 +41,36 @@ export function PwaRegistrar() {
   return null;
 }
 
-export function setAppColorScheme(mode: "system" | "light" | "dark"): void {
+export function setAppTheme(mode: AppThemeMode): void {
   if (typeof window === "undefined") return;
   try {
-    if (mode === "system") {
-      window.localStorage.removeItem("color-scheme");
-    } else {
-      window.localStorage.setItem("color-scheme", mode);
-    }
+    window.localStorage.setItem("ml-theme", mode);
   } catch {}
-  const meta = document.querySelector('meta[name="color-scheme"]');
-  if (meta) {
-    meta.setAttribute("content", mode === "system" ? "light dark" : mode);
-  }
+  applyDomTheme(mode);
+  window.dispatchEvent(new CustomEvent("ml-theme-change", { detail: mode }));
+}
+
+export function getAppTheme(): AppThemeMode {
+  if (typeof window === "undefined") return "light";
+  try {
+    const v = window.localStorage.getItem("ml-theme");
+    if (v === "light" || v === "warm" || v === "dark") return v;
+  } catch {}
+  return "light";
+}
+
+// Backwards-compatible helpers used by Reader Appearance dialog
+export function setAppColorScheme(mode: "system" | "light" | "dark"): void {
+  if (mode === "dark") setAppTheme("dark");
+  else if (mode === "system") setAppTheme("warm");
+  else setAppTheme("light");
 }
 
 export function getAppColorScheme(): "system" | "light" | "dark" {
-  if (typeof window === "undefined") return "system";
-  try {
-    const v = window.localStorage.getItem("color-scheme");
-    if (v === "light" || v === "dark") return v;
-  } catch {}
-  return "system";
+  const t = getAppTheme();
+  if (t === "dark") return "dark";
+  if (t === "warm") return "system";
+  return "light";
 }
 
 export function setAppPaperTint(tint: "crisp" | "warm" | "dim"): void {

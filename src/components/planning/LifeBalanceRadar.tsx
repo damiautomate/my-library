@@ -4,7 +4,7 @@ import type { RoomBalanceMetric } from "@/lib/planning";
 
 /**
  * Pure SVG 10-axis Life-Balance Radar visualizing balanced reading across
- * My Library's core life rooms. Zero charting dependencies, dark-mode aware.
+ * My Library's core life rooms.
  */
 export function LifeBalanceRadar({
   metrics,
@@ -14,7 +14,7 @@ export function LifeBalanceRadar({
   const size = 340;
   const cx = size / 2;
   const cy = size / 2;
-  const maxR = 112;
+  const maxR = 110;
   const rings = [25, 50, 75, 100];
   const n = metrics.length || 1;
 
@@ -26,8 +26,7 @@ export function LifeBalanceRadar({
 
   const dataPolygon = metrics
     .map((m, i) => {
-      // Give zero-score rooms a tiny 6% hub radius so the polygon reads cleanly
-      const [x, y] = pointAt(i, Math.max(6, m.score));
+      const [x, y] = pointAt(i, Math.max(7, m.score));
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
@@ -36,14 +35,17 @@ export function LifeBalanceRadar({
     <div className="flex flex-col items-center">
       <svg
         viewBox={`0 0 ${size} ${size}`}
-        className="w-full max-w-[340px] select-none overflow-visible"
+        className="w-full max-w-[330px] select-none overflow-visible"
         role="img"
         aria-label="Life-Balance Reading Radar across core rooms"
       >
-        {/* Concentric grid rings */}
         {rings.map((ring) => {
           const pts = metrics
-            .map((_, i) => pointAt(i, ring).map((v) => v.toFixed(1)).join(","))
+            .map((_, i) =>
+              pointAt(i, ring)
+                .map((v) => v.toFixed(1))
+                .join(","),
+            )
             .join(" ");
           return (
             <polygon
@@ -51,17 +53,16 @@ export function LifeBalanceRadar({
               points={pts}
               fill="none"
               stroke="currentColor"
-              strokeOpacity={ring === 100 ? 0.22 : 0.1}
+              strokeOpacity={ring === 100 ? 0.2 : 0.09}
               strokeWidth={1}
               className="text-ink-500"
             />
           );
         })}
 
-        {/* Axis spokes & labels */}
         {metrics.map((m, i) => {
           const [ex, ey] = pointAt(i, 100);
-          const [lx, ly] = pointAt(i, 124);
+          const [lx, ly] = pointAt(i, 125);
           const anchor =
             Math.abs(lx - cx) < 12 ? "middle" : lx > cx ? "start" : "end";
           return (
@@ -72,7 +73,7 @@ export function LifeBalanceRadar({
                 x2={ex}
                 y2={ey}
                 stroke="currentColor"
-                strokeOpacity={0.14}
+                strokeOpacity={0.12}
                 strokeWidth={1}
                 className="text-ink-500"
               />
@@ -82,9 +83,9 @@ export function LifeBalanceRadar({
                 textAnchor={anchor}
                 dominantBaseline="middle"
                 className={
-                  "text-[9.5px] font-mono uppercase tracking-[0.06em] " +
+                  "font-sans text-[10px] font-medium " +
                   (m.isAnchor
-                    ? "fill-oxblood-700 font-semibold"
+                    ? "fill-oxblood-600 font-bold"
                     : m.isNeglected
                       ? "fill-ink-400"
                       : "fill-ink-700")
@@ -96,34 +97,32 @@ export function LifeBalanceRadar({
           );
         })}
 
-        {/* Coverage polygon */}
         <polygon
           points={dataPolygon}
-          className="fill-oxblood-600/25 stroke-oxblood-700"
+          className="fill-oxblood-600/18 stroke-oxblood-600"
           strokeWidth={2}
           strokeLinejoin="round"
         />
 
-        {/* Vertex dots */}
         {metrics.map((m, i) => {
-          const [x, y] = pointAt(i, Math.max(6, m.score));
+          const [x, y] = pointAt(i, Math.max(7, m.score));
           return (
             <circle
               key={m.room}
               cx={x}
               cy={y}
-              r={m.isAnchor ? 4.5 : 3.2}
+              r={m.isAnchor ? 4.8 : 3.5}
               className={
                 m.isNeglected
                   ? "fill-parchment-200 stroke-ink-400"
                   : m.isAnchor
-                    ? "fill-gold-500 stroke-oxblood-700"
-                    : "fill-oxblood-700 stroke-parchment-50"
+                    ? "fill-amber-400 stroke-oxblood-600"
+                    : "fill-oxblood-600 stroke-surface"
               }
-              strokeWidth={1.4}
+              strokeWidth={1.6}
             >
               <title>
-                {m.label}: {m.pagesRead} pages read · {m.libraryCount} book(s) in library
+                {m.label}: {m.pagesRead} pages read · {m.libraryCount} book(s)
               </title>
             </circle>
           );

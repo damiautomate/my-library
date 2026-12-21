@@ -94,18 +94,18 @@ function ShelfContent() {
   }, [progressDocs, byStatus]);
 
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-20 pt-8 sm:px-6 sm:pb-24 sm:pt-10">
-      <header className="mb-8 border-b ml-hairline pb-4">
-        <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
+    <main className="mx-auto max-w-6xl px-4 pb-20 pt-6 sm:px-6 lg:pt-8">
+      <header className="mb-6">
+        <h1 className="font-sans text-2xl font-bold tracking-tight text-ink-900 sm:text-3xl">
           My Shelf
-        </p>
-        <h1 className="mt-2 font-display text-3xl tracking-tightest sm:text-4xl">
-          Your reading life
         </h1>
+        <p className="mt-0.5 text-sm text-ink-500">
+          Track books you are actively reading, saving for next, or have completed.
+        </p>
       </header>
 
       {/* Stats row */}
-      <section className="mb-10 grid grid-cols-2 gap-4 md:grid-cols-4">
+      <section className="mb-8 grid grid-cols-2 gap-3.5 md:grid-cols-4">
         <Stat label="Currently reading" value={stats.currentlyReading} />
         <Stat label="Want to read" value={stats.wantToRead} />
         <Stat
@@ -115,8 +115,8 @@ function ShelfContent() {
         <Stat label="Finished total" value={stats.finished} />
       </section>
 
-      {/* Tabs */}
-      <nav className="mb-6 flex flex-wrap items-center gap-1 border-b ml-hairline pb-3 font-mono text-[0.65rem] uppercase tracking-[0.15em]">
+      {/* Segmented Tabs */}
+      <nav className="mb-6 flex flex-wrap items-center gap-1 rounded-xl bg-parchment-100 p-1 w-fit">
         {TABS.map(({ key, label, Icon }) => {
           const count = byStatus.get(key)?.length ?? 0;
           const active = tab === key;
@@ -126,15 +126,15 @@ function ShelfContent() {
               type="button"
               onClick={() => setTab(key)}
               className={
-                "flex items-center gap-1.5 rounded-full border px-3 py-1 transition-colors " +
+                "flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
                 (active
-                  ? "border-oxblood-600/60 bg-oxblood-50 text-oxblood-700"
-                  : "border-ink-500/25 bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                  ? "bg-surface text-ink-900 shadow-2xs"
+                  : "text-ink-500 hover:text-ink-800")
               }
             >
-              <Icon size={11} />
+              <Icon size={13} className={active ? "text-oxblood-600" : ""} />
               {label}
-              <span className={active ? "text-oxblood-700/70" : "text-ink-500"}>
+              <span className={active ? "text-oxblood-700" : "text-ink-400"}>
                 {count}
               </span>
             </button>
@@ -157,11 +157,9 @@ function ShelfContent() {
 
 function Stat({ label, value }: { label: string; value: number }) {
   return (
-    <div className="ml-card p-5">
-      <p className="font-mono text-[0.6rem] uppercase tracking-[0.2em] text-ink-500">
-        {label}
-      </p>
-      <p className="mt-2 font-display text-4xl tracking-tightest text-ink-900">
+    <div className="ml-card p-4">
+      <p className="text-xs font-medium text-ink-500">{label}</p>
+      <p className="mt-1 font-sans text-2xl font-bold tracking-tight text-ink-900">
         {value}
       </p>
     </div>

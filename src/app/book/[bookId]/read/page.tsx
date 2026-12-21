@@ -22,10 +22,11 @@ import {
 } from "lucide-react";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import {
-  getAppColorScheme,
   getAppPaperTint,
-  setAppColorScheme,
+  getAppTheme,
   setAppPaperTint,
+  setAppTheme,
+  type AppThemeMode,
 } from "@/components/pwa/PwaRegistrar";
 import { AskBookDrawer } from "@/components/readers/AskBookDrawer";
 import { SessionCheckoutModal } from "@/components/readers/SessionCheckoutModal";
@@ -109,7 +110,7 @@ function ReadContent() {
   const [askPassage, setAskPassage] = useState<string | null>(null);
 
   const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [scheme, setScheme] = useState<"system" | "light" | "dark">("system");
+  const [scheme, setScheme] = useState<AppThemeMode>("light");
   const [paperTint, setPaperTint] = useState<"crisp" | "warm" | "dim">("crisp");
 
   // Side-by-Side Split View (same book reference page OR any other library book!)
@@ -119,7 +120,7 @@ function ReadContent() {
   const [splitUrl, setSplitUrl] = useState<string | null>(null);
 
   useEffect(() => {
-    setScheme(getAppColorScheme());
+    setScheme(getAppTheme());
     setPaperTint(getAppPaperTint());
   }, []);
 
@@ -677,15 +678,15 @@ function ReadContent() {
       >
         <div className="space-y-5">
           <div>
-            <span className="block font-mono text-[0.65rem] uppercase tracking-[0.16em] text-ink-600">
-              Workspace Color Scheme
+            <span className="block text-xs font-medium text-ink-700">
+              Studio Theme
             </span>
             <div className="mt-2 grid grid-cols-3 gap-2">
               {(
                 [
-                  { id: "system", label: "System" },
-                  { id: "light", label: "Warm Light" },
-                  { id: "dark", label: "Nocturne Dark" },
+                  { id: "light", label: "Daylight" },
+                  { id: "warm", label: "Warm Paper" },
+                  { id: "dark", label: "Midnight" },
                 ] as const
               ).map((opt) => (
                 <button
@@ -693,13 +694,13 @@ function ReadContent() {
                   type="button"
                   onClick={() => {
                     setScheme(opt.id);
-                    setAppColorScheme(opt.id);
+                    setAppTheme(opt.id);
                   }}
                   className={
-                    "rounded-sm border py-2 text-xs font-medium " +
+                    "rounded-xl border py-2 text-xs font-semibold transition-colors " +
                     (scheme === opt.id
-                      ? "border-oxblood-700 bg-oxblood-600 text-parchment-50"
-                      : "border-ink-500/25 bg-parchment-100/50 text-ink-800 hover:bg-parchment-100")
+                      ? "border-transparent bg-oxblood-600 text-white"
+                      : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
                   }
                 >
                   {opt.label}
@@ -709,11 +710,11 @@ function ReadContent() {
           </div>
 
           <div>
-            <span className="block font-mono text-[0.65rem] uppercase tracking-[0.16em] text-ink-600">
-              PDF Page Paper Tint
+            <span className="block text-xs font-medium text-ink-700">
+              PDF Page Tint
             </span>
             <p className="mt-0.5 text-xs text-ink-500">
-              Reduces eye fatigue during long evening or sprint reading blocks.
+              Reduces glare during long evening or weekend sprint blocks.
             </p>
             <div className="mt-2 grid grid-cols-3 gap-2">
               {(
@@ -731,10 +732,10 @@ function ReadContent() {
                     setAppPaperTint(opt.id);
                   }}
                   className={
-                    "rounded-sm border py-2 text-xs font-medium " +
+                    "rounded-xl border py-2 text-xs font-semibold transition-colors " +
                     (paperTint === opt.id
-                      ? "border-oxblood-700 bg-oxblood-600 text-parchment-50"
-                      : "border-ink-500/25 bg-parchment-100/50 text-ink-800 hover:bg-parchment-100")
+                      ? "border-transparent bg-oxblood-600 text-white"
+                      : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
                   }
                 >
                   {opt.label}

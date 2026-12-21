@@ -41,17 +41,17 @@ function BrowseContent() {
   );
 
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-20 pt-8 sm:px-6 sm:pb-24 sm:pt-10">
-      <header className="mb-8 flex flex-col gap-3 border-b ml-hairline pb-4 sm:flex-row sm:items-baseline sm:justify-between">
+    <main className="mx-auto max-w-6xl px-4 pb-20 pt-6 sm:px-6 lg:pt-8">
+      <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
-            Browse
-          </p>
-          <h1 className="mt-2 font-display text-3xl tracking-tightest sm:text-4xl">
-            Every book, every dimension
+          <h1 className="font-sans text-2xl font-bold tracking-tight text-ink-900 sm:text-3xl">
+            All Books
           </h1>
+          <p className="mt-0.5 text-sm text-ink-500">
+            Search and filter across rooms, life domains, stages, and reading modes.
+          </p>
         </div>
-        <div className="hidden font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-500 md:block">
+        <div className="rounded-full bg-parchment-100 px-3 py-1 text-xs font-semibold text-ink-600">
           {filtered.length} of {books.length}
         </div>
       </header>

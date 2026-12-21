@@ -15,6 +15,7 @@ import {
   Download,
   Mail,
   MessageCircle,
+  Play,
   Plus,
   RefreshCw,
   Sliders,
@@ -25,8 +26,10 @@ import {
 import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
+import { BookCover } from "@/components/library/BookCover";
 import { LifeBalanceRadar } from "@/components/planning/LifeBalanceRadar";
 import { Button } from "@/components/ui/Button";
+import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { db } from "@/lib/firebase/client";
 import { listBooks } from "@/lib/books";
@@ -81,10 +84,10 @@ type PlanTab = "timetable" | "sprints" | "balance" | "profile";
 
 const STREAM_LABELS: Record<ReadingStreamKind, string> = {
   anchor: "Daily Anchor",
-  rotating_pillar: "Rotating Pillar",
-  prescription: "Book Prescription",
-  academic: "Academic / Course",
-  free: "Free Reading",
+  rotating_pillar: "Growth Pillar",
+  prescription: "Prescription",
+  academic: "Academic",
+  free: "Free Read",
 };
 
 export default function ReadingPlanPage() {
@@ -93,8 +96,8 @@ export default function ReadingPlanPage() {
       <Header />
       <Suspense
         fallback={
-          <main className="mx-auto max-w-7xl px-6 py-12 font-mono text-xs uppercase tracking-[0.2em] text-ink-500">
-            Loading Reading Plan &amp; Timetable…
+          <main className="mx-auto max-w-6xl px-6 py-12 text-sm text-ink-500">
+            Loading your Reading Plan…
           </main>
         }
       >
@@ -116,6 +119,10 @@ function ReadingPlanWorkspace() {
   const [sprints, setSprints] = useState<ReadingSprint[]>([]);
   const [liveUser, setLiveUser] = useState<UserDoc | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Clean Modal Builders (instead of permanent giant forms!)
+  const [slotModalOpen, setSlotModalOpen] = useState(false);
+  const [sprintModalOpen, setSprintModalOpen] = useState(false);
 
   // New Timetable Slot form
   const [slotLabel, setSlotLabel] = useState("");
@@ -142,16 +149,21 @@ function ReadingPlanWorkspace() {
   const [sprintStart, setSprintStart] = useState(() => localYmd(new Date()));
   const [sprintDays, setSprintDays] = useState<1 | 2 | 3>(2);
   const [sprintHours, setSprintHours] = useState(4.5);
-  const [sprintRecurrence, setSprintRecurrence] = useState("Every 2 weeks (Weekend Immersion)");
+  const [sprintRecurrence, setSprintRecurrence] = useState(
+    "Every 2 weeks (Weekend Immersion)",
+  );
   const [savingSprint, setSavingSprint] = useState(false);
 
   // Editable Profile State
-  const [profileDraft, setProfileDraft] = useState<LifeProfile>(DEFAULT_LIFE_PROFILE);
+  const [profileDraft, setProfileDraft] =
+    useState<LifeProfile>(DEFAULT_LIFE_PROFILE);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileInitialized, setProfileInitialized] = useState(false);
 
   const originUrl =
-    typeof window !== "undefined" ? window.location.origin : "https://my-library-gold.vercel.app";
+    typeof window !== "undefined"
+      ? window.location.origin
+      : "https://my-library-gold.vercel.app";
 
   useEffect(() => {
     listBooks({ status: "published" }).then(setBooks).catch(() => {});
@@ -182,16 +194,17 @@ function ReadingPlanWorkspace() {
     }
   }, [effectiveProfile, liveUser, userDoc, profileInitialized]);
 
-  // Apply ?bookId=... pre-selection once books load
+  // Apply ?bookId=... pre-selection and open the clean Add Block modal
   useEffect(() => {
     if (!preselectBookId || books.length === 0) return;
     const found = books.find((b) => b.id === preselectBookId);
     if (!found) return;
     setSlotBookId(found.id);
-    setSlotLabel(`Read · ${found.title.slice(0, 36)}`);
+    setSlotLabel(found.title.slice(0, 42));
     if (found.rooms?.[0]) setSlotRoom(found.rooms[0]);
     setSprintBook1(found.id);
     setSprintTitle(`2-Day Sprint: ${found.title}`);
+    setSlotModalOpen(true);
   }, [preselectBookId, books]);
 
   function flash(msg: string) {
@@ -221,11 +234,18 @@ function ReadingPlanWorkspace() {
   );
 
   const balanceMetrics = useMemo(
-    () => computeRoomBalance(books, progressDocs, effectiveProfile.daily_anchor_room),
+    () =>
+      computeRoomBalance(
+        books,
+        progressDocs,
+        effectiveProfile.daily_anchor_room,
+      ),
     [books, progressDocs, effectiveProfile.daily_anchor_room],
   );
 
-  const balancedActiveRoomsCount = balanceMetrics.filter((m) => !m.isNeglected).length;
+  const balancedActiveRoomsCount = balanceMetrics.filter(
+    (m) => !m.isNeglected,
+  ).length;
   const neglectedMetrics = balanceMetrics.filter((m) => m.isNeglected);
 
   const activePillarRoom: Room =
@@ -234,7 +254,6 @@ function ReadingPlanWorkspace() {
         Math.max(1, effectiveProfile.rotating_pillars.length)
     ] ?? "counting_room";
 
-  // Recommended next balanced books for neglected rooms or active pillar
   const recommendedNextBooks = useMemo(() => {
     const targetRooms = [
       activePillarRoom,
@@ -252,8 +271,16 @@ function ReadingPlanWorkspace() {
           return st !== "finished";
         })
         .sort((a, b) => {
-          const aStage = (a.life_stages ?? []).includes(effectiveProfile.current_stage) ? 1 : 0;
-          const bStage = (b.life_stages ?? []).includes(effectiveProfile.current_stage) ? 1 : 0;
+          const aStage = (a.life_stages ?? []).includes(
+            effectiveProfile.current_stage,
+          )
+            ? 1
+            : 0;
+          const bStage = (b.life_stages ?? []).includes(
+            effectiveProfile.current_stage,
+          )
+            ? 1
+            : 0;
           return bStage - aStage;
         });
 
@@ -264,16 +291,21 @@ function ReadingPlanWorkspace() {
           book: candidates[0],
           reason:
             room === activePillarRoom
-              ? `Current Rotating Pillar (${roomLabel(room)})`
-              : `Balances neglected room: ${roomLabel(room)}`,
+              ? `Active Pillar · ${roomLabel(room).replace(/^The /, "")}`
+              : `Balances ${roomLabel(room).replace(/^The /, "")}`,
         });
       }
       if (picked.length >= 4) break;
     }
     return picked;
-  }, [books, progressMap, activePillarRoom, neglectedMetrics, effectiveProfile.current_stage]);
+  }, [
+    books,
+    progressMap,
+    activePillarRoom,
+    neglectedMetrics,
+    effectiveProfile.current_stage,
+  ]);
 
-  // Handlers
   async function handleSeedDefaultTimetable() {
     if (!firebaseUser) return;
     setSavingSlot(true);
@@ -291,7 +323,7 @@ function ReadingPlanWorkspace() {
       );
 
       await createTimetableSlot(firebaseUser.uid, {
-        label: `Morning Anchor · ${roomLabel(anchorRoom)}`,
+        label: `Morning Anchor · ${roomLabel(anchorRoom).replace(/^The /, "")}`,
         stream: "anchor",
         room: anchorRoom,
         book_id: anchorBook?.id ?? null,
@@ -305,19 +337,22 @@ function ReadingPlanWorkspace() {
       });
 
       await createTimetableSlot(firebaseUser.uid, {
-        label: `Growth Pillar · ${roomLabel(activePillarRoom)}`,
+        label: `Growth Focus · ${roomLabel(activePillarRoom).replace(/^The /, "")}`,
         stream: "rotating_pillar",
         room: activePillarRoom,
         book_id: pillarBook?.id ?? null,
         book_title: pillarBook?.title,
         days_of_week: [1, 2, 3, 4, 5],
         start_time: "20:00",
-        duration_minutes: Math.max(25, (effectiveProfile.daily_minutes_target || 45) - 20),
+        duration_minutes: Math.max(
+          25,
+          (effectiveProfile.daily_minutes_target || 45) - 20,
+        ),
         target_pages: 20,
         reminder_channels: ["in_app", "gcal", "whatsapp"],
         active: true,
       });
-      flash("Seeded your balanced Daily Anchor + Rotating Pillar timetable!");
+      flash("Created your Morning Anchor + Evening Growth timetable!");
     } finally {
       setSavingSlot(false);
     }
@@ -332,7 +367,7 @@ function ReadingPlanWorkspace() {
       await createTimetableSlot(firebaseUser.uid, {
         label:
           slotLabel.trim() ||
-          `${STREAM_LABELS[slotStream]} · ${roomLabel(slotRoom)}`,
+          `${STREAM_LABELS[slotStream]} · ${roomLabel(slotRoom).replace(/^The /, "")}`,
         stream: slotStream,
         room: slotRoom,
         book_id: chosenBook?.id ?? null,
@@ -345,6 +380,7 @@ function ReadingPlanWorkspace() {
         active: true,
       });
       setSlotLabel("");
+      setSlotModalOpen(false);
       flash("Added block to your Reading Timetable.");
     } finally {
       setSavingSlot(false);
@@ -395,10 +431,15 @@ function ReadingPlanWorkspace() {
       await createReadingSprint(firebaseUser.uid, {
         title:
           sprintTitle.trim() ||
-          `${sprintDays}-Day Immersion: ${chosenBooks.map((b) => b.title).join(" + ").slice(0, 60)}`,
+          `${sprintDays}-Day Sprint: ${chosenBooks
+            .map((b) => b.title)
+            .join(" + ")
+            .slice(0, 60)}`,
         goal_summary:
           sprintGoal.trim() ||
-          `Finish ${chosenBooks.length} high-impact book${chosenBooks.length > 1 ? "s" : ""} in ${sprintDays} focused day${sprintDays > 1 ? "s" : ""}.`,
+          `Finish ${chosenBooks.length} high-impact book${
+            chosenBooks.length > 1 ? "s" : ""
+          } in ${sprintDays} focused day${sprintDays > 1 ? "s" : ""}.`,
         source: "manual",
         room: firstBook?.rooms?.[0],
         book_ids: chosenBooks
@@ -414,13 +455,18 @@ function ReadingPlanWorkspace() {
       setSprintTitle("");
       setSprintGoal("");
       setSprintCustomTitle("");
-      flash("Intense Reading Project launched! Your page-ranged blocks are ready.");
+      setSprintModalOpen(false);
+      setTab("sprints");
+      flash("Intense Reading Sprint launched!");
     } finally {
       setSavingSprint(false);
     }
   }
 
-  async function handleToggleSprintBlock(sprint: ReadingSprint, blockId: string) {
+  async function handleToggleSprintBlock(
+    sprint: ReadingSprint,
+    blockId: string,
+  ) {
     const nextBlocks = sprint.blocks.map((b) =>
       b.id === blockId
         ? {
@@ -433,7 +479,11 @@ function ReadingPlanWorkspace() {
     const allDone = nextBlocks.every((b) => b.completed);
     await updateReadingSprint(sprint.id, {
       blocks: nextBlocks,
-      status: allDone ? "completed" : sprint.status === "completed" ? "active" : sprint.status,
+      status: allDone
+        ? "completed"
+        : sprint.status === "completed"
+          ? "active"
+          : sprint.status,
     });
   }
 
@@ -458,7 +508,11 @@ function ReadingPlanWorkspace() {
     };
     await saveLifeProfile(firebaseUser.uid, nextProfile);
     setProfileDraft(nextProfile);
-    flash(`Rotated to next Growth Pillar: ${roomLabel(nextProfile.rotating_pillars[nextIdx])}.`);
+    flash(
+      `Rotated to next Growth Pillar: ${roomLabel(
+        nextProfile.rotating_pillars[nextIdx],
+      )}.`,
+    );
   }
 
   async function handleSaveProfile(e: React.FormEvent) {
@@ -467,7 +521,7 @@ function ReadingPlanWorkspace() {
     setSavingProfile(true);
     try {
       await saveLifeProfile(firebaseUser.uid, profileDraft);
-      flash("Personal Life Profile & reminder channels saved.");
+      flash("Saved your Growth Profile & reminder channels.");
     } finally {
       setSavingProfile(false);
     }
@@ -475,7 +529,7 @@ function ReadingPlanWorkspace() {
 
   function buildWhatsAppTodayMessage(): string {
     const lines = [
-      `📖 My Reading Commitment (${localYmd(new Date())})`,
+      `📖 My Reading Plan (${localYmd(new Date())})`,
       ...todaySlots.map(
         (s) =>
           `• ${s.start_time} (${s.duration_minutes}m) — ${s.label}${
@@ -483,7 +537,9 @@ function ReadingPlanWorkspace() {
           }`,
       ),
       activeSprints[0]
-        ? `⚡ Active Sprint: ${activeSprints[0].title} (${activeSprints[0].blocks.filter((b) => b.completed).length}/${activeSprints[0].blocks.length} blocks done)`
+        ? `⚡ Active Sprint: ${activeSprints[0].title} (${
+            activeSprints[0].blocks.filter((b) => b.completed).length
+          }/${activeSprints[0].blocks.length} blocks done)`
         : null,
       `Open Studio: ${originUrl}/library/plan`,
     ].filter(Boolean);
@@ -491,87 +547,124 @@ function ReadingPlanWorkspace() {
   }
 
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-20 pt-8 sm:px-6">
-      {/* Header */}
-      <header className="mb-8 flex flex-col gap-4 border-b ml-hairline pb-5 lg:flex-row lg:items-end lg:justify-between">
+    <main className="mx-auto max-w-6xl px-4 pb-24 pt-6 sm:px-6 lg:pt-8">
+      {/* ================================================================= */}
+      {/* CLEAN WORKSPACE HEADER + MODAL TRIGGERS                           */}
+      {/* ================================================================= */}
+      <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div>
-          <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
-            Commitment Architecture &amp; Wholesome Growth
-          </p>
-          <h1 className="mt-2 font-display text-3xl tracking-tightest sm:text-4xl">
-            Reading Plan, Timetable &amp; Sprints
+          <h1 className="font-sans text-2xl font-bold tracking-tight text-ink-900 sm:text-3xl">
+            Plan, Timetable &amp; Sprints
           </h1>
-          <p className="mt-1.5 max-w-2xl text-sm text-ink-600">
-            Combine a steady daily rhythm (Anchor + Rotating Growth Pillars) with 1–2 day Intense Reading Projects, synced to Google Calendar, Apple/Outlook (.ics), and WhatsApp.
+          <p className="mt-0.5 text-sm text-ink-500">
+            Daily reading rhythm + 1–2 day immersion projects across every area
+            of your life.
           </p>
         </div>
 
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {slots.length > 0 && (
             <Button
               type="button"
+              size="sm"
               variant="outline"
               onClick={() => downloadTimetableIcs(slots, originUrl)}
             >
-              <Download size={14} />
-              Export Timetable (.ics)
+              <Download size={13} />
+              .ics Calendar
             </Button>
           )}
           <a
-            href={whatsappDeepLink(effectiveProfile.whatsapp_phone, buildWhatsAppTodayMessage())}
+            href={whatsappDeepLink(
+              effectiveProfile.whatsapp_phone,
+              buildWhatsAppTodayMessage(),
+            )}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-sm border border-forest-600/35 bg-forest-50 px-3 py-2 text-xs font-medium text-forest-700 hover:bg-forest-100"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-forest-600/25 bg-forest-50 px-3 py-1.5 text-xs font-semibold text-forest-700 hover:bg-forest-100"
           >
-            <MessageCircle size={14} />
-            Send to WhatsApp
+            <MessageCircle size={13} />
+            WhatsApp
           </a>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setSlotModalOpen(true)}
+          >
+            <Plus size={14} />
+            Add Block
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            onClick={() => setSprintModalOpen(true)}
+          >
+            <Zap size={14} />
+            New 1–2d Sprint
+          </Button>
         </div>
       </header>
 
       {toast && (
-        <div className="mb-6 flex items-center gap-2 rounded-sm border border-forest-600/30 bg-forest-50 px-4 py-2.5 text-sm text-forest-700">
+        <div className="mb-6 flex items-center gap-2 rounded-xl border border-forest-600/25 bg-forest-50 px-4 py-3 text-xs font-medium text-forest-700">
           <CheckCircle2 size={15} />
           {toast}
         </div>
       )}
 
-      {/* Summary KPI Strip */}
-      <section className="mb-8 grid grid-cols-2 gap-3.5 md:grid-cols-4">
-        <KpiCard
-          label="Today's Schedule"
+      {/* ================================================================= */}
+      {/* COMPACT BENTO SUMMARY STRIP                                       */}
+      {/* ================================================================= */}
+      <section className="mb-6 grid grid-cols-2 gap-3.5 md:grid-cols-4">
+        <MetricTile
+          icon={Clock}
+          badge="bg-blue-500/12 text-blue-600"
+          label="Today's Rhythm"
           value={`${todayScheduledMinutes}m`}
-          sub={`${todaySlots.length} active block${todaySlots.length === 1 ? "" : "s"} today`}
+          sub={`${todaySlots.length} block${todaySlots.length === 1 ? "" : "s"} on ${DAY_LABELS[todayDow]}`}
         />
-        <KpiCard
+        <MetricTile
+          icon={Zap}
+          badge="bg-amber-500/14 text-amber-600"
           label="Active Sprints"
           value={String(activeSprints.length)}
           sub={`Cadence: ${effectiveProfile.sprint_cadence}`}
         />
-        <KpiCard
-          label="Life-Balance Coverage"
+        <MetricTile
+          icon={Compass}
+          badge="bg-emerald-500/12 text-emerald-600"
+          label="Life Balance"
           value={`${balancedActiveRoomsCount}/10`}
           sub={`Anchor: ${roomLabel(effectiveProfile.daily_anchor_room).replace(/^The /, "")}`}
         />
-        <KpiCard
-          label="Current Life Stage"
-          value={stageLabel(effectiveProfile.current_stage).split("—")[0].trim()}
-          sub={stageLabel(effectiveProfile.current_stage).split("—")[1]?.trim() ?? ""}
+        <MetricTile
+          icon={Sparkles}
+          badge="bg-violet-500/12 text-violet-600"
+          label="Life Stage"
+          value={
+            stageLabel(effectiveProfile.current_stage).split("—")[1]?.trim() ??
+            stageLabel(effectiveProfile.current_stage)
+          }
+          sub={stageLabel(effectiveProfile.current_stage).split("—")[0].trim()}
         />
       </section>
 
-      {/* Navigation Tabs */}
-      <div className="mb-6 flex flex-wrap gap-2 border-b ml-hairline pb-3">
+      {/* ================================================================= */}
+      {/* SEGMENTED NAVIGATION PILLS                                        */}
+      {/* ================================================================= */}
+      <div className="mb-6 flex flex-wrap items-center gap-1 rounded-xl bg-parchment-100 p-1 w-fit">
         {(
           [
             { id: "timetable", label: "Daily Timetable", icon: Calendar },
             {
               id: "sprints",
-              label: `Intense Reading Sprints (${activeSprints.length})`,
+              label: `1–2 Day Sprints (${activeSprints.length})`,
               icon: Zap,
             },
-            { id: "balance", label: "Balanced Growth Radar", icon: Compass },
-            { id: "profile", label: "Life Profile & Reminders", icon: Sliders },
+            { id: "balance", label: "Life-Balance Radar", icon: Compass },
+            { id: "profile", label: "Preferences", icon: Sliders },
           ] as const
         ).map(({ id, label, icon: Icon }) => (
           <button
@@ -579,34 +672,39 @@ function ReadingPlanWorkspace() {
             type="button"
             onClick={() => setTab(id)}
             className={
-              "inline-flex items-center gap-1.5 rounded-sm border px-3.5 py-2 text-xs font-medium transition-colors " +
+              "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
               (tab === id
-                ? "border-oxblood-700 bg-oxblood-700 text-parchment-50"
-                : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                ? "bg-surface text-ink-900 shadow-2xs"
+                : "text-ink-500 hover:text-ink-800")
             }
           >
-            <Icon size={14} />
+            <Icon size={14} className={tab === id ? "text-oxblood-600" : ""} />
             {label}
           </button>
         ))}
       </div>
 
       {/* ================================================================= */}
-      {/* TAB 1: DAILY TIMETABLE                                            */}
+      {/* TAB 1: DAILY TIMETABLE (VISUAL TIMELINE — NO GIANT RAW FORM!)     */}
       {/* ================================================================= */}
       {tab === "timetable" && (
-        <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left: Active Schedule */}
-          <div className="lg:col-span-7 space-y-5">
-            {slots.length === 0 ? (
-              <div className="ml-card p-8 text-center space-y-4">
-                <Calendar size={28} className="mx-auto text-oxblood-700" />
-                <h2 className="font-display text-2xl text-ink-900">
-                  Design Your Unbreakable Reading Rhythm
+        <section className="space-y-4">
+          {slots.length === 0 ? (
+            <div className="ml-card mx-auto max-w-xl px-6 py-12 text-center space-y-4">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-oxblood-50 text-oxblood-600">
+                <Calendar size={22} />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="font-sans text-lg font-bold text-ink-900">
+                  Set your daily reading rhythm
                 </h2>
-                <p className="mx-auto max-w-md text-sm text-ink-600">
-                  Reading happens when it has a real seat on your calendar. Seed a balanced 2-block rhythm (Daily Anchor + Rotating Pillar) in one click, or build custom blocks on the right.
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-ink-500">
+                  Create a 2-block balanced rhythm (Morning Anchor + Evening
+                  Growth Pillar) in one tap, or design custom reading blocks
+                  that sync straight to Google Calendar &amp; WhatsApp.
                 </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                 <Button
                   type="button"
                   variant="primary"
@@ -614,393 +712,244 @@ function ReadingPlanWorkspace() {
                   onClick={handleSeedDefaultTimetable}
                 >
                   <Sparkles size={14} />
-                  Auto-Seed Balanced Daily Rhythm
+                  Auto-Create Morning + Evening Rhythm
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setSlotModalOpen(true)}
+                >
+                  <Plus size={14} />
+                  Custom Block
                 </Button>
               </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
-                    Your Weekly Reading Timetable ({slots.length} slot{slots.length === 1 ? "" : "s"})
-                  </p>
-                  <span className="font-mono text-[0.62rem] text-ink-500">
-                    Today is {DAY_LABELS[todayDow]}
-                  </span>
-                </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2">
+              {slots.map((slot) => {
+                const isToday =
+                  slot.active && slot.days_of_week.includes(todayDow);
+                const linkedBook = slot.book_id
+                  ? bookMap.get(slot.book_id)
+                  : undefined;
+                return (
+                  <div
+                    key={slot.id}
+                    className={
+                      "ml-card flex flex-col justify-between gap-4 p-5 transition-opacity " +
+                      (!slot.active
+                        ? "opacity-55"
+                        : isToday
+                          ? "ring-1 ring-oxblood-600/25"
+                          : "")
+                    }
+                  >
+                    <div className="flex items-start gap-3.5">
+                      {linkedBook && (
+                        <Link
+                          href={`/book/${linkedBook.id}`}
+                          className="h-16 w-11 flex-shrink-0 overflow-hidden rounded-lg bg-parchment-100 shadow-2xs"
+                        >
+                          <BookCover
+                            url={linkedBook.cover_url}
+                            alt={linkedBook.title}
+                            title={linkedBook.title}
+                            authors={linkedBook.authors}
+                            room={linkedBook.rooms?.[0]}
+                          />
+                        </Link>
+                      )}
 
-                {slots.map((slot) => {
-                  const isToday = slot.active && slot.days_of_week.includes(todayDow);
-                  const linkedBook = slot.book_id ? bookMap.get(slot.book_id) : undefined;
-                  return (
-                    <div
-                      key={slot.id}
-                      className={
-                        "ml-card p-4 transition-opacity " +
-                        (!slot.active
-                          ? "opacity-55"
-                          : isToday
-                            ? "border-oxblood-700/35"
-                            : "")
-                      }
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="font-mono text-sm font-semibold text-oxblood-700">
-                              {slot.start_time}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-lg bg-oxblood-50 px-2 py-0.5 font-mono text-xs font-semibold text-oxblood-700">
+                            {slot.start_time}
+                          </span>
+                          <span className="ml-chip">
+                            {slot.duration_minutes}m
+                          </span>
+                          <span className="ml-chip">
+                            {STREAM_LABELS[slot.stream]}
+                          </span>
+                          {isToday && (
+                            <span className="ml-chip ml-chip--forest">
+                              Today
                             </span>
-                            <span className="ml-chip">{slot.duration_minutes} min</span>
-                            <span className="ml-chip ml-chip--gold">
-                              {STREAM_LABELS[slot.stream]}
-                            </span>
-                            {slot.room && (
-                              <span className="ml-chip">{roomLabel(slot.room)}</span>
-                            )}
-                            {isToday && (
-                              <span className="rounded-sm bg-forest-50 px-2 py-0.5 font-mono text-[0.58rem] uppercase tracking-[0.14em] text-forest-700">
-                                Today
-                              </span>
-                            )}
-                          </div>
-
-                          <h3 className="mt-2 font-display text-xl text-ink-900">
-                            {slot.label}
-                          </h3>
-                          {(linkedBook?.title || slot.book_title) && (
-                            <p className="mt-0.5 text-sm text-ink-700">
-                              Book: <span className="font-medium">{linkedBook?.title ?? slot.book_title}</span>
-                              {slot.target_pages ? ` · Target ${slot.target_pages} pp.` : ""}
-                            </p>
                           )}
-
-                          {/* Day pills */}
-                          <div className="mt-2.5 flex flex-wrap gap-1">
-                            {DAY_LABELS.map((d, idx) => {
-                              const on = slot.days_of_week.includes(idx);
-                              return (
-                                <span
-                                  key={d}
-                                  className={
-                                    "rounded-sm px-1.5 py-0.5 font-mono text-[0.58rem] uppercase " +
-                                    (on
-                                      ? "bg-ink-900 text-parchment-50"
-                                      : "bg-parchment-100 text-ink-400")
-                                  }
-                                >
-                                  {d}
-                                </span>
-                              );
-                            })}
-                          </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {slot.book_id && (
-                            <Link
-                              href={`/book/${slot.book_id}/read?minutes=${slot.duration_minutes}`}
-                              className="inline-flex items-center gap-1 rounded-sm bg-oxblood-700 px-3 py-1.5 text-xs font-medium text-parchment-50 hover:bg-oxblood-800"
-                            >
-                              <BookOpen size={13} />
-                              Start
-                            </Link>
-                          )}
-                          <a
-                            href={googleCalendarUrlForSlot(slot, originUrl)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="Add recurring event to Google Calendar"
-                            className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2.5 py-1.5 text-xs text-ink-800 hover:bg-parchment-100"
-                          >
-                            <CalendarPlus size={13} />
-                            GCal
-                          </a>
-                          <a
-                            href={whatsappDeepLink(
-                              effectiveProfile.whatsapp_phone,
-                              `⏰ Reading Block (${slot.start_time}, ${slot.duration_minutes}m): ${slot.label}${
-                                slot.book_title ? ` — ${slot.book_title}` : ""
-                              }\nOpen: ${originUrl}${
-                                slot.book_id ? `/book/${slot.book_id}/read?minutes=${slot.duration_minutes}` : "/library/plan"
-                              }`,
-                            )}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="Send WhatsApp reminder"
-                            className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2 py-1.5 text-xs text-forest-700 hover:bg-forest-50"
-                          >
-                            <MessageCircle size={13} />
-                          </a>
-                          <a
-                            href={emailReminderLink(
-                              effectiveProfile.reminder_email ?? userDoc?.email,
-                              `Reading Timetable: ${slot.label}`,
-                              `Block: ${slot.label} at ${slot.start_time} (${slot.duration_minutes} min)\nBook: ${slot.book_title ?? "Chosen from shelf"}\nOpen: ${originUrl}/library/plan`,
-                            )}
-                            title="Email reminder"
-                            className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2 py-1.5 text-xs text-ink-700 hover:bg-parchment-100"
-                          >
-                            <Mail size={13} />
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => updateTimetableSlot(slot.id, { active: !slot.active })}
-                            className="rounded-sm border border-ink-500/25 px-2 py-1.5 font-mono text-[0.6rem] uppercase text-ink-700 hover:bg-parchment-100"
-                          >
-                            {slot.active ? "Pause" : "Resume"}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => deleteTimetableSlot(slot.id)}
-                            aria-label="Delete slot"
-                            className="rounded-sm p-1.5 text-ink-400 hover:bg-parchment-200 hover:text-oxblood-700"
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                        <h3 className="font-sans text-base font-bold text-ink-900">
+                          {slot.label}
+                        </h3>
+                        {(linkedBook?.title || slot.book_title) && (
+                          <p className="truncate text-xs text-ink-500">
+                            {linkedBook?.title ?? slot.book_title}
+                            {slot.target_pages
+                              ? ` · Target ${slot.target_pages} pp.`
+                              : ""}
+                          </p>
+                        )}
+
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {DAY_LABELS.map((d, idx) => {
+                            const on = slot.days_of_week.includes(idx);
+                            return (
+                              <span
+                                key={d}
+                                className={
+                                  "rounded-md px-1.5 py-0.5 text-[10.5px] font-semibold " +
+                                  (on
+                                    ? "bg-ink-900 text-surface"
+                                    : "bg-parchment-100 text-ink-400")
+                                }
+                              >
+                                {d}
+                              </span>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
 
-          {/* Right: Add New Timetable Slot */}
-          <form onSubmit={handleCreateSlot} className="lg:col-span-5 ml-card h-fit p-5 space-y-4">
-            <div>
-              <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-oxblood-700">
-                New Time Block
-              </p>
-              <h2 className="mt-1 font-display text-2xl">Add to Timetable</h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t ml-hairline pt-3">
+                      <div className="flex items-center gap-1.5">
+                        {slot.book_id && (
+                          <Link
+                            href={`/book/${slot.book_id}/read?minutes=${slot.duration_minutes}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
+                          >
+                            <Play size={12} className="fill-current" />
+                            Start
+                          </Link>
+                        )}
+                        <a
+                          href={googleCalendarUrlForSlot(slot, originUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Add recurring event to Google Calendar"
+                          className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-700 hover:bg-parchment-100"
+                        >
+                          <CalendarPlus size={13} />
+                          GCal
+                        </a>
+                        <a
+                          href={whatsappDeepLink(
+                            effectiveProfile.whatsapp_phone,
+                            `⏰ Reading Block (${slot.start_time}, ${slot.duration_minutes}m): ${slot.label}${
+                              slot.book_title ? ` — ${slot.book_title}` : ""
+                            }\nOpen: ${originUrl}${
+                              slot.book_id
+                                ? `/book/${slot.book_id}/read?minutes=${slot.duration_minutes}`
+                                : "/library/plan"
+                            }`,
+                          )}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="WhatsApp reminder"
+                          className="rounded-lg border ml-hairline bg-surface p-1.5 text-forest-700 hover:bg-forest-50"
+                        >
+                          <MessageCircle size={14} />
+                        </a>
+                        <a
+                          href={emailReminderLink(
+                            effectiveProfile.reminder_email ?? userDoc?.email,
+                            `Reading Block: ${slot.label}`,
+                            `Block: ${slot.label} at ${slot.start_time} (${slot.duration_minutes} min)\nBook: ${
+                              slot.book_title ?? "Chosen from shelf"
+                            }\nOpen: ${originUrl}/library/plan`,
+                          )}
+                          title="Email reminder"
+                          className="rounded-lg border ml-hairline bg-surface p-1.5 text-ink-600 hover:bg-parchment-100"
+                        >
+                          <Mail size={14} />
+                        </a>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateTimetableSlot(slot.id, {
+                              active: !slot.active,
+                            })
+                          }
+                          className="rounded-lg px-2.5 py-1 text-xs font-medium text-ink-600 hover:bg-parchment-100"
+                        >
+                          {slot.active ? "Pause" : "Resume"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteTimetableSlot(slot.id)}
+                          aria-label="Delete slot"
+                          className="rounded-lg p-1.5 text-ink-400 hover:bg-parchment-100 hover:text-red-600"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Block Name
-              </label>
-              <input
-                value={slotLabel}
-                onChange={(e) => setSlotLabel(e.target.value)}
-                placeholder="e.g. Morning Devotional, Evening Business Study"
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                  Stream Type
-                </label>
-                <select
-                  value={slotStream}
-                  onChange={(e) => setSlotStream(e.target.value as ReadingStreamKind)}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-2 text-sm text-ink-900"
-                >
-                  {Object.entries(STREAM_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                  Room Focus
-                </label>
-                <select
-                  value={slotRoom}
-                  onChange={(e) => setSlotRoom(e.target.value as Room)}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-2 text-sm text-ink-900"
-                >
-                  {ROOM_KEYS.map((r) => (
-                    <option key={r} value={r}>
-                      {ROOMS[r].label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Assign Book (Optional)
-              </label>
-              <select
-                value={slotBookId}
-                onChange={(e) => setSlotBookId(e.target.value)}
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-2 text-sm text-ink-900"
-              >
-                <option value="">— Pick any book when session starts —</option>
-                {books.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Days of Week
-              </label>
-              <div className="mt-1.5 flex flex-wrap gap-1.5">
-                {DAY_LABELS.map((label, idx) => {
-                  const selected = slotDays.includes(idx);
-                  return (
-                    <button
-                      key={label}
-                      type="button"
-                      onClick={() =>
-                        setSlotDays((prev) =>
-                          prev.includes(idx)
-                            ? prev.filter((d) => d !== idx)
-                            : [...prev, idx].sort(),
-                        )
-                      }
-                      className={
-                        "rounded-sm border px-2.5 py-1 font-mono text-[0.65rem] uppercase transition-colors " +
-                        (selected
-                          ? "border-oxblood-700 bg-oxblood-700 text-parchment-50"
-                          : "border-ink-500/25 bg-parchment-50 text-ink-700 hover:bg-parchment-100")
-                      }
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2.5">
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Start Time
-                </label>
-                <input
-                  type="time"
-                  value={slotTime}
-                  onChange={(e) => setSlotTime(e.target.value)}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-2 text-sm text-ink-900"
-                />
-              </div>
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Minutes
-                </label>
-                <input
-                  type="number"
-                  min={5}
-                  max={360}
-                  value={slotMinutes}
-                  onChange={(e) => setSlotMinutes(Number(e.target.value))}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-2 text-sm text-ink-900"
-                />
-              </div>
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Target pp.
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  max={500}
-                  value={slotPages}
-                  onChange={(e) => setSlotPages(Number(e.target.value))}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-2 text-sm text-ink-900"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Reminder Channels
-              </label>
-              <div className="mt-1.5 flex flex-wrap gap-2">
-                {(
-                  [
-                    ["in_app", "In-App"],
-                    ["gcal", "Google Calendar"],
-                    ["whatsapp", "WhatsApp"],
-                    ["email", "Email"],
-                  ] as Array<[ReminderChannel, string]>
-                ).map(([ch, label]) => {
-                  const on = slotChannels.includes(ch);
-                  return (
-                    <button
-                      key={ch}
-                      type="button"
-                      onClick={() =>
-                        setSlotChannels((prev) =>
-                          prev.includes(ch) ? prev.filter((c) => c !== ch) : [...prev, ch],
-                        )
-                      }
-                      className={
-                        "rounded-sm border px-2.5 py-1 text-xs " +
-                        (on
-                          ? "border-forest-600 bg-forest-50 text-forest-700"
-                          : "border-ink-500/25 text-ink-600")
-                      }
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <Button
-              type="submit"
-              variant="primary"
-              className="w-full justify-center"
-              disabled={savingSlot}
-            >
-              <Plus size={14} />
-              Add Timetable Slot
-            </Button>
-          </form>
+          )}
         </section>
       )}
 
       {/* ================================================================= */}
-      {/* TAB 2: INTENSE READING PROJECTS (1-2 DAY SPRINTS)                 */}
+      {/* TAB 2: INTENSE READING SPRINTS (1–2 DAY PROJECTS)                 */}
       {/* ================================================================= */}
       {tab === "sprints" && (
-        <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Existing Sprints */}
-          <div className="lg:col-span-7 space-y-5">
-            {sprints.length === 0 ? (
-              <div className="ml-card p-8 text-center space-y-3">
-                <Zap size={28} className="mx-auto text-oxblood-700" />
-                <h2 className="font-display text-2xl">
-                  Launch Your First Intense Reading Project
+        <section className="space-y-4">
+          {sprints.length === 0 ? (
+            <div className="ml-card mx-auto max-w-xl px-6 py-12 text-center space-y-4">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-600">
+                <Zap size={22} />
+              </div>
+              <div className="space-y-1.5">
+                <h2 className="font-sans text-lg font-bold text-ink-900">
+                  Launch a 1–2 Day Reading Sprint
                 </h2>
-                <p className="mx-auto max-w-md text-sm text-ink-600">
-                  Finish 1–2 transformative books in 1–2 focused days. The planner automatically divides each book into Morning, Afternoon, and Evening page-ranged immersion blocks.
+                <p className="mx-auto max-w-md text-xs leading-relaxed text-ink-500">
+                  Finish 1 or 2 transformative books over a focused weekend. We
+                  automatically break each book into Morning, Afternoon, and
+                  Evening page-ranged blocks.
                 </p>
               </div>
-            ) : (
-              sprints.map((sprint) => {
-                const doneCount = sprint.blocks.filter((b) => b.completed).length;
+              <Button
+                type="button"
+                variant="primary"
+                onClick={() => setSprintModalOpen(true)}
+              >
+                <Zap size={14} />
+                Create Intense Sprint
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {sprints.map((sprint) => {
+                const doneCount = sprint.blocks.filter(
+                  (b) => b.completed,
+                ).length;
                 const totalCount = Math.max(1, sprint.blocks.length);
                 const pct = Math.round((doneCount / totalCount) * 100);
                 return (
-                  <div key={sprint.id} className="ml-card p-5 space-y-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b ml-hairline pb-3.5">
-                      <div>
+                  <div key={sprint.id} className="ml-card p-5 sm:p-6 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b ml-hairline pb-4">
+                      <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={
-                              "ml-chip " +
+                              "ml-chip capitalize " +
                               (sprint.status === "completed"
-                                ? "bg-forest-50 text-forest-700 border-forest-600/30"
+                                ? "ml-chip--forest"
                                 : sprint.status === "active"
-                                  ? "bg-oxblood-700/10 text-oxblood-700 border-oxblood-700/30"
+                                  ? "ml-chip--accent"
                                   : "")
                             }
                           >
-                            {sprint.status.toUpperCase()}
+                            {sprint.status}
                           </span>
-                          <span className="font-mono text-[0.65rem] text-ink-500">
+                          <span className="text-xs font-medium text-ink-500">
                             {sprint.start_date} → {sprint.end_date}
                           </span>
                           {sprint.recurrence_note && (
@@ -1009,17 +958,20 @@ function ReadingPlanWorkspace() {
                             </span>
                           )}
                         </div>
-                        <h3 className="mt-2 font-display text-2xl text-ink-900">
+                        <h3 className="pt-1 font-sans text-lg font-bold text-ink-900">
                           {sprint.title}
                         </h3>
                         {sprint.goal_summary && (
-                          <p className="mt-1 text-sm text-ink-600">{sprint.goal_summary}</p>
+                          <p className="text-xs text-ink-500">
+                            {sprint.goal_summary}
+                          </p>
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex items-center gap-2">
                         <Button
                           type="button"
+                          size="sm"
                           variant="outline"
                           onClick={() => downloadSprintIcs(sprint, originUrl)}
                         >
@@ -1034,7 +986,7 @@ function ReadingPlanWorkspace() {
                               status: e.target.value as SprintStatus,
                             })
                           }
-                          className="rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-1.5 text-xs text-ink-800"
+                          className="ml-input !w-auto !py-1.5 !text-xs"
                         >
                           <option value="planned">Planned</option>
                           <option value="active">Active</option>
@@ -1045,7 +997,7 @@ function ReadingPlanWorkspace() {
                           type="button"
                           onClick={() => deleteReadingSprint(sprint.id)}
                           aria-label="Delete sprint"
-                          className="rounded-sm p-1.5 text-ink-400 hover:bg-parchment-200 hover:text-oxblood-700"
+                          className="rounded-lg p-1.5 text-ink-400 hover:bg-parchment-100 hover:text-red-600"
                         >
                           <Trash2 size={14} />
                         </button>
@@ -1054,57 +1006,61 @@ function ReadingPlanWorkspace() {
 
                     {/* Progress bar */}
                     <div>
-                      <div className="mb-1 flex items-center justify-between font-mono text-[0.62rem] uppercase tracking-[0.14em] text-ink-600">
+                      <div className="mb-1.5 flex items-center justify-between text-xs text-ink-500">
                         <span>
-                          {doneCount} of {sprint.blocks.length} immersion blocks completed
+                          {doneCount} of {sprint.blocks.length} blocks completed
                         </span>
-                        <span>{pct}%</span>
+                        <span className="font-semibold text-ink-800">
+                          {pct}%
+                        </span>
                       </div>
-                      <div className="h-2 overflow-hidden rounded-full bg-parchment-200">
+                      <div className="h-2 overflow-hidden rounded-full bg-parchment-100">
                         <div
-                          className="h-full bg-oxblood-700 transition-all"
+                          className="h-full rounded-full bg-oxblood-600 transition-all"
                           style={{ width: `${pct}%` }}
                         />
                       </div>
                     </div>
 
-                    {/* Sprint Blocks */}
-                    <div className="space-y-2.5">
+                    {/* Blocks Grid */}
+                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
                       {sprint.blocks.map((block) => (
                         <div
                           key={block.id}
                           className={
-                            "rounded-sm border ml-hairline p-3 transition-colors " +
+                            "rounded-xl border ml-hairline p-3.5 transition-colors " +
                             (block.completed
-                              ? "bg-forest-50/60 border-forest-600/25"
-                              : "bg-parchment-50")
+                              ? "bg-forest-50/50"
+                              : "bg-parchment-50/60")
                           }
                         >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 items-start gap-2.5">
                               <button
                                 type="button"
-                                onClick={() => handleToggleSprintBlock(sprint, block.id)}
+                                onClick={() =>
+                                  handleToggleSprintBlock(sprint, block.id)
+                                }
                                 className={
-                                  "mt-0.5 flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-sm border transition-colors " +
+                                  "mt-0.5 flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full border transition-colors " +
                                   (block.completed
                                     ? "border-forest-600 bg-forest-600 text-white"
-                                    : "border-ink-500/40 bg-parchment-50 hover:border-oxblood-700")
+                                    : "border-ink-400 bg-surface hover:border-oxblood-600")
                                 }
                                 aria-label="Toggle block completion"
                               >
-                                {block.completed && <Check size={12} />}
+                                {block.completed && <Check size={11} />}
                               </button>
                               <div className="min-w-0">
-                                <p className="font-mono text-[0.62rem] uppercase tracking-[0.14em] text-ink-500">
-                                  {block.day_date} · {block.start_time} · {block.duration_minutes}m ·{" "}
-                                  {block.label}
+                                <p className="text-[11px] font-medium text-ink-500">
+                                  {block.day_date} · {block.start_time} ·{" "}
+                                  {block.duration_minutes}m
                                 </p>
                                 <p
                                   className={
-                                    "mt-0.5 text-sm font-medium " +
+                                    "mt-0.5 text-sm font-semibold " +
                                     (block.completed
-                                      ? "line-through text-ink-500"
+                                      ? "line-through text-ink-400"
                                       : "text-ink-900")
                                   }
                                 >
@@ -1113,30 +1069,38 @@ function ReadingPlanWorkspace() {
                                     ? ` (pp. ${block.page_start}–${block.page_end})`
                                     : ""}
                                 </p>
+                                <p className="text-[11px] text-ink-400">
+                                  {block.label}
+                                </p>
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-1">
                               {block.book_id && (
                                 <Link
                                   href={`/book/${block.book_id}/read?minutes=${block.duration_minutes}${
-                                    block.page_start ? `&page=${block.page_start}` : ""
+                                    block.page_start
+                                      ? `&page=${block.page_start}`
+                                      : ""
                                   }`}
-                                  className="inline-flex items-center gap-1 rounded-sm bg-oxblood-700 px-2.5 py-1 text-xs font-medium text-parchment-50 hover:bg-oxblood-800"
+                                  className="inline-flex items-center gap-1 rounded-lg bg-oxblood-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-oxblood-700"
                                 >
-                                  <BookOpen size={12} />
-                                  Open Block
+                                  <BookOpen size={11} />
+                                  Open
                                 </Link>
                               )}
                               <a
-                                href={googleCalendarUrlForSprintBlock(sprint, block, originUrl)}
+                                href={googleCalendarUrlForSprintBlock(
+                                  sprint,
+                                  block,
+                                  originUrl,
+                                )}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2 py-1 text-xs text-ink-700 hover:bg-parchment-100"
-                                title="Add this block to Google Calendar"
+                                className="rounded-lg border ml-hairline bg-surface p-1.5 text-ink-600 hover:bg-parchment-100"
+                                title="Add to Google Calendar"
                               >
-                                <CalendarPlus size={12} />
-                                GCal
+                                <CalendarPlus size={13} />
                               </a>
                             </div>
                           </div>
@@ -1146,303 +1110,174 @@ function ReadingPlanWorkspace() {
                             defaultValue={block.takeaway ?? ""}
                             onBlur={(e) => {
                               if (e.target.value !== (block.takeaway ?? "")) {
-                                handleSaveBlockTakeaway(sprint, block.id, e.target.value);
+                                handleSaveBlockTakeaway(
+                                  sprint,
+                                  block.id,
+                                  e.target.value,
+                                );
                               }
                             }}
-                            placeholder="1-line takeaway after finishing this block…"
-                            className="mt-2 w-full rounded-sm border border-ink-500/15 bg-transparent px-2.5 py-1 text-xs text-ink-700 placeholder:text-ink-400 focus:border-oxblood-700/40 focus:outline-none"
+                            placeholder="Add 1-line takeaway after reading…"
+                            className="mt-2.5 w-full rounded-lg border border-transparent bg-surface/80 px-2.5 py-1.5 text-xs text-ink-700 placeholder:text-ink-400 focus:border-oxblood-600/40 focus:outline-none"
                           />
                         </div>
                       ))}
                     </div>
                   </div>
                 );
-              })
-            )}
-          </div>
-
-          {/* Right: Create 1–2 Day Intense Sprint */}
-          <form onSubmit={handleCreateSprint} className="lg:col-span-5 ml-card h-fit p-5 space-y-4">
-            <div>
-              <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-oxblood-700">
-                1–2 Day Deep Immersion
-              </p>
-              <h2 className="mt-1 font-display text-2xl">Create Intense Sprint</h2>
-              <p className="mt-1 text-xs text-ink-600">
-                Choose 1 or 2 books and we&apos;ll divide them into page-ranged Morning, Afternoon, and Evening blocks.
-              </p>
+              })}
             </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Book 1 (From Your Library)
-              </label>
-              <select
-                value={sprintBook1}
-                onChange={(e) => setSprintBook1(e.target.value)}
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-2 text-sm text-ink-900"
-              >
-                <option value="">— Select Book 1 —</option>
-                {books.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.title} {b.page_count ? `(${b.page_count} pp.)` : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Book 2 (Optional — for 2-Book Sprint)
-              </label>
-              <select
-                value={sprintBook2}
-                onChange={(e) => setSprintBook2(e.target.value)}
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-2 text-sm text-ink-900"
-              >
-                <option value="">— Single-book immersion —</option>
-                {books
-                  .filter((b) => b.id !== sprintBook1)
-                  .map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.title} {b.page_count ? `(${b.page_count} pp.)` : ""}
-                    </option>
-                  ))}
-              </select>
-            </div>
-
-            {!sprintBook1 && !sprintBook2 && (
-              <div>
-                <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                  Or Enter Physical / External Book Title
-                </label>
-                <input
-                  value={sprintCustomTitle}
-                  onChange={(e) => setSprintCustomTitle(e.target.value)}
-                  placeholder="e.g. Deep Work (physical copy)"
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
-                />
-              </div>
-            )}
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Project Title (Optional)
-              </label>
-              <input
-                value={sprintTitle}
-                onChange={(e) => setSprintTitle(e.target.value)}
-                placeholder="e.g. Weekend Business Breakthrough Sprint"
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
-              />
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Outcome Goal
-              </label>
-              <input
-                value={sprintGoal}
-                onChange={(e) => setSprintGoal(e.target.value)}
-                placeholder="e.g. Extract 5 actionable upgrades for my offer & pricing"
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
-              />
-            </div>
-
-            <div className="grid grid-cols-3 gap-2.5">
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Start Date
-                </label>
-                <input
-                  type="date"
-                  value={sprintStart}
-                  onChange={(e) => setSprintStart(e.target.value)}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-2 text-xs text-ink-900"
-                />
-              </div>
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Length
-                </label>
-                <select
-                  value={sprintDays}
-                  onChange={(e) => setSprintDays(Number(e.target.value) as 1 | 2 | 3)}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-2 text-xs text-ink-900"
-                >
-                  <option value={1}>1 Day</option>
-                  <option value={2}>2 Days</option>
-                  <option value={3}>3 Days</option>
-                </select>
-              </div>
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Hours / Day
-                </label>
-                <input
-                  type="number"
-                  step={0.5}
-                  min={2}
-                  max={10}
-                  value={sprintHours}
-                  onChange={(e) => setSprintHours(Number(e.target.value))}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-2 text-xs text-ink-900"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Recurring Cadence Note
-              </label>
-              <input
-                value={sprintRecurrence}
-                onChange={(e) => setSprintRecurrence(e.target.value)}
-                placeholder="e.g. Monthly first weekend, Biweekly Sat–Sun"
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
-              />
-            </div>
-
-            <Button
-              type="submit"
-              variant="primary"
-              className="w-full justify-center"
-              disabled={savingSprint || (!sprintBook1 && !sprintBook2 && !sprintCustomTitle.trim())}
-            >
-              <Zap size={14} />
-              Generate &amp; Launch Sprint
-            </Button>
-          </form>
+          )}
         </section>
       )}
 
       {/* ================================================================= */}
-      {/* TAB 3: WHOLESOME LIFE-BALANCE RADAR & ROTATION                    */}
+      {/* TAB 3: LIFE-BALANCE RADAR & ROTATION                              */}
       {/* ================================================================= */}
       {tab === "balance" && (
         <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Radar Card */}
-          <div className="lg:col-span-5 ml-card p-6 space-y-4">
+          <div className="ml-card p-6 space-y-4 lg:col-span-5">
             <div>
-              <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-oxblood-700">
-                All-Round Growth Diagnostic
-              </p>
-              <h2 className="mt-1 font-display text-2xl">Life-Balance Radar</h2>
-              <p className="mt-1 text-xs text-ink-600">
-                Measures pages and books engaged across 10 core rooms so your growth never becomes one-sided.
+              <h2 className="font-sans text-lg font-bold text-ink-900">
+                Wholesome Growth Radar
+              </h2>
+              <p className="mt-0.5 text-xs text-ink-500">
+                Pages and books engaged across 10 core life areas so your growth
+                stays balanced.
               </p>
             </div>
 
             <LifeBalanceRadar metrics={balanceMetrics} />
 
-            {/* Active Anchor + Rotating Pillar bar */}
-            <div className="rounded-sm border ml-hairline bg-parchment-100/60 p-4 space-y-3">
+            <div className="rounded-xl bg-parchment-50 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <p className="font-mono text-[0.58rem] uppercase tracking-[0.16em] text-ink-500">
-                    Daily Anchor Room
+                  <p className="text-[11px] font-medium text-ink-500">
+                    Daily Anchor
                   </p>
-                  <p className="font-display text-lg text-ink-900">
+                  <p className="font-sans text-sm font-bold text-ink-900">
                     {roomLabel(effectiveProfile.daily_anchor_room)}
                   </p>
                 </div>
-                <span className="ml-chip ml-chip--gold">Every Day</span>
+                <span className="ml-chip ml-chip--gold">Daily</span>
               </div>
 
               <div className="flex items-center justify-between gap-2 border-t ml-hairline pt-3">
                 <div>
-                  <p className="font-mono text-[0.58rem] uppercase tracking-[0.16em] text-oxblood-700">
-                    Current Rotating Pillar
+                  <p className="text-[11px] font-medium text-oxblood-700">
+                    Active Rotating Pillar
                   </p>
-                  <p className="font-display text-lg text-ink-900">
+                  <p className="font-sans text-sm font-bold text-ink-900">
                     {roomLabel(activePillarRoom)}
                   </p>
                 </div>
-                <Button type="button" variant="outline" onClick={handleAdvancePillar}>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleAdvancePillar}
+                >
                   <RefreshCw size={13} />
-                  Next Pillar
+                  Rotate
                 </Button>
               </div>
             </div>
           </div>
 
-          {/* Right: Room breakdown + Neglected Alerts + Recommended Next Reads */}
-          <div className="lg:col-span-7 space-y-6">
+          <div className="space-y-5 lg:col-span-7">
             {neglectedMetrics.length > 0 && (
-              <div className="rounded-sm border border-gold-500/40 bg-gold-500/10 p-4">
-                <p className="flex items-center gap-2 font-medium text-sm text-ink-900">
-                  <AlertCircle size={15} className="text-oxblood-700" />
-                  {neglectedMetrics.length} Life Aspect{neglectedMetrics.length === 1 ? "" : "s"} Need Attention
+              <div className="rounded-2xl border border-amber-500/30 bg-gold-50 p-4">
+                <p className="flex items-center gap-2 text-sm font-semibold text-ink-900">
+                  <AlertCircle size={16} className="text-amber-600" />
+                  {neglectedMetrics.length} life area
+                  {neglectedMetrics.length === 1 ? "" : "s"} untouched so far
                 </p>
-                <p className="mt-1 text-xs text-ink-700">
-                  Zero reading activity so far in:{" "}
-                  <span className="font-medium">
-                    {neglectedMetrics.map((m) => m.label).join(", ")}
-                  </span>
-                  . Rotate one of these into your next weekly slot or consult The Book Prescriber.
+                <p className="mt-1 text-xs leading-relaxed text-ink-600">
+                  No reading logged yet in{" "}
+                  <strong className="font-semibold text-ink-800">
+                    {neglectedMetrics.map((m) => m.shortLabel).join(", ")}
+                  </strong>
+                  . Pick one of the stage-matched books below to round out your
+                  growth.
                 </p>
               </div>
             )}
 
-            {/* Recommended Next Balanced Books */}
             <div className="ml-card p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-oxblood-700">
-                    Stage-Aligned Recommendations ({stageLabel(effectiveProfile.current_stage)})
-                  </p>
-                  <h3 className="mt-1 font-display text-xl">
-                    Next Books to Balance Your Growth
+                  <h3 className="font-sans text-base font-bold text-ink-900">
+                    Recommended Next to Balance You
                   </h3>
+                  <p className="text-xs text-ink-500">
+                    Matched to {stageLabel(effectiveProfile.current_stage)}
+                  </p>
                 </div>
                 <Link
                   href="/library/prescriber"
-                  className="font-mono text-xs text-oxblood-700 hover:underline"
+                  className="text-xs font-semibold text-oxblood-700 hover:underline"
                 >
                   Ask Prescriber →
                 </Link>
               </div>
 
               {recommendedNextBooks.length === 0 ? (
-                <p className="text-sm text-ink-600">
-                  Add books across your rooms or ask The Book Prescriber to discover the best books for your neglected rooms.
+                <p className="text-xs text-ink-500">
+                  Ask The Book Prescriber to discover the best books for your
+                  unexplored rooms.
                 </p>
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {recommendedNextBooks.map(({ book, reason, room }) => (
                     <div
                       key={book.id}
-                      className="rounded-sm border ml-hairline bg-parchment-50 p-3.5 flex flex-col justify-between gap-2"
+                      className="flex gap-3 rounded-xl border ml-hairline bg-parchment-50/60 p-3"
                     >
-                      <div>
-                        <span className="ml-chip">{reason}</span>
-                        <h4 className="mt-2 font-display text-lg leading-snug text-ink-900">
-                          {book.title}
-                        </h4>
-                        <p className="text-xs text-ink-600">{book.authors?.join(", ")}</p>
-                      </div>
-                      <div className="flex items-center gap-2 pt-2">
-                        <Link
-                          href={`/book/${book.id}/read`}
-                          className="inline-flex items-center gap-1 rounded-sm bg-oxblood-700 px-2.5 py-1 text-xs text-parchment-50 hover:bg-oxblood-800"
-                        >
-                          <BookOpen size={12} />
-                          Read
-                        </Link>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSlotBookId(book.id);
-                            setSlotRoom(room);
-                            setSlotStream("rotating_pillar");
-                            setSlotLabel(`Balanced · ${book.title.slice(0, 34)}`);
-                            setTab("timetable");
-                          }}
-                          className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2.5 py-1 text-xs text-ink-800 hover:bg-parchment-100"
-                        >
-                          <CalendarPlus size={12} />
-                          Schedule
-                        </button>
+                      <Link
+                        href={`/book/${book.id}`}
+                        className="h-20 w-14 flex-shrink-0 overflow-hidden rounded-lg bg-parchment-200 shadow-2xs"
+                      >
+                        <BookCover
+                          url={book.cover_url}
+                          alt={book.title}
+                          title={book.title}
+                          authors={book.authors}
+                          room={book.rooms?.[0]}
+                        />
+                      </Link>
+                      <div className="flex min-w-0 flex-1 flex-col justify-between">
+                        <div>
+                          <span className="text-[10.5px] font-semibold text-oxblood-700">
+                            {reason}
+                          </span>
+                          <h4 className="line-clamp-1 font-sans text-sm font-bold text-ink-900">
+                            {book.title}
+                          </h4>
+                          <p className="line-clamp-1 text-xs text-ink-500">
+                            {book.authors?.join(", ")}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 pt-1.5">
+                          <Link
+                            href={`/book/${book.id}/read`}
+                            className="rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-oxblood-700"
+                          >
+                            Read
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSlotBookId(book.id);
+                              setSlotRoom(room);
+                              setSlotStream("rotating_pillar");
+                              setSlotLabel(book.title.slice(0, 38));
+                              setSlotModalOpen(true);
+                            }}
+                            className="rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-700 hover:bg-parchment-100"
+                          >
+                            Schedule
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -1450,32 +1285,27 @@ function ReadingPlanWorkspace() {
               )}
             </div>
 
-            {/* Room Matrix Table */}
-            <div className="ml-card p-5">
-              <p className="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
-                Room-by-Room Balance Breakdown
-              </p>
+            <div className="ml-card p-5 space-y-3">
+              <h3 className="font-sans text-sm font-bold text-ink-900">
+                Room-by-Room Breakdown
+              </h3>
               <div className="space-y-2.5">
                 {balanceMetrics.map((m) => (
                   <div key={m.room}>
                     <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-ink-900">
-                        {m.label}{" "}
-                        {m.isAnchor && (
-                          <span className="ml-1 font-mono text-[0.58rem] uppercase text-oxblood-700">
-                            (Daily Anchor)
-                          </span>
-                        )}
+                      <span className="font-medium text-ink-800">
+                        {m.shortLabel}{" "}
+                        <span className="text-ink-400">({m.label})</span>
                       </span>
-                      <span className="font-mono text-[0.65rem] text-ink-600">
-                        {m.pagesRead} pp. read · {m.libraryCount} in library
+                      <span className="text-ink-500">
+                        {m.pagesRead} pp. · {m.libraryCount} books
                       </span>
                     </div>
-                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-200">
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-100">
                       <div
                         className={
-                          "h-full transition-all " +
-                          (m.isAnchor ? "bg-gold-500" : "bg-oxblood-700")
+                          "h-full rounded-full transition-all " +
+                          (m.isAnchor ? "bg-amber-500" : "bg-oxblood-600")
                         }
                         style={{ width: `${m.score}%` }}
                       />
@@ -1489,22 +1319,26 @@ function ReadingPlanWorkspace() {
       )}
 
       {/* ================================================================= */}
-      {/* TAB 4: PERSONAL LIFE PROFILE & REMINDER CHANNELS                  */}
+      {/* TAB 4: PREFERENCES & REMINDER CONTACTS                            */}
       {/* ================================================================= */}
       {tab === "profile" && (
-        <form onSubmit={handleSaveProfile} className="ml-card max-w-3xl p-6 space-y-6">
+        <form
+          onSubmit={handleSaveProfile}
+          className="ml-card max-w-3xl p-6 space-y-6"
+        >
           <div>
-            <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-oxblood-700">
-              Personal Growth Configuration
-            </p>
-            <h2 className="mt-1 font-display text-2xl">
-              Life Stage, Rotation Pillars &amp; External Reminders
+            <h2 className="font-sans text-lg font-bold text-ink-900">
+              Growth Preferences &amp; Reminders
             </h2>
+            <p className="text-xs text-ink-500">
+              Customize your current life stage, anchor habit, rotation pillars,
+              and WhatsApp/email contacts.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
+              <label className="block text-xs font-medium text-ink-700">
                 Current Life Stage
               </label>
               <select
@@ -1515,7 +1349,7 @@ function ReadingPlanWorkspace() {
                     current_stage: e.target.value as LifeStage,
                   }))
                 }
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               >
                 {Object.entries(LIFE_STAGES).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -1526,8 +1360,8 @@ function ReadingPlanWorkspace() {
             </div>
 
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Daily Anchor Room (Non-Negotiable Daily Habit)
+              <label className="block text-xs font-medium text-ink-700">
+                Daily Anchor Room
               </label>
               <select
                 value={profileDraft.daily_anchor_room}
@@ -1537,7 +1371,7 @@ function ReadingPlanWorkspace() {
                     daily_anchor_room: e.target.value as Room,
                   }))
                 }
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               >
                 {ROOM_KEYS.map((r) => (
                   <option key={r} value={r}>
@@ -1550,8 +1384,8 @@ function ReadingPlanWorkspace() {
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Daily Reading Target (min)
+              <label className="block text-xs font-medium text-ink-700">
+                Daily Target (minutes)
               </label>
               <input
                 type="number"
@@ -1564,13 +1398,13 @@ function ReadingPlanWorkspace() {
                     daily_minutes_target: Number(e.target.value),
                   }))
                 }
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               />
             </div>
 
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Intense Sprint Cadence
+              <label className="block text-xs font-medium text-ink-700">
+                Sprint Cadence
               </label>
               <select
                 value={profileDraft.sprint_cadence}
@@ -1580,18 +1414,18 @@ function ReadingPlanWorkspace() {
                     sprint_cadence: e.target.value as SprintCadence,
                   }))
                 }
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               >
-                <option value="weekly">Weekly (1–2 day sprint every week)</option>
-                <option value="biweekly">Biweekly (Every 2 weeks)</option>
-                <option value="monthly">Monthly (Once a month)</option>
+                <option value="weekly">Weekly</option>
+                <option value="biweekly">Every 2 weeks</option>
+                <option value="monthly">Monthly</option>
                 <option value="custom">Custom / As Prescribed</option>
               </select>
             </div>
 
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                Weeks Per Rotating Book
+              <label className="block text-xs font-medium text-ink-700">
+                Weeks per Rotating Book
               </label>
               <input
                 type="number"
@@ -1604,57 +1438,61 @@ function ReadingPlanWorkspace() {
                     rotation_weeks_per_book: Number(e.target.value),
                   }))
                 }
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               />
             </div>
           </div>
 
-          {/* Worldview lens */}
           <div>
-            <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-              Preferred Perspectives (Guides The Book Prescriber)
+            <label className="block text-xs font-medium text-ink-700">
+              Preferred Perspectives (for The Book Prescriber)
             </label>
             <div className="mt-2 flex flex-wrap gap-2">
-              {(Object.entries(CULTURAL_CONTEXTS) as Array<[CulturalContext, string]>).map(
-                ([key, label]) => {
-                  const selected = (profileDraft.worldview_preference ?? []).includes(key);
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() =>
-                        setProfileDraft((p) => {
-                          const cur = p.worldview_preference ?? [];
-                          return {
-                            ...p,
-                            worldview_preference: cur.includes(key)
-                              ? cur.filter((x) => x !== key)
-                              : [...cur, key],
-                          };
-                        })
-                      }
-                      className={
-                        "rounded-sm border px-3 py-1.5 text-xs transition-colors " +
-                        (selected
-                          ? "border-oxblood-700 bg-oxblood-700 text-parchment-50"
-                          : "border-ink-500/25 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
-                      }
-                    >
-                      {label}
-                    </button>
-                  );
-                },
-              )}
+              {(
+                Object.entries(CULTURAL_CONTEXTS) as Array<
+                  [CulturalContext, string]
+                >
+              ).map(([key, label]) => {
+                const selected = (
+                  profileDraft.worldview_preference ?? []
+                ).includes(key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() =>
+                      setProfileDraft((p) => {
+                        const cur = p.worldview_preference ?? [];
+                        return {
+                          ...p,
+                          worldview_preference: cur.includes(key)
+                            ? cur.filter((x) => x !== key)
+                            : [...cur, key],
+                        };
+                      })
+                    }
+                    className={
+                      "rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors " +
+                      (selected
+                        ? "bg-oxblood-600 text-white"
+                        : "bg-parchment-100 text-ink-700 hover:bg-parchment-200")
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Rotating Pillars multi-select */}
           <div>
-            <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-              Rotating Growth Pillars (Rooms You Cycle Through)
+            <label className="block text-xs font-medium text-ink-700">
+              Rotating Growth Pillars
             </label>
             <div className="mt-2 flex flex-wrap gap-2">
-              {ROOM_KEYS.filter((r) => r !== profileDraft.daily_anchor_room).map((room) => {
+              {ROOM_KEYS.filter(
+                (r) => r !== profileDraft.daily_anchor_room,
+              ).map((room) => {
                 const selected = profileDraft.rotating_pillars.includes(room);
                 return (
                   <button
@@ -1669,10 +1507,10 @@ function ReadingPlanWorkspace() {
                       }))
                     }
                     className={
-                      "rounded-sm border px-3 py-1.5 text-xs transition-colors " +
+                      "rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors " +
                       (selected
-                        ? "border-forest-600 bg-forest-50 text-forest-700 font-medium"
-                        : "border-ink-500/20 bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                        ? "bg-forest-50 text-forest-700 ring-1 ring-forest-600/30"
+                        : "bg-parchment-100 text-ink-600 hover:bg-parchment-200")
                     }
                   >
                     {ROOMS[room].label}
@@ -1682,69 +1520,401 @@ function ReadingPlanWorkspace() {
             </div>
           </div>
 
-          {/* External Reminder Contacts */}
           <div className="grid grid-cols-1 gap-4 border-t ml-hairline pt-4 sm:grid-cols-2">
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
-                WhatsApp Phone (International, e.g. 2348012345678)
+              <label className="block text-xs font-medium text-ink-700">
+                WhatsApp Number (e.g. 2348012345678)
               </label>
               <input
                 type="tel"
                 value={profileDraft.whatsapp_phone ?? ""}
                 onChange={(e) =>
-                  setProfileDraft((p) => ({ ...p, whatsapp_phone: e.target.value }))
+                  setProfileDraft((p) => ({
+                    ...p,
+                    whatsapp_phone: e.target.value,
+                  }))
                 }
                 placeholder="23480..."
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               />
-              <p className="mt-1 text-[0.7rem] text-ink-500">
-                Powers 1-click WhatsApp self-reminders and buddy check-ins.
-              </p>
             </div>
             <div>
-              <label className="block font-mono text-[0.62rem] uppercase tracking-[0.15em] text-ink-600">
+              <label className="block text-xs font-medium text-ink-700">
                 Reminder Email
               </label>
               <input
                 type="email"
                 value={profileDraft.reminder_email ?? userDoc?.email ?? ""}
                 onChange={(e) =>
-                  setProfileDraft((p) => ({ ...p, reminder_email: e.target.value }))
+                  setProfileDraft((p) => ({
+                    ...p,
+                    reminder_email: e.target.value,
+                  }))
                 }
                 placeholder="you@example.com"
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                className="ml-input mt-1"
               />
             </div>
           </div>
 
           <div className="flex justify-end">
             <Button type="submit" variant="primary" disabled={savingProfile}>
-              <Clock size={14} />
-              {savingProfile ? "Saving Profile…" : "Save Growth Profile"}
+              {savingProfile ? "Saving…" : "Save Preferences"}
             </Button>
           </div>
         </form>
       )}
+
+      {/* ================================================================= */}
+      {/* MODAL 1: ADD READING BLOCK TO TIMETABLE                           */}
+      {/* ================================================================= */}
+      <StudioDialog
+        open={slotModalOpen}
+        onClose={() => setSlotModalOpen(false)}
+        title="Add Reading Block"
+        subtitle="Put a consistent reading seat on your weekly timetable"
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={handleCreateSlot} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Block Name
+            </label>
+            <input
+              value={slotLabel}
+              onChange={(e) => setSlotLabel(e.target.value)}
+              placeholder="e.g. Morning Devotional, Evening Business Study"
+              className="ml-input mt-1"
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Stream
+              </label>
+              <select
+                value={slotStream}
+                onChange={(e) =>
+                  setSlotStream(e.target.value as ReadingStreamKind)
+                }
+                className="ml-input mt-1"
+              >
+                {Object.entries(STREAM_LABELS).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Life Room
+              </label>
+              <select
+                value={slotRoom}
+                onChange={(e) => setSlotRoom(e.target.value as Room)}
+                className="ml-input mt-1"
+              >
+                {ROOM_KEYS.map((r) => (
+                  <option key={r} value={r}>
+                    {ROOMS[r].label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Assign Book (optional)
+            </label>
+            <select
+              value={slotBookId}
+              onChange={(e) => setSlotBookId(e.target.value)}
+              className="ml-input mt-1"
+            >
+              <option value="">— Choose book when session starts —</option>
+              {books.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.title}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Days of Week
+            </label>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {DAY_LABELS.map((label, idx) => {
+                const selected = slotDays.includes(idx);
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() =>
+                      setSlotDays((prev) =>
+                        prev.includes(idx)
+                          ? prev.filter((d) => d !== idx)
+                          : [...prev, idx].sort(),
+                      )
+                    }
+                    className={
+                      "rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors " +
+                      (selected
+                        ? "bg-oxblood-600 text-white"
+                        : "bg-parchment-100 text-ink-600 hover:bg-parchment-200")
+                    }
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Start Time
+              </label>
+              <input
+                type="time"
+                value={slotTime}
+                onChange={(e) => setSlotTime(e.target.value)}
+                className="ml-input mt-1"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Minutes
+              </label>
+              <input
+                type="number"
+                min={5}
+                max={360}
+                value={slotMinutes}
+                onChange={(e) => setSlotMinutes(Number(e.target.value))}
+                className="ml-input mt-1"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Target Pages
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={500}
+                value={slotPages}
+                onChange={(e) => setSlotPages(Number(e.target.value))}
+                className="ml-input mt-1"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setSlotModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" disabled={savingSlot}>
+              Add to Timetable
+            </Button>
+          </div>
+        </form>
+      </StudioDialog>
+
+      {/* ================================================================= */}
+      {/* MODAL 2: CREATE 1–2 DAY INTENSE SPRINT                            */}
+      {/* ================================================================= */}
+      <StudioDialog
+        open={sprintModalOpen}
+        onClose={() => setSprintModalOpen(false)}
+        title="New 1–2 Day Reading Sprint"
+        subtitle="Divide 1 or 2 books into page-ranged Morning, Afternoon & Evening immersion blocks"
+        maxWidthClass="max-w-lg"
+      >
+        <form onSubmit={handleCreateSprint} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Book 1 (from your library)
+            </label>
+            <select
+              value={sprintBook1}
+              onChange={(e) => setSprintBook1(e.target.value)}
+              className="ml-input mt-1"
+            >
+              <option value="">— Select Book 1 —</option>
+              {books.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.title} {b.page_count ? `(${b.page_count} pp.)` : ""}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Book 2 (optional — for a 2-book sprint)
+            </label>
+            <select
+              value={sprintBook2}
+              onChange={(e) => setSprintBook2(e.target.value)}
+              className="ml-input mt-1"
+            >
+              <option value="">— Single-book sprint —</option>
+              {books
+                .filter((b) => b.id !== sprintBook1)
+                .map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.title} {b.page_count ? `(${b.page_count} pp.)` : ""}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          {!sprintBook1 && !sprintBook2 && (
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Or type a physical book title
+              </label>
+              <input
+                value={sprintCustomTitle}
+                onChange={(e) => setSprintCustomTitle(e.target.value)}
+                placeholder="e.g. Deep Work (hardcopy)"
+                className="ml-input mt-1"
+              />
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Sprint Name (optional)
+              </label>
+              <input
+                value={sprintTitle}
+                onChange={(e) => setSprintTitle(e.target.value)}
+                placeholder="e.g. Weekend Business Breakthrough"
+                className="ml-input mt-1"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Outcome Goal
+              </label>
+              <input
+                value={sprintGoal}
+                onChange={(e) => setSprintGoal(e.target.value)}
+                placeholder="e.g. Extract 5 upgrades for my offer"
+                className="ml-input mt-1"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Start Date
+              </label>
+              <input
+                type="date"
+                value={sprintStart}
+                onChange={(e) => setSprintStart(e.target.value)}
+                className="ml-input mt-1"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Duration
+              </label>
+              <select
+                value={sprintDays}
+                onChange={(e) =>
+                  setSprintDays(Number(e.target.value) as 1 | 2 | 3)
+                }
+                className="ml-input mt-1"
+              >
+                <option value={1}>1 Day</option>
+                <option value={2}>2 Days</option>
+                <option value={3}>3 Days</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-ink-700">
+                Hours / Day
+              </label>
+              <input
+                type="number"
+                step={0.5}
+                min={2}
+                max={10}
+                value={sprintHours}
+                onChange={(e) => setSprintHours(Number(e.target.value))}
+                className="ml-input mt-1"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setSprintModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={
+                savingSprint ||
+                (!sprintBook1 && !sprintBook2 && !sprintCustomTitle.trim())
+              }
+            >
+              <Zap size={14} />
+              Launch Sprint
+            </Button>
+          </div>
+        </form>
+      </StudioDialog>
     </main>
   );
 }
 
-function KpiCard({
+function MetricTile({
+  icon: Icon,
+  badge,
   label,
   value,
   sub,
 }: {
+  icon: typeof Clock;
+  badge: string;
   label: string;
   value: string;
   sub: string;
 }) {
   return (
-    <div className="ml-card p-4">
-      <p className="font-mono text-[0.6rem] uppercase tracking-[0.18em] text-ink-500">
-        {label}
-      </p>
-      <p className="mt-2 font-display text-3xl tracking-tight text-ink-900">{value}</p>
-      <p className="mt-0.5 truncate text-xs text-ink-600">{sub}</p>
+    <div className="ml-card flex items-start gap-3.5 p-4">
+      <span
+        className={`flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl ${badge}`}
+      >
+        <Icon size={17} />
+      </span>
+      <div className="min-w-0">
+        <p className="text-xs font-medium text-ink-500">{label}</p>
+        <p className="mt-0.5 truncate font-sans text-xl font-bold tracking-tight text-ink-900">
+          {value}
+        </p>
+        <p className="truncate text-[11px] text-ink-400">{sub}</p>
+      </div>
     </div>
   );
 }

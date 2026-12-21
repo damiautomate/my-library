@@ -42,25 +42,25 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-ink-900/40 px-4 py-12 backdrop-blur-[1px]"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-slate-950/45 px-4 py-12 backdrop-blur-xs"
       onClick={onClose}
     >
       <div
-        className={`ml-card w-full ${WIDTHS[maxWidth]} relative my-auto`}
+        className={`ml-card w-full ${WIDTHS[maxWidth]} relative my-auto shadow-paper-lg`}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b ml-hairline px-5 py-3">
-          <h3 className="font-display text-lg">{title}</h3>
+        <div className="flex items-center justify-between border-b ml-hairline px-6 py-4">
+          <h3 className="font-sans text-base font-semibold text-ink-900">{title}</h3>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full p-1 text-ink-600 hover:bg-parchment-100 hover:text-ink-900"
+            className="rounded-lg p-1.5 text-ink-500 hover:bg-parchment-100 hover:text-ink-900"
             aria-label="Close"
           >
             <X size={16} />
           </button>
         </div>
-        <div className="px-5 py-4">{children}</div>
+        <div className="px-6 py-5">{children}</div>
       </div>
     </div>
   );

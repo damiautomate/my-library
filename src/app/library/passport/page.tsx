@@ -92,18 +92,25 @@ function PassportContent() {
   const exploredRoomsCount = roomBalance.filter((r) => !r.isNeglected).length;
   const unexploredRooms = roomBalance.filter((r) => r.isNeglected);
 
-  const displayName =
-    userDoc?.display_name?.split(/[\s|]/)[0] ?? "Reader";
+  const displayName = (() => {
+    const raw = userDoc?.display_name ?? firebaseUser?.email ?? "";
+    const first = raw
+      .split(/[\s|@]/)[0]
+      ?.replace(/\.(biz|com|org|net)$/i, "")
+      .trim();
+    if (!first) return "Reader";
+    return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
+  })();
 
   return (
-    <main className="mx-auto max-w-5xl px-4 pb-20 pt-8 sm:px-6 sm:pb-24 sm:pt-10">
-      <header className="mb-10 border-b ml-hairline pb-4">
-        <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
-          Reader's Passport
-        </p>
-        <h1 className="mt-2 font-display text-3xl tracking-tightest sm:text-4xl md:text-5xl">
-          {displayName}'s reading life
+    <main className="mx-auto max-w-5xl px-4 pb-20 pt-6 sm:px-6 lg:pt-8">
+      <header className="mb-8">
+        <h1 className="font-sans text-2xl font-bold tracking-tight text-ink-900 sm:text-3xl">
+          {displayName}&apos;s Reading Passport
         </h1>
+        <p className="mt-0.5 text-sm text-ink-500">
+          Your streak, finished books, reading hours, and whole-life balance.
+        </p>
       </header>
 
       {loading ? (
@@ -193,13 +200,13 @@ function PassportContent() {
                 <div className="flex flex-wrap gap-2">
                   <Link
                     href="/library/plan"
-                    className="rounded-sm bg-oxblood-700 px-3.5 py-2 font-mono text-[0.65rem] uppercase tracking-[0.14em] text-parchment-50 hover:bg-oxblood-800"
+                    className="rounded-xl bg-oxblood-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-oxblood-700"
                   >
                     View Life-Balance Radar →
                   </Link>
                   <Link
                     href="/library/coach"
-                    className="rounded-sm border border-ink-500/25 px-3.5 py-2 font-mono text-[0.65rem] uppercase tracking-[0.14em] text-ink-800 hover:bg-parchment-100"
+                    className="rounded-xl border ml-hairline bg-surface px-3.5 py-2 text-xs font-semibold text-ink-800 hover:bg-parchment-100"
                   >
                     Actions &amp; Recall
                   </Link>

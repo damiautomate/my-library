@@ -7,8 +7,6 @@ import { BookCover } from "./BookCover";
 
 interface BookCardProps {
   book: Book;
-  /** Set on the first row of a grid so those covers load eagerly instead of
-   * waiting on the lazy-load observer. */
   priority?: boolean;
 }
 
@@ -17,11 +15,10 @@ export function BookCard({ book, priority = false }: BookCardProps) {
   return (
     <Link
       href={`/book/${book.id}`}
-      className="group flex flex-col overflow-hidden rounded-sm border ml-hairline bg-parchment-50 shadow-paper transition-all hover:-translate-y-0.5 hover:shadow-paper-lg"
+      className="group flex flex-col gap-2.5 rounded-xl p-1.5 transition-colors hover:bg-parchment-100/50"
     >
-      {/* Cover — BookCover paints a drawn cover underneath, so this is never
-       * blank whether the URL is missing, dead, or still loading. */}
-      <div className="relative aspect-[2/3] overflow-hidden bg-parchment-200">
+      {/* Tactile Floating Physical Book Cover (Apple Books / Oku style) */}
+      <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-parchment-100 shadow-book-cover ring-1 ring-black/[0.07] transition-all duration-200 group-hover:-translate-y-1 group-hover:shadow-paper-lg">
         <BookCover
           url={book.cover_url}
           alt={book.title}
@@ -29,26 +26,33 @@ export function BookCard({ book, priority = false }: BookCardProps) {
           authors={book.authors}
           room={room}
           priority={priority}
-          imgClassName="transition-transform duration-500 group-hover:scale-[1.02]"
+          imgClassName="transition-transform duration-300 group-hover:scale-[1.015]"
+        />
+        {/* Subtle physical book spine highlight along the left edge */}
+        <div
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 left-0 w-2.5 bg-gradient-to-r from-black/12 via-white/15 to-transparent"
         />
         {book.status === "draft" && (
-          <div className="absolute right-2 top-2 rounded-sm bg-ink-900/70 px-1.5 py-0.5 font-mono text-[0.6rem] uppercase tracking-[0.15em] text-parchment-50">
+          <div className="absolute right-2 top-2 rounded-md bg-slate-900/80 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-xs">
             Draft
           </div>
         )}
       </div>
 
-      {/* Meta */}
-      <div className="flex flex-1 flex-col gap-1.5 px-3.5 py-3">
-        <h3 className="font-display text-base leading-tight tracking-tight text-ink-900 line-clamp-2">
+      {/* Clean Modern Metadata Below Cover */}
+      <div className="flex flex-col gap-0.5 px-0.5">
+        <h3 className="line-clamp-2 font-sans text-[13.5px] font-semibold leading-snug text-ink-900 group-hover:text-oxblood-700 transition-colors">
           {book.title}
         </h3>
-        <p className="text-xs text-ink-600 line-clamp-1">
-          {book.authors?.join(", ")}
-        </p>
+        {book.authors && book.authors.length > 0 && (
+          <p className="line-clamp-1 text-xs text-ink-500">
+            {book.authors.join(", ")}
+          </p>
+        )}
         {room && (
-          <p className="mt-1 font-mono text-[0.6rem] uppercase tracking-[0.15em] text-oxblood-700">
-            {roomLabel(room)}
+          <p className="mt-0.5 text-[11px] font-medium text-ink-400">
+            {roomLabel(room).replace(/^The /, "")}
           </p>
         )}
       </div>

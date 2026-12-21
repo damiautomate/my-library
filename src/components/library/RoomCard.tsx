@@ -3,10 +3,11 @@
 import Link from "next/link";
 import {
   Anchor,
+  ArrowUpRight,
   Baby,
+  Coins,
   Compass,
   Cross,
-  Coins,
   Crown,
   Hammer,
   Heart,
@@ -31,29 +32,65 @@ const ICONS: Record<string, LucideIcon> = {
   Baby,
 };
 
-/**
- * Per-room visual treatment: each room gets its own accent tint so the grid
- * has visible variation rather than 11 identical cards.
- *
- *   tint      = subtle background wash
- *   accent    = the rim + icon + footer hairline highlight
- *   roman     = the decorative oversized roman numeral
- */
-const ROOM_THEME: Record<
+const ROOM_STYLE: Record<
   Room,
-  { tint: string; accent: string; roman: string }
+  { badgeBg: string; iconColor: string; friendly: string }
 > = {
-  hall_of_awakening:  { tint: "bg-oxblood-50/40",  accent: "text-oxblood-700",  roman: "I" },
-  foundation_room:    { tint: "bg-parchment-100",   accent: "text-ink-700",      roman: "II" },
-  workshop:           { tint: "bg-parchment-100",   accent: "text-ink-700",      roman: "III" },
-  counting_room:      { tint: "bg-[#F0EBD8]",       accent: "text-gold-600",     roman: "IV" },
-  chapel:             { tint: "bg-forest-50",       accent: "text-forest-600",   roman: "V" },
-  drawing_room:       { tint: "bg-oxblood-50/30",   accent: "text-oxblood-700",  roman: "VI" },
-  war_room:           { tint: "bg-[#1A1410]/[0.04]",accent: "text-ink-800",      roman: "VII" },
-  observatory:        { tint: "bg-[#1F3D2F]/10",    accent: "text-forest-600",   roman: "VIII" },
-  garden:             { tint: "bg-forest-50",       accent: "text-forest-600",   roman: "IX" },
-  hall_of_elders:     { tint: "bg-[#F0EBD8]",       accent: "text-gold-600",     roman: "X" },
-  childrens_wing:     { tint: "bg-parchment-100",   accent: "text-ink-700",      roman: "XI" },
+  hall_of_awakening: {
+    badgeBg: "bg-indigo-500/12",
+    iconColor: "text-indigo-600",
+    friendly: "Purpose & Calling",
+  },
+  foundation_room: {
+    badgeBg: "bg-emerald-500/12",
+    iconColor: "text-emerald-600",
+    friendly: "Habits, Mind & Health",
+  },
+  workshop: {
+    badgeBg: "bg-blue-500/12",
+    iconColor: "text-blue-600",
+    friendly: "Skills, Craft & Career",
+  },
+  counting_room: {
+    badgeBg: "bg-amber-500/14",
+    iconColor: "text-amber-600",
+    friendly: "Money, Business & Investing",
+  },
+  chapel: {
+    badgeBg: "bg-violet-500/12",
+    iconColor: "text-violet-600",
+    friendly: "Faith, Prayer & Spiritual Growth",
+  },
+  drawing_room: {
+    badgeBg: "bg-rose-500/12",
+    iconColor: "text-rose-600",
+    friendly: "Marriage, Family & People",
+  },
+  war_room: {
+    badgeBg: "bg-slate-500/14",
+    iconColor: "text-slate-700",
+    friendly: "Leadership & Power",
+  },
+  observatory: {
+    badgeBg: "bg-cyan-500/12",
+    iconColor: "text-cyan-600",
+    friendly: "Strategy, Science & Future",
+  },
+  garden: {
+    badgeBg: "bg-teal-500/12",
+    iconColor: "text-teal-600",
+    friendly: "Rest, Stories & Creativity",
+  },
+  hall_of_elders: {
+    badgeBg: "bg-orange-500/12",
+    iconColor: "text-orange-600",
+    friendly: "Biographies & Wisdom",
+  },
+  childrens_wing: {
+    badgeBg: "bg-sky-500/12",
+    iconColor: "text-sky-600",
+    friendly: "Young Readers",
+  },
 };
 
 interface RoomCardProps {
@@ -65,7 +102,7 @@ interface RoomCardProps {
 export function RoomCard({ roomKey, count, size = "1x1" }: RoomCardProps) {
   const room = ROOMS[roomKey];
   const Icon = ICONS[room.icon] ?? Compass;
-  const theme = ROOM_THEME[roomKey];
+  const style = ROOM_STYLE[roomKey];
 
   const sizeClass =
     size === "2x1"
@@ -78,39 +115,34 @@ export function RoomCard({ roomKey, count, size = "1x1" }: RoomCardProps) {
     <Link
       href={`/library/room/${roomKey}`}
       className={
-        `group relative flex flex-col justify-between overflow-hidden rounded-sm border ml-hairline ${theme.tint} p-6 shadow-paper transition-all hover:-translate-y-0.5 hover:shadow-paper-lg ` +
+        `group ml-card relative flex flex-col justify-between p-5 transition-all duration-150 hover:-translate-y-0.5 hover:border-oxblood-600/30 hover:shadow-paper-lg ` +
         sizeClass
       }
     >
-      {/* Decorative oversized Roman numeral */}
-      <span
-        aria-hidden
-        className={`pointer-events-none absolute -right-2 -top-6 select-none font-display text-[8rem] leading-none ${theme.accent} opacity-[0.07] md:text-[9rem]`}
-      >
-        {theme.roman}
-      </span>
-
-      <div className="relative flex items-start justify-between">
-        <div className="rounded-full border ml-hairline bg-parchment-50 p-2.5 shadow-paper transition-colors group-hover:bg-parchment-100">
-          <Icon size={18} className={theme.accent} />
+      <div className="flex items-center justify-between">
+        <div
+          className={`flex h-10 w-10 items-center justify-center rounded-xl ${style.badgeBg} ${style.iconColor}`}
+        >
+          <Icon size={19} />
         </div>
-        <div className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-500">
+        <span className="inline-flex items-center gap-1 rounded-full bg-parchment-100 px-2.5 py-0.5 text-xs font-medium text-ink-600">
           {count} {count === 1 ? "book" : "books"}
-        </div>
+          <ArrowUpRight
+            size={12}
+            className="text-ink-400 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-oxblood-600"
+          />
+        </span>
       </div>
 
-      <div className="relative mt-8">
-        <h3 className="font-display text-2xl leading-tight tracking-tight text-ink-900">
+      <div className="mt-5">
+        <p className="text-[11px] font-semibold text-ink-500">{style.friendly}</p>
+        <h3 className="mt-0.5 font-sans text-base font-bold tracking-tight text-ink-900 group-hover:text-oxblood-700 transition-colors">
           {room.label}
         </h3>
-        <p className="mt-1.5 text-sm leading-relaxed text-ink-600">
+        <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-ink-500">
           {room.desc}
         </p>
       </div>
-
-      {/* Decorative bottom hairline that lights up on hover (uniform accent
-          rather than per-room — Tailwind JIT can't resolve dynamic class names). */}
-      <div className="absolute inset-x-6 bottom-0 h-px bg-transparent transition-colors group-hover:bg-oxblood-600/40" />
     </Link>
   );
 }

@@ -1,34 +1,39 @@
 import type { Metadata, Viewport } from "next";
-import { Fraunces, IBM_Plex_Sans, IBM_Plex_Mono } from "next/font/google";
+import {
+  Plus_Jakarta_Sans,
+  Lora,
+  JetBrains_Mono,
+} from "next/font/google";
 import { AuthProvider } from "@/contexts/AuthContext";
 import { PwaRegistrar } from "@/components/pwa/PwaRegistrar";
 import "./globals.css";
 
-const fraunces = Fraunces({
+const jakartaSans = Plus_Jakarta_Sans({
   subsets: ["latin"],
   weight: ["400", "500", "600", "700"],
-  variable: "--font-fraunces",
+  variable: "--font-sans-ui",
   display: "swap",
 });
 
-const plexSans = IBM_Plex_Sans({
+const lora = Lora({
   subsets: ["latin"],
-  weight: ["300", "400", "500", "600"],
-  variable: "--font-plex-sans",
+  weight: ["400", "500", "600"],
+  style: ["normal", "italic"],
+  variable: "--font-serif-display",
   display: "swap",
 });
 
-const plexMono = IBM_Plex_Mono({
+const jetbrainsMono = JetBrains_Mono({
   subsets: ["latin"],
   weight: ["400", "500"],
-  variable: "--font-plex-mono",
+  variable: "--font-mono-code",
   display: "swap",
 });
 
 export const metadata: Metadata = {
-  title: "My Library Studio — Reading, Prescription & Growth",
+  title: "My Library Studio",
   description:
-    "Unified curated library, Studio Neural voice reader, Book Prescriber, balanced reading timetable, sprints, and accountability coach.",
+    "Your personal reading studio — free neural voices, book prescriptions, daily rhythm, sprints, and life growth.",
   manifest: "/manifest.json",
   icons: {
     icon: "/icon.svg",
@@ -37,18 +42,18 @@ export const metadata: Metadata = {
   appleWebApp: {
     capable: true,
     title: "My Library",
-    statusBarStyle: "black-translucent",
+    statusBarStyle: "default",
   },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#7B2D26",
+  themeColor: "#F6F7FB",
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
 };
 
-const FOUC_SCHEME_SCRIPT = `try{var s=localStorage.getItem("color-scheme");document.querySelector('meta[name="color-scheme"]').content=(s==="light"||s==="dark")?s:"light dark";var p=localStorage.getItem("ml-paper-tint");if(p)document.documentElement.dataset.paperTint=p;}catch(e){}`;
+const FOUC_THEME_SCRIPT = `try{var t=localStorage.getItem("ml-theme");var mode=(t==="dark"||t==="warm"||t==="light")?t:"light";document.documentElement.dataset.theme=mode;var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=(mode==="dark")?"dark":"light";var p=localStorage.getItem("ml-paper-tint");if(p)document.documentElement.dataset.paperTint=p;}catch(e){}`;
 
 export default function RootLayout({
   children,
@@ -58,12 +63,13 @@ export default function RootLayout({
   return (
     <html
       lang="en"
+      data-theme="light"
       suppressHydrationWarning
-      className={`${fraunces.variable} ${plexSans.variable} ${plexMono.variable}`}
+      className={`${jakartaSans.variable} ${lora.variable} ${jetbrainsMono.variable}`}
     >
       <head>
-        <meta name="color-scheme" content="light dark" />
-        <script dangerouslySetInnerHTML={{ __html: FOUC_SCHEME_SCRIPT }} />
+        <meta name="color-scheme" content="light" />
+        <script dangerouslySetInnerHTML={{ __html: FOUC_THEME_SCRIPT }} />
       </head>
       <body className="font-sans text-ink-900 antialiased">
         <PwaRegistrar />

@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   BookOpen,
   Brain,
+  Calendar,
   Check,
   CheckCircle2,
   CheckSquare,
@@ -12,15 +13,20 @@ import {
   HeartHandshake,
   MessageCircle,
   Plus,
+  RefreshCw,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Star,
+  Target,
   Trash2,
 } from "lucide-react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
+import { BookCover } from "@/components/library/BookCover";
 import { Button } from "@/components/ui/Button";
+import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { db } from "@/lib/firebase/client";
 import { listBooks } from "@/lib/books";
@@ -47,11 +53,7 @@ import {
   watchAccountabilityLogs,
   watchCoachThread,
 } from "@/lib/accountability";
-import {
-  LIFE_DOMAINS,
-  domainLabel,
-  type LifeDomain,
-} from "@/lib/taxonomy";
+import { LIFE_DOMAINS, domainLabel, type LifeDomain } from "@/lib/taxonomy";
 import type {
   AccountabilityLog,
   AccountabilityThreadDoc,
@@ -68,24 +70,36 @@ type CoachTab = "coach" | "actions" | "recall";
 
 const QUICK_CHECKINS = [
   {
-    label: "I hit today's reading block",
+    label: "Completed today's reading",
+    sub: "Share what landed with you",
+    icon: CheckCircle2,
+    badge: "bg-emerald-500/12 text-emerald-600",
     prompt: "I completed today's reading block! Here's what stayed with me:",
     sendImmediate: false,
   },
   {
-    label: "I missed / got stuck today",
+    label: "Missed today — need a reset",
+    sub: "Troubleshoot without guilt",
+    icon: RefreshCw,
+    badge: "bg-amber-500/12 text-amber-600",
     prompt:
       "I missed my reading block today and feel a bit scattered. Help me troubleshoot what got in the way and pick one small, realistic reset for tomorrow.",
     sendImmediate: true,
   },
   {
-    label: "Adjust my timetable",
+    label: "Redesign my schedule",
+    sub: "Align blocks with real energy",
+    icon: Calendar,
+    badge: "bg-blue-500/12 text-blue-600",
     prompt:
       "My current reading schedule has been colliding with my actual energy and work hours. Help me redesign a more sustainable daily commitment.",
     sendImmediate: true,
   },
   {
     label: "Weekly reflection review",
+    sub: "Audit sessions & open actions",
+    icon: Target,
+    badge: "bg-violet-500/12 text-violet-600",
     prompt:
       "Look at my recent reading sessions and open action items, and walk me through a short, honest weekly check-in.",
     sendImmediate: true,
@@ -114,20 +128,25 @@ function CoachHubWorkspace() {
   const [thread, setThread] = useState<AccountabilityThreadDoc | null>(null);
   const [liveUser, setLiveUser] = useState<UserDoc | null>(null);
 
-  // Coach chat state
+  // Coach chat & commitment modal
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [coachError, setCoachError] = useState<string | null>(null);
+  const [commitmentModalOpen, setCommitmentModalOpen] = useState(false);
+  const [checkoutsModalOpen, setCheckoutsModalOpen] = useState(false);
   const [commitmentDraft, setCommitmentDraft] = useState("");
   const [checkInTimeDraft, setCheckInTimeDraft] = useState("20:00");
   const [commitmentInit, setCommitmentInit] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
-  // Action Board filters + manual add
-  const [actionFilter, setActionFilter] = useState<"open" | "done" | "all">("open");
+  // Things-3-style Quick Action Bar + filters
+  const [actionFilter, setActionFilter] = useState<"open" | "done" | "all">(
+    "open",
+  );
   const [domainFilter, setDomainFilter] = useState<string>("all");
   const [newActionBody, setNewActionBody] = useState("");
+  const [showActionOptions, setShowActionOptions] = useState(false);
   const [newActionBookId, setNewActionBookId] = useState("");
   const [newActionDue, setNewActionDue] = useState("");
   const [newActionDomain, setNewActionDomain] = useState<LifeDomain | "">("");
@@ -177,7 +196,6 @@ function CoachHubWorkspace() {
     [liveUser, userDoc],
   );
 
-  // Action & Exercise Board items
   const actionNotes = useMemo(() => {
     return allNotes
       .filter((n) => n.type === "action" || n.type === "exercise")
@@ -185,7 +203,8 @@ function CoachHubWorkspace() {
         const aDone = Boolean(a.done);
         const bDone = Boolean(b.done);
         if (aDone !== bDone) return aDone ? 1 : -1;
-        if (a.due_date && b.due_date) return a.due_date.localeCompare(b.due_date);
+        if (a.due_date && b.due_date)
+          return a.due_date.localeCompare(b.due_date);
         if (a.due_date) return -1;
         if (b.due_date) return 1;
         return (b.order ?? 0) - (a.order ?? 0);
@@ -202,29 +221,39 @@ function CoachHubWorkspace() {
       if (actionFilter === "open" && n.done) return false;
       if (actionFilter === "done" && !n.done) return false;
       if (domainFilter !== "all") {
-        const effectiveDom = n.life_domain ?? bookMap.get(n.book_id)?.life_domains?.[0];
+        const effectiveDom =
+          n.life_domain ?? bookMap.get(n.book_id)?.life_domains?.[0];
         if (effectiveDom !== domainFilter) return false;
       }
       return true;
     });
   }, [actionNotes, actionFilter, domainFilter, bookMap]);
 
-  // Daily Recall Spaced-Repetition Digest (5 highest-value notes due for recall)
   const recallDeck = useMemo(() => {
-    const recallTypes = new Set(["insight", "highlight", "meditation", "reflection", "summary"]);
+    const recallTypes = new Set([
+      "insight",
+      "highlight",
+      "meditation",
+      "reflection",
+      "summary",
+    ]);
     const candidates = allNotes.filter(
       (n) => recallTypes.has(n.type) && (n.body?.trim() || n.quote?.trim()),
     );
     return candidates
       .sort((a, b) => {
-        // Prioritize never-recalled or oldest-recalled, with a gentle boost for starred gems
         const aRec = a.last_recalled_ms ?? 0;
         const bRec = b.last_recalled_ms ?? 0;
         if (aRec !== bRec) return aRec - bRec;
         return Number(Boolean(b.starred)) - Number(Boolean(a.starred));
       })
-      .slice(0, 6);
+      .slice(0, 8);
   }, [allNotes]);
+
+  const sessionCheckouts = useMemo(
+    () => logs.filter((l) => l.kind === "session_checkout"),
+    [logs],
+  );
 
   async function handleSaveCommitment(e: React.FormEvent) {
     e.preventDefault();
@@ -233,7 +262,8 @@ function CoachHubWorkspace() {
       active_commitment: commitmentDraft.trim(),
       PreferredCheckInTime: checkInTimeDraft,
     });
-    flash("Saved your active reading commitment & daily check-in time.");
+    setCommitmentModalOpen(false);
+    flash("Saved your reading commitment & daily check-in time.");
   }
 
   async function handleSendCoach(textOverride?: string) {
@@ -256,21 +286,29 @@ function CoachHubWorkspace() {
         .filter((s) => s.active && s.days_of_week.includes(todayDow))
         .map(
           (s) =>
-            `${s.start_time} ${s.label} (${s.duration_minutes}m${s.book_title ? `, ${s.book_title}` : ""})`,
+            `${s.start_time} ${s.label} (${s.duration_minutes}m${
+              s.book_title ? `, ${s.book_title}` : ""
+            })`,
         );
 
       const sprintStrings = sprints
         .filter((s) => s.status === "active")
         .map(
           (s) =>
-            `${s.title} (${s.blocks.filter((b) => b.completed).length}/${s.blocks.length} blocks done)`,
+            `${s.title} (${s.blocks.filter((b) => b.completed).length}/${
+              s.blocks.length
+            } blocks done)`,
         );
 
       const checkoutStrings = logs.slice(0, 5).map((l) => {
         if (l.kind === "session_checkout") {
-          return `${l.date_ymd}: Read "${l.book_title ?? "book"}" (${l.minutes_read ?? 0}m, ${l.pages_read ?? 0} pp.) — Takeaway: ${l.takeaway ?? "(none)"}`;
+          return `${l.date_ymd}: Read "${l.book_title ?? "book"}" (${
+            l.minutes_read ?? 0
+          }m, ${l.pages_read ?? 0} pp.) — Takeaway: ${l.takeaway ?? "(none)"}`;
         }
-        return `${l.date_ymd}: Check-in — ${l.takeaway ?? l.mood_or_obstacle ?? ""}`;
+        return `${l.date_ymd}: Check-in — ${
+          l.takeaway ?? l.mood_or_obstacle ?? ""
+        }`;
       });
 
       const currentlyReading = progressDocs
@@ -286,7 +324,10 @@ function CoachHubWorkspace() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
+          messages: nextMessages.map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
           context: {
             displayName: userDoc?.display_name,
             activeCommitment: thread?.active_commitment ?? commitmentDraft,
@@ -302,7 +343,8 @@ function CoachHubWorkspace() {
       });
 
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      if (!res.ok)
+        throw new Error(data.error || `Request failed (${res.status})`);
 
       const replyText = String(data.reply || "").trim();
       const finalMessages: CoachMessage[] = [
@@ -332,12 +374,15 @@ function CoachHubWorkspace() {
       body: newActionBody.trim(),
       done: false,
       due_date: newActionDue || null,
-      life_domain: (newActionDomain || linkedBook?.life_domains?.[0] || null) as LifeDomain | null,
+      life_domain: (newActionDomain ||
+        linkedBook?.life_domains?.[0] ||
+        null) as LifeDomain | null,
       anchor: emptyAnchor("manual"),
     });
     setNewActionBody("");
     setNewActionDue("");
-    flash("Added to your Action & Exercise Implementation Board.");
+    setShowActionOptions(false);
+    flash("Added to your Action Checklist.");
   }
 
   async function handleMarkRecalled(note: Note) {
@@ -345,7 +390,7 @@ function CoachHubWorkspace() {
       last_recalled_ms: Date.now(),
       recall_count: (note.recall_count ?? 0) + 1,
     });
-    flash("Marked internalized — scheduled for spaced recall later.");
+    flash("Scheduled for your next spaced review.");
   }
 
   async function handlePromoteToAction(note: Note) {
@@ -357,19 +402,27 @@ function CoachHubWorkspace() {
       quote: note.quote,
       body: `Apply: ${text.slice(0, 260)}`,
       done: false,
-      life_domain: note.life_domain ?? bookMap.get(note.book_id)?.life_domains?.[0] ?? null,
+      life_domain:
+        note.life_domain ?? bookMap.get(note.book_id)?.life_domains?.[0] ?? null,
       anchor: note.anchor,
     });
-    flash("Promoted highlight/insight straight onto your Action Board!");
+    flash("Turned insight into an Action item!");
   }
 
   function buildWhatsAppCheckInReport(): string {
     const today = localYmd(new Date());
-    const todayCheckouts = logs.filter((l) => l.date_ymd === today && l.kind === "session_checkout");
-    const minsToday = todayCheckouts.reduce((s, l) => s + (l.minutes_read ?? 0), 0);
+    const todayCheckouts = logs.filter(
+      (l) => l.date_ymd === today && l.kind === "session_checkout",
+    );
+    const minsToday = todayCheckouts.reduce(
+      (s, l) => s + (l.minutes_read ?? 0),
+      0,
+    );
     const lines = [
-      `🤝 Reading Accountability Check-In (${today})`,
-      thread?.active_commitment ? `Commitment: ${thread.active_commitment}` : null,
+      `🤝 Reading Check-In (${today})`,
+      thread?.active_commitment
+        ? `Commitment: ${thread.active_commitment}`
+        : null,
       `Rhythm: ${streaks.current}-day streak · ${minsToday} min logged today`,
       todayCheckouts[0]?.takeaway
         ? `Today's Takeaway: "${todayCheckouts[0].takeaway}"`
@@ -385,284 +438,253 @@ function CoachHubWorkspace() {
   ).length;
 
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-20 pt-8 sm:px-6">
-      <header className="mb-8 flex flex-col gap-4 border-b ml-hairline pb-5 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
-            Follow-Through &amp; Life Application
-          </p>
-          <h1 className="mt-2 font-display text-3xl tracking-tightest sm:text-4xl">
-            Accountability Coach, Actions &amp; Recall
-          </h1>
-          <p className="mt-1.5 max-w-2xl text-sm text-ink-600">
-            Turn reading into real life change — check in with a warm zero-guilt accountability partner, execute every action item across all your books, and review your sharpest insights daily.
-          </p>
+    <main className="mx-auto max-w-4xl px-4 pb-24 pt-6 sm:px-6 lg:pt-8">
+      {/* ================================================================= */}
+      {/* CLEAN SEGMENTED PILLS + UTILITY ACTIONS                           */}
+      {/* ================================================================= */}
+      <header className="mb-6 flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-xl bg-parchment-100 p-1">
+          <button
+            type="button"
+            onClick={() => setTab("coach")}
+            className={
+              "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
+              (tab === "coach"
+                ? "bg-surface text-ink-900 shadow-2xs"
+                : "text-ink-500 hover:text-ink-800")
+            }
+          >
+            <HeartHandshake size={14} className="text-oxblood-600" />
+            Coach
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("actions")}
+            className={
+              "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
+              (tab === "actions"
+                ? "bg-surface text-ink-900 shadow-2xs"
+                : "text-ink-500 hover:text-ink-800")
+            }
+          >
+            <CheckSquare size={14} className="text-oxblood-600" />
+            Actions
+            {openActionsCount > 0 && (
+              <span className="rounded-full bg-oxblood-50 px-1.5 py-0.5 text-[10px] font-bold text-oxblood-700">
+                {openActionsCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab("recall")}
+            className={
+              "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
+              (tab === "recall"
+                ? "bg-surface text-ink-900 shadow-2xs"
+                : "text-ink-500 hover:text-ink-800")
+            }
+          >
+            <Brain size={14} className="text-oxblood-600" />
+            Recall ({recallDeck.length})
+          </button>
         </div>
 
-        <a
-          href={whatsappDeepLink(
-            liveUser?.life_profile?.whatsapp_phone ?? userDoc?.life_profile?.whatsapp_phone,
-            buildWhatsAppCheckInReport(),
+        <div className="flex items-center gap-2">
+          {sessionCheckouts.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setCheckoutsModalOpen(true)}
+            >
+              Check-Outs ({sessionCheckouts.length})
+            </Button>
           )}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="inline-flex items-center gap-1.5 rounded-sm border border-forest-600/35 bg-forest-50 px-3.5 py-2 text-xs font-medium text-forest-700 hover:bg-forest-100"
-        >
-          <MessageCircle size={14} />
-          WhatsApp Check-In Report
-        </a>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setCommitmentModalOpen(true)}
+          >
+            <Target size={13} />
+            Commitment
+          </Button>
+          <a
+            href={whatsappDeepLink(
+              liveUser?.life_profile?.whatsapp_phone ??
+                userDoc?.life_profile?.whatsapp_phone,
+              buildWhatsAppCheckInReport(),
+            )}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-forest-600/25 bg-forest-50 px-3 py-1.5 text-xs font-semibold text-forest-700 hover:bg-forest-100"
+          >
+            <MessageCircle size={13} />
+            WhatsApp
+          </a>
+        </div>
       </header>
 
       {toast && (
-        <div className="mb-6 flex items-center gap-2 rounded-sm border border-forest-600/30 bg-forest-50 px-4 py-2.5 text-sm text-forest-700">
+        <div className="mb-6 flex items-center gap-2 rounded-xl border border-forest-600/25 bg-forest-50 px-4 py-3 text-xs font-medium text-forest-700">
           <CheckCircle2 size={15} />
           {toast}
         </div>
       )}
 
-      {/* Tabs */}
-      <div className="mb-6 flex flex-wrap gap-2 border-b ml-hairline pb-3">
-        <button
-          type="button"
-          onClick={() => setTab("coach")}
-          className={
-            "inline-flex items-center gap-1.5 rounded-sm border px-3.5 py-2 text-xs font-medium transition-colors " +
-            (tab === "coach"
-              ? "border-oxblood-700 bg-oxblood-700 text-parchment-50"
-              : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
-          }
-        >
-          <HeartHandshake size={14} />
-          Accountability Partner
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("actions")}
-          className={
-            "inline-flex items-center gap-1.5 rounded-sm border px-3.5 py-2 text-xs font-medium transition-colors " +
-            (tab === "actions"
-              ? "border-oxblood-700 bg-oxblood-700 text-parchment-50"
-              : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
-          }
-        >
-          <CheckSquare size={14} />
-          Action &amp; Exercise Board
-          {openActionsCount > 0 && (
-            <span className="ml-0.5 rounded-full bg-gold-500/25 px-1.5 py-0.5 font-mono text-[0.6rem]">
-              {openActionsCount}
-            </span>
-          )}
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab("recall")}
-          className={
-            "inline-flex items-center gap-1.5 rounded-sm border px-3.5 py-2 text-xs font-medium transition-colors " +
-            (tab === "recall"
-              ? "border-oxblood-700 bg-oxblood-700 text-parchment-50"
-              : "border-ink-500/20 bg-parchment-50 text-ink-800 hover:bg-parchment-100")
-          }
-        >
-          <Brain size={14} />
-          Daily Recall Digest ({recallDeck.length})
-        </button>
-      </div>
-
       {/* ================================================================= */}
-      {/* TAB 1: ACCOUNTABILITY PARTNER & SESSION PROOF LOG                 */}
+      {/* TAB 1: ZERO-GUILT ACCOUNTABILITY COACH                            */}
       {/* ================================================================= */}
       {tab === "coach" && (
-        <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left: Commitment + Recent Session Check-Outs */}
-          <div className="lg:col-span-4 space-y-5">
-            <form onSubmit={handleSaveCommitment} className="ml-card p-5 space-y-3.5">
-              <div className="flex items-center justify-between">
-                <p className="font-mono text-[0.62rem] uppercase tracking-[0.2em] text-oxblood-700">
-                  Your Active Commitment
+        <section className="space-y-6">
+          {/* Compact Active Commitment Strip */}
+          <div className="ml-card flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <div className="flex min-w-0 items-center gap-3">
+              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-bold text-amber-600">
+                <Flame size={13} />
+                {streaks.current}d
+              </span>
+              <div className="min-w-0">
+                <p className="truncate text-xs font-semibold text-ink-900">
+                  {thread?.active_commitment ||
+                    "No written commitment yet — set a clear daily promise"}
                 </p>
-                <span className="inline-flex items-center gap-1 font-mono text-xs text-oxblood-700">
-                  <Flame size={13} />
-                  {streaks.current}d
-                </span>
-              </div>
-
-              <textarea
-                rows={3}
-                value={commitmentDraft}
-                onChange={(e) => setCommitmentDraft(e.target.value)}
-                placeholder="e.g. Read 25 min in The Chapel every morning at 6:15 AM, plus 35 min in my current business book weeknights."
-                className="w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
-              />
-
-              <div className="flex items-center justify-between gap-2">
-                <label className="font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-600">
-                  Daily Check-In Time
-                </label>
-                <input
-                  type="time"
-                  value={checkInTimeDraft}
-                  onChange={(e) => setCheckInTimeDraft(e.target.value)}
-                  className="rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-1 text-xs text-ink-900"
-                />
-              </div>
-
-              <Button type="submit" variant="primary" className="w-full justify-center">
-                Save Commitment
-              </Button>
-              <p className="text-[0.7rem] text-ink-500">
-                {todaySlotCount} timetable slot{todaySlotCount === 1 ? "" : "s"} active for{" "}
-                {DAY_LABELS[todayDow]}.{" "}
-                <Link href="/library/plan" className="text-oxblood-700 underline">
-                  Edit Timetable
-                </Link>
-              </p>
-            </form>
-
-            {/* Recent Session Check-Outs */}
-            <div className="ml-card p-5 space-y-3">
-              <p className="font-mono text-[0.62rem] uppercase tracking-[0.2em] text-ink-500">
-                Recent Session Check-Outs ({logs.filter((l) => l.kind === "session_checkout").length})
-              </p>
-              {logs.filter((l) => l.kind === "session_checkout").length === 0 ? (
-                <p className="text-xs leading-relaxed text-ink-500">
-                  Finish any reading block in the Studio Reader and click <strong>Check Out</strong> to record your 30-second takeaway here.
+                <p className="text-[11px] text-ink-500">
+                  {todaySlotCount} timetable block
+                  {todaySlotCount === 1 ? "" : "s"} today (
+                  {DAY_LABELS[todayDow]}) · Check-in{" "}
+                  {thread?.PreferredCheckInTime ?? "20:00"}
                 </p>
-              ) : (
-                <ul className="max-h-[360px] space-y-3 overflow-y-auto pr-1">
-                  {logs
-                    .filter((l) => l.kind === "session_checkout")
-                    .slice(0, 10)
-                    .map((log) => (
-                      <li
-                        key={log.id}
-                        className="rounded-sm border ml-hairline bg-parchment-50 p-3 text-xs space-y-1"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-[0.58rem] uppercase text-oxblood-700">
-                            {log.date_ymd}
-                          </span>
-                          <span className="font-mono text-[0.58rem] text-ink-500">
-                            {log.minutes_read ?? 0}m · {log.pages_read ?? 0} pp.
-                          </span>
-                        </div>
-                        <p className="font-medium text-ink-900">{log.book_title}</p>
-                        {log.takeaway && (
-                          <p className="text-ink-700 italic">&ldquo;{log.takeaway}&rdquo;</p>
-                        )}
-                        {log.action_item && (
-                          <p className="text-forest-700">→ Action: {log.action_item}</p>
-                        )}
-                      </li>
-                    ))}
-                </ul>
-              )}
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setCommitmentModalOpen(true)}
+              className="text-xs font-semibold text-oxblood-700 hover:underline"
+            >
+              {thread?.active_commitment ? "Edit" : "Set Commitment →"}
+            </button>
           </div>
 
-          {/* Right: Accountability Partner Chat */}
-          <div className="lg:col-span-8 ml-card flex flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b ml-hairline bg-parchment-100/60 px-5 py-3">
-              <div className="flex items-center gap-2">
-                <HeartHandshake size={15} className="text-oxblood-700" />
-                <span className="font-mono text-[0.65rem] uppercase tracking-[0.18em] text-ink-700">
-                  Zero-Guilt Accountability Partner
-                </span>
+          {messages.length === 0 ? (
+            <div className="space-y-6 py-4">
+              <div className="space-y-2 text-center">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-oxblood-50 text-oxblood-600">
+                  <HeartHandshake size={22} />
+                </div>
+                <h1 className="font-display text-3xl font-medium tracking-tight text-ink-900 sm:text-4xl">
+                  How is your reading rhythm going?
+                </h1>
+                <p className="mx-auto max-w-md text-sm leading-relaxed text-ink-500">
+                  Zero guilt, zero streak lectures. Share what stayed with you
+                  today, or troubleshoot an obstacle together.
+                </p>
               </div>
-              <span className="font-mono text-[0.6rem] text-ink-500">
-                Knows your Timetable, Sprints &amp; Check-Outs
-              </span>
-            </div>
 
-            <div className="min-h-[360px] max-h-[520px] overflow-y-auto p-5 space-y-4">
-              {messages.length === 0 ? (
-                <div className="space-y-4 py-4">
-                  <h2 className="font-display text-2xl text-ink-900">
-                    How is your reading rhythm feeling this week?
-                  </h2>
-                  <p className="max-w-xl text-sm text-ink-600">
-                    No guilt, no streak lectures. Share a win and what stayed with you, or tell me honestly where you got stuck so we can make one small, realistic adjustment together.
-                  </p>
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                    {QUICK_CHECKINS.map((q) => (
-                      <button
-                        key={q.label}
-                        type="button"
-                        onClick={() => {
-                          if (q.sendImmediate) handleSendCoach(q.prompt);
-                          else setInput(q.prompt + " ");
-                        }}
-                        className="rounded-sm border ml-hairline bg-parchment-50 p-3.5 text-left hover:border-oxblood-700/40 hover:bg-parchment-100"
-                      >
-                        <p className="text-sm font-medium text-ink-900">{q.label}</p>
-                        <p className="mt-1 line-clamp-2 text-xs text-ink-600">{q.prompt}</p>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <>
-                  {messages.map((m, idx) => (
-                    <div
-                      key={idx}
-                      className={
-                        "flex " + (m.role === "user" ? "justify-end" : "justify-start")
-                      }
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {QUICK_CHECKINS.map((q) => {
+                  const Icon = q.icon;
+                  return (
+                    <button
+                      key={q.label}
+                      type="button"
+                      onClick={() => {
+                        if (q.sendImmediate) handleSendCoach(q.prompt);
+                        else setInput(q.prompt + " ");
+                      }}
+                      className="ml-card group flex items-start gap-3.5 p-4 text-left transition-all hover:-translate-y-0.5 hover:border-oxblood-600/30 hover:shadow-paper-lg"
                     >
-                      <div
-                        className={
-                          "max-w-[85%] whitespace-pre-line rounded-sm px-4 py-3 text-sm leading-relaxed " +
-                          (m.role === "user"
-                            ? "bg-oxblood-700 text-parchment-50"
-                            : "border ml-hairline bg-parchment-50 text-ink-900")
-                        }
+                      <span
+                        className={`flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-xl ${q.badge}`}
                       >
-                        {m.content}
+                        <Icon size={17} />
+                      </span>
+                      <div>
+                        <p className="font-sans text-sm font-semibold text-ink-900 group-hover:text-oxblood-700">
+                          {q.label}
+                        </p>
+                        <p className="mt-0.5 text-xs text-ink-500">{q.sub}</p>
                       </div>
-                    </div>
-                  ))}
-                  {/* Quick prompt chips even in ongoing thread */}
-                  <div className="flex flex-wrap gap-1.5 pt-2">
-                    {QUICK_CHECKINS.map((q) => (
-                      <button
-                        key={q.label}
-                        type="button"
-                        onClick={() => {
-                          if (q.sendImmediate) handleSendCoach(q.prompt);
-                          else setInput(q.prompt + " ");
-                        }}
-                        className="rounded-full border border-ink-500/20 bg-parchment-100 px-3 py-1 text-[0.7rem] text-ink-700 hover:border-oxblood-700/40 hover:text-ink-900"
-                      >
-                        {q.label}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-
-              {sending && (
-                <div className="flex justify-start">
-                  <div className="rounded-sm border ml-hairline bg-parchment-100 px-4 py-2 font-mono text-xs text-ink-600">
-                    Thinking with you…
-                  </div>
-                </div>
-              )}
-
-              {coachError && (
-                <div className="rounded-sm border border-oxblood-700/40 bg-oxblood-700/10 px-4 py-3 text-xs text-oxblood-700">
-                  {coachError}
-                </div>
-              )}
-
-              <div ref={chatEndRef} />
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+          ) : (
+            <div className="space-y-4">
+              {messages.map((m, idx) => (
+                <div
+                  key={idx}
+                  className={
+                    "flex gap-3 " +
+                    (m.role === "user" ? "justify-end" : "justify-start")
+                  }
+                >
+                  {m.role !== "user" && (
+                    <span className="mt-1 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-oxblood-50 text-oxblood-600">
+                      <HeartHandshake size={14} />
+                    </span>
+                  )}
+                  <div
+                    className={
+                      "max-w-[85%] whitespace-pre-line rounded-2xl px-4 py-3 text-sm leading-relaxed " +
+                      (m.role === "user"
+                        ? "bg-oxblood-600 text-white shadow-sm"
+                        : "ml-card text-ink-900")
+                    }
+                  >
+                    {m.content}
+                  </div>
+                </div>
+              ))}
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSendCoach();
-              }}
-              className="flex items-end gap-2 border-t ml-hairline bg-parchment-50 p-3"
-            >
+              <div className="flex flex-wrap gap-1.5 pl-10">
+                {QUICK_CHECKINS.map((q) => (
+                  <button
+                    key={q.label}
+                    type="button"
+                    onClick={() => {
+                      if (q.sendImmediate) handleSendCoach(q.prompt);
+                      else setInput(q.prompt + " ");
+                    }}
+                    className="rounded-full bg-surface px-3 py-1 text-xs font-medium text-ink-600 ring-1 ring-black/[0.06] hover:bg-parchment-100 hover:text-ink-900"
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {sending && (
+            <div className="flex items-center gap-3">
+              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-oxblood-50 text-oxblood-600">
+                <Sparkles size={14} className="animate-pulse" />
+              </span>
+              <div className="ml-card px-4 py-2.5 text-xs font-medium text-ink-500">
+                Thinking with you…
+              </div>
+            </div>
+          )}
+
+          {coachError && (
+            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600">
+              {coachError}
+            </div>
+          )}
+
+          <div ref={chatEndRef} />
+
+          {/* Floating Composer */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSendCoach();
+            }}
+            className="ml-card sticky bottom-20 z-20 p-2.5 shadow-paper-lg lg:bottom-6"
+          >
+            <div className="flex items-end gap-2">
               <textarea
                 rows={2}
                 value={input}
@@ -673,94 +695,89 @@ function CoachHubWorkspace() {
                     handleSendCoach();
                   }
                 }}
-                placeholder="Check in about today's session, an obstacle, or your commitment…"
-                className="flex-1 resize-none rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900 focus:border-oxblood-700 focus:outline-none"
+                placeholder="Check in about today's session, a win, or where you got stuck…"
+                className="flex-1 resize-none rounded-xl bg-transparent px-3 py-2 text-sm text-ink-900 placeholder:text-ink-400 focus:outline-none"
               />
-              <Button
+              <button
                 type="submit"
-                variant="primary"
                 disabled={sending || !input.trim()}
-                className="h-10"
+                aria-label="Send check-in"
+                className="mb-1 mr-1 flex h-9 w-9 items-center justify-center rounded-xl bg-oxblood-600 text-white shadow-sm transition-colors hover:bg-oxblood-700 disabled:opacity-40"
               >
-                <Send size={14} />
-                Check In
-              </Button>
-            </form>
-          </div>
+                <Send size={15} />
+              </button>
+            </div>
+          </form>
         </section>
       )}
 
       {/* ================================================================= */}
-      {/* TAB 2: ACTION & EXERCISE IMPLEMENTATION BOARD                     */}
+      {/* TAB 2: THINGS-3-STYLE ACTION & EXERCISE CHECKLIST                 */}
       {/* ================================================================= */}
       {tab === "actions" && (
-        <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Quick Add Action */}
-          <form onSubmit={handleAddManualAction} className="lg:col-span-4 ml-card h-fit p-5 space-y-4">
-            <div>
-              <p className="font-mono text-[0.62rem] uppercase tracking-[0.2em] text-oxblood-700">
-                Execution Over Theory
-              </p>
-              <h2 className="mt-1 font-display text-2xl">Add Action Item</h2>
-              <p className="mt-1 text-xs text-ink-600">
-                Every <strong>Action</strong> and <strong>Exercise</strong> note you capture in any book lands here automatically.
-              </p>
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-600">
-                Concrete Action
-              </label>
-              <textarea
-                required
-                rows={3}
+        <section className="space-y-5">
+          {/* Sleek Quick-Add Bar */}
+          <form
+            onSubmit={handleAddManualAction}
+            className="ml-card overflow-hidden p-3 space-y-3"
+          >
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg bg-oxblood-50 text-oxblood-600">
+                <Plus size={15} />
+              </span>
+              <input
                 value={newActionBody}
+                onFocus={() => setShowActionOptions(true)}
                 onChange={(e) => setNewActionBody(e.target.value)}
-                placeholder="e.g. Call 5 past clients this week to ask what problem they'd pay to solve next…"
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
+                placeholder="Add an action item from your reading (press Enter to save)…"
+                className="flex-1 bg-transparent text-sm text-ink-900 placeholder:text-ink-400 focus:outline-none"
               />
-            </div>
-
-            <div>
-              <label className="block font-mono text-[0.6rem] uppercase tracking-[0.15em] text-ink-600">
-                Source Book
-              </label>
-              <select
-                value={newActionBookId}
-                onChange={(e) => setNewActionBookId(e.target.value)}
-                className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-2 text-sm text-ink-900"
+              <button
+                type="button"
+                onClick={() => setShowActionOptions((v) => !v)}
+                className="rounded-lg p-1.5 text-ink-400 hover:bg-parchment-100 hover:text-ink-700"
+                title="Book, due date & domain options"
               >
-                <option value="">— General / Current Read —</option>
-                {books.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.title}
-                  </option>
-                ))}
-              </select>
+                <SlidersHorizontal size={15} />
+              </button>
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                disabled={!newActionBody.trim()}
+              >
+                Add
+              </Button>
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Target Date
-                </label>
+            {showActionOptions && (
+              <div className="grid grid-cols-1 gap-2.5 border-t ml-hairline pt-3 sm:grid-cols-3">
+                <select
+                  value={newActionBookId}
+                  onChange={(e) => setNewActionBookId(e.target.value)}
+                  className="ml-input !py-1.5 !text-xs"
+                >
+                  <option value="">— Link to book (optional) —</option>
+                  {books.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.title}
+                    </option>
+                  ))}
+                </select>
                 <input
                   type="date"
                   value={newActionDue}
                   onChange={(e) => setNewActionDue(e.target.value)}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-1.5 text-xs text-ink-900"
+                  className="ml-input !py-1.5 !text-xs"
                 />
-              </div>
-              <div>
-                <label className="block font-mono text-[0.6rem] uppercase tracking-[0.14em] text-ink-600">
-                  Life Domain
-                </label>
                 <select
                   value={newActionDomain}
-                  onChange={(e) => setNewActionDomain(e.target.value as LifeDomain | "")}
-                  className="mt-1 w-full rounded-sm border border-ink-500/25 bg-parchment-50 px-2 py-1.5 text-xs text-ink-900"
+                  onChange={(e) =>
+                    setNewActionDomain(e.target.value as LifeDomain | "")
+                  }
+                  className="ml-input !py-1.5 !text-xs"
                 >
-                  <option value="">Auto from book</option>
+                  <option value="">Auto Life Domain</option>
                   {Object.entries(LIFE_DOMAINS).map(([k, v]) => (
                     <option key={k} value={k}>
                       {v}
@@ -768,187 +785,186 @@ function CoachHubWorkspace() {
                   ))}
                 </select>
               </div>
-            </div>
-
-            <Button type="submit" variant="primary" className="w-full justify-center">
-              <Plus size={14} />
-              Add to Implementation Board
-            </Button>
+            )}
           </form>
 
-          {/* Actions List */}
-          <div className="lg:col-span-8 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-1.5">
-                {(["open", "done", "all"] as const).map((f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setActionFilter(f)}
-                    className={
-                      "rounded-sm border px-3 py-1 font-mono text-[0.62rem] uppercase tracking-[0.14em] " +
-                      (actionFilter === f
-                        ? "border-ink-900 bg-ink-900 text-parchment-50"
-                        : "border-ink-500/20 text-ink-700 hover:bg-parchment-100")
-                    }
-                  >
-                    {f} (
-                    {f === "open"
-                      ? openActionsCount
-                      : f === "done"
-                        ? actionNotes.length - openActionsCount
-                        : actionNotes.length}
-                    )
-                  </button>
-                ))}
-              </div>
-
-              <select
-                value={domainFilter}
-                onChange={(e) => setDomainFilter(e.target.value)}
-                className="rounded-sm border border-ink-500/25 bg-parchment-50 px-2.5 py-1.5 text-xs text-ink-800"
-              >
-                <option value="all">All Life Domains</option>
-                {Object.entries(LIFE_DOMAINS).map(([k, v]) => (
-                  <option key={k} value={k}>
-                    {v}
-                  </option>
-                ))}
-              </select>
+          {/* Filter Row */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex rounded-xl bg-parchment-100 p-1">
+              {(
+                [
+                  { id: "open", label: `To Do (${openActionsCount})` },
+                  {
+                    id: "done",
+                    label: `Completed (${actionNotes.length - openActionsCount})`,
+                  },
+                  { id: "all", label: `All (${actionNotes.length})` },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setActionFilter(f.id)}
+                  className={
+                    "rounded-lg px-3 py-1 text-xs font-semibold transition-all " +
+                    (actionFilter === f.id
+                      ? "bg-surface text-ink-900 shadow-2xs"
+                      : "text-ink-500 hover:text-ink-800")
+                  }
+                >
+                  {f.label}
+                </button>
+              ))}
             </div>
 
-            {visibleActions.length === 0 ? (
-              <div className="ml-card p-8 text-center space-y-2">
-                <CheckSquare size={26} className="mx-auto text-ink-400" />
-                <h3 className="font-display text-xl">No matching action items</h3>
-                <p className="text-sm text-ink-600">
-                  Capture an Action or Exercise inside any book&apos;s reader, Session Check-Out, or Ask Book drawer and execute it here.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {visibleActions.map((note) => {
-                  const book = bookMap.get(note.book_id);
-                  const dom = note.life_domain ?? book?.life_domains?.[0];
-                  const isDone = Boolean(note.done);
-                  return (
-                    <div
-                      key={note.id}
+            <select
+              value={domainFilter}
+              onChange={(e) => setDomainFilter(e.target.value)}
+              className="ml-input !w-auto !py-1.5 !text-xs"
+            >
+              <option value="all">All Life Domains</option>
+              {Object.entries(LIFE_DOMAINS).map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Checklist Items */}
+          {visibleActions.length === 0 ? (
+            <div className="ml-card py-12 px-6 text-center space-y-2">
+              <CheckSquare size={24} className="mx-auto text-ink-400" />
+              <h3 className="font-sans text-base font-bold text-ink-900">
+                No {actionFilter === "done" ? "completed" : "open"} actions
+              </h3>
+              <p className="mx-auto max-w-md text-xs text-ink-500">
+                Every Action or Exercise note you save inside any book, Ask Book
+                drawer, or Session Check-Out appears right here so reading turns
+                into execution.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {visibleActions.map((note) => {
+                const book = bookMap.get(note.book_id);
+                const dom = note.life_domain ?? book?.life_domains?.[0];
+                const isDone = Boolean(note.done);
+                return (
+                  <div
+                    key={note.id}
+                    className={
+                      "ml-card flex items-start gap-3.5 p-4 transition-opacity " +
+                      (isDone ? "opacity-60" : "")
+                    }
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleNoteDone(note.id, !isDone)}
+                      aria-label="Toggle action done"
                       className={
-                        "ml-card p-4 transition-opacity " + (isDone ? "opacity-65" : "")
+                        "mt-0.5 flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-full border transition-colors " +
+                        (isDone
+                          ? "border-forest-600 bg-forest-600 text-white"
+                          : "border-ink-400 bg-surface hover:border-oxblood-600")
                       }
                     >
-                      <div className="flex items-start gap-3">
+                      {isDone && <Check size={11} />}
+                    </button>
+
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <p
+                        className={
+                          "text-sm font-medium leading-relaxed " +
+                          (isDone
+                            ? "line-through text-ink-400"
+                            : "text-ink-900")
+                        }
+                      >
+                        {note.body || note.quote}
+                      </p>
+
+                      {note.quote && note.body && (
+                        <p className="border-l-2 border-oxblood-600/35 pl-2.5 font-display text-xs italic text-ink-500">
+                          &ldquo;{note.quote}&rdquo;
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        {book && (
+                          <Link
+                            href={`/book/${book.id}/read${
+                              note.anchor?.page
+                                ? `?page=${note.anchor.page}`
+                                : ""
+                            }`}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-oxblood-700 hover:underline"
+                          >
+                            <BookOpen size={12} />
+                            {book.title}
+                            {note.anchor?.page ? ` · p.${note.anchor.page}` : ""}
+                          </Link>
+                        )}
+                        {dom && (
+                          <span className="ml-chip">{domainLabel(dom)}</span>
+                        )}
+                        <input
+                          type="date"
+                          aria-label="Target due date"
+                          value={note.due_date ?? ""}
+                          onChange={(e) =>
+                            updateNote(note.id, {
+                              due_date: e.target.value || null,
+                            })
+                          }
+                          className="rounded-md border ml-hairline bg-parchment-50 px-2 py-0.5 text-[11px] text-ink-600"
+                        />
                         <button
                           type="button"
-                          onClick={() => toggleNoteDone(note.id, !isDone)}
-                          aria-label="Toggle action done"
-                          className={
-                            "mt-0.5 flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-sm border transition-colors " +
-                            (isDone
-                              ? "border-forest-600 bg-forest-600 text-white"
-                              : "border-ink-500/40 bg-parchment-50 hover:border-oxblood-700")
-                          }
+                          onClick={() => deleteNote(note.id)}
+                          aria-label="Delete action"
+                          className="ml-auto rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-red-600"
                         >
-                          {isDone && <Check size={12} />}
+                          <Trash2 size={13} />
                         </button>
-
-                        <div className="min-w-0 flex-1 space-y-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className="ml-chip"
-                              style={{ borderColor: noteTypeMeta(note.type).color }}
-                            >
-                              {noteTypeMeta(note.type).label}
-                            </span>
-                            {dom && <span className="ml-chip">{domainLabel(dom)}</span>}
-                            {book && (
-                              <Link
-                                href={`/book/${book.id}/read${
-                                  note.anchor?.page ? `?page=${note.anchor.page}` : ""
-                                }`}
-                                className="inline-flex items-center gap-1 font-mono text-[0.62rem] text-oxblood-700 hover:underline"
-                              >
-                                <BookOpen size={11} />
-                                {book.title}
-                                {note.anchor?.page ? ` · p.${note.anchor.page}` : ""}
-                              </Link>
-                            )}
-                          </div>
-
-                          <p
-                            className={
-                              "text-sm leading-relaxed " +
-                              (isDone ? "line-through text-ink-500" : "text-ink-900")
-                            }
-                          >
-                            {note.body || note.quote}
-                          </p>
-                          {note.quote && note.body && (
-                            <p className="border-l-2 border-gold-500/60 pl-2.5 text-xs italic text-ink-600">
-                              &ldquo;{note.quote}&rdquo;
-                            </p>
-                          )}
-
-                          <div className="flex flex-wrap items-center gap-3 pt-1">
-                            <label className="inline-flex items-center gap-1.5 font-mono text-[0.6rem] uppercase text-ink-500">
-                              Due:
-                              <input
-                                type="date"
-                                value={note.due_date ?? ""}
-                                onChange={(e) =>
-                                  updateNote(note.id, {
-                                    due_date: e.target.value || null,
-                                  })
-                                }
-                                className="rounded-sm border border-ink-500/20 bg-parchment-50 px-1.5 py-0.5 text-[0.65rem] text-ink-800"
-                              />
-                            </label>
-                            <button
-                              type="button"
-                              onClick={() => deleteNote(note.id)}
-                              className="ml-auto inline-flex items-center gap-1 text-xs text-ink-400 hover:text-oxblood-700"
-                            >
-                              <Trash2 size={12} />
-                              Remove
-                            </button>
-                          </div>
-                        </div>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       )}
 
       {/* ================================================================= */}
-      {/* TAB 3: DAILY RECALL (SPACED-REPETITION DIGEST)                    */}
+      {/* TAB 3: DAILY SPACED-REPETITION RECALL FLASHCARDS                  */}
       {/* ================================================================= */}
       {tab === "recall" && (
-        <section className="space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-oxblood-700">
-                Spaced-Repetition Review
+              <h1 className="font-sans text-xl font-bold text-ink-900">
+                Daily Recall Flashcards
+              </h1>
+              <p className="text-xs text-ink-500">
+                Revisit your sharpest highlights and reflections so what you
+                read stays in you.
               </p>
-              <h2 className="mt-1 font-display text-2xl">
-                Today&apos;s Insights &amp; Highlights to Remember
-              </h2>
             </div>
-            <p className="font-mono text-xs text-ink-500">
-              Showing {recallDeck.length} due gem{recallDeck.length === 1 ? "" : "s"} from across your library
-            </p>
           </div>
 
           {recallDeck.length === 0 ? (
-            <div className="ml-card p-10 text-center space-y-3">
-              <Brain size={28} className="mx-auto text-ink-400" />
-              <h3 className="font-display text-2xl">Your Recall Vault Is Ready</h3>
-              <p className="mx-auto max-w-md text-sm text-ink-600">
-                Highlight passages, save insights, or complete 30-second Session Check-Outs while reading — My Library Studio will gently resurface your best ideas here so you never forget what you read.
+            <div className="ml-card py-14 px-6 text-center space-y-3">
+              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-oxblood-50 text-oxblood-600">
+                <Brain size={20} />
+              </div>
+              <h3 className="font-sans text-base font-bold text-ink-900">
+                Your Recall Deck is ready
+              </h3>
+              <p className="mx-auto max-w-md text-xs leading-relaxed text-ink-500">
+                Highlight passages or save insights while reading — Library
+                Studio resurfaces them here on a gentle spaced-repetition cycle.
               </p>
             </div>
           ) : (
@@ -961,59 +977,75 @@ function CoachHubWorkspace() {
                     key={note.id}
                     className="ml-card flex flex-col justify-between p-5 space-y-4"
                   >
-                    <div className="space-y-2.5">
+                    <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5">
-                          <span
-                            className="ml-chip"
-                            style={{ borderColor: meta.color, color: meta.color }}
-                          >
-                            {meta.label}
-                          </span>
+                          <span className="ml-chip">{meta.label}</span>
                           {note.starred && (
-                            <Star size={12} className="fill-gold-500 text-gold-500" />
+                            <Star
+                              size={13}
+                              className="fill-amber-400 text-amber-400"
+                            />
                           )}
                         </div>
-                        <span className="font-mono text-[0.6rem] text-ink-500">
-                          Recalled {note.recall_count ?? 0}×
+                        <span className="text-[11px] text-ink-400">
+                          Reviewed {note.recall_count ?? 0}×
                         </span>
                       </div>
 
                       {note.quote && (
-                        <blockquote className="border-l-2 border-oxblood-700/50 pl-3 font-display text-lg leading-snug text-ink-900">
+                        <blockquote className="font-display text-lg italic leading-snug text-ink-900">
                           &ldquo;{note.quote}&rdquo;
                         </blockquote>
                       )}
 
                       {note.body && (
-                        <p className="text-sm leading-relaxed text-ink-800">{note.body}</p>
+                        <p className="text-sm leading-relaxed text-ink-700">
+                          {note.body}
+                        </p>
                       )}
 
                       {book && (
                         <Link
                           href={`/book/${book.id}/read${
-                            note.anchor?.page ? `?page=${note.anchor.page}` : ""
+                            note.anchor?.page
+                              ? `?page=${note.anchor.page}`
+                              : ""
                           }`}
-                          className="inline-flex items-center gap-1.5 font-mono text-[0.65rem] text-oxblood-700 hover:underline"
+                          className="flex items-center gap-2.5 pt-1"
                         >
-                          <BookOpen size={12} />
-                          {book.title}
-                          {note.anchor?.page ? ` · Page ${note.anchor.page}` : ""}
+                          <div className="h-9 w-6 flex-shrink-0 overflow-hidden rounded bg-parchment-200">
+                            <BookCover
+                              url={book.cover_url}
+                              alt={book.title}
+                              title={book.title}
+                              authors={book.authors}
+                              room={book.rooms?.[0]}
+                            />
+                          </div>
+                          <span className="truncate text-xs font-medium text-oxblood-700 hover:underline">
+                            {book.title}
+                            {note.anchor?.page
+                              ? ` · Page ${note.anchor.page}`
+                              : ""}
+                          </span>
                         </Link>
                       )}
                     </div>
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t ml-hairline pt-3">
+                    <div className="flex items-center justify-between gap-2 border-t ml-hairline pt-3">
                       <Button
                         type="button"
+                        size="sm"
                         variant="primary"
                         onClick={() => handleMarkRecalled(note)}
                       >
-                        <CheckCircle2 size={14} />
-                        Remembered
+                        <CheckCircle2 size={13} />
+                        Got It
                       </Button>
                       <Button
                         type="button"
+                        size="sm"
                         variant="outline"
                         onClick={() => handlePromoteToAction(note)}
                       >
@@ -1028,6 +1060,94 @@ function CoachHubWorkspace() {
           )}
         </section>
       )}
+
+      {/* ================================================================= */}
+      {/* MODAL 1: EDIT ACTIVE COMMITMENT                                   */}
+      {/* ================================================================= */}
+      <StudioDialog
+        open={commitmentModalOpen}
+        onClose={() => setCommitmentModalOpen(false)}
+        title="Your Reading Commitment"
+        subtitle="A clear, realistic daily promise your Coach helps you protect"
+        maxWidthClass="max-w-md"
+      >
+        <form onSubmit={handleSaveCommitment} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Active Commitment
+            </label>
+            <textarea
+              rows={3}
+              value={commitmentDraft}
+              onChange={(e) => setCommitmentDraft(e.target.value)}
+              placeholder="e.g. Read 25 min in The Chapel at 6:15 AM, plus 35 min in my current business book weeknights."
+              className="ml-input mt-1"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-ink-700">
+              Preferred Daily Check-In Time
+            </label>
+            <input
+              type="time"
+              value={checkInTimeDraft}
+              onChange={(e) => setCheckInTimeDraft(e.target.value)}
+              className="ml-input mt-1"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={() => setCommitmentModalOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary">
+              Save Commitment
+            </Button>
+          </div>
+        </form>
+      </StudioDialog>
+
+      {/* ================================================================= */}
+      {/* MODAL 2: RECENT SESSION CHECK-OUTS                                */}
+      {/* ================================================================= */}
+      <StudioDialog
+        open={checkoutsModalOpen}
+        onClose={() => setCheckoutsModalOpen(false)}
+        title="Recent Session Check-Outs"
+        subtitle="30-second takeaways captured after your reading blocks"
+      >
+        <ul className="space-y-3">
+          {sessionCheckouts.slice(0, 15).map((log) => (
+            <li
+              key={log.id}
+              className="rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs space-y-1"
+            >
+              <div className="flex items-center justify-between text-ink-500">
+                <span className="font-semibold text-oxblood-700">
+                  {log.date_ymd}
+                </span>
+                <span>
+                  {log.minutes_read ?? 0}m · {log.pages_read ?? 0} pp.
+                </span>
+              </div>
+              <p className="font-sans text-sm font-bold text-ink-900">
+                {log.book_title}
+              </p>
+              {log.takeaway && (
+                <p className="italic text-ink-700">&ldquo;{log.takeaway}&rdquo;</p>
+              )}
+              {log.action_item && (
+                <p className="font-medium text-forest-700">
+                  → Action: {log.action_item}
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+      </StudioDialog>
     </main>
   );
 }

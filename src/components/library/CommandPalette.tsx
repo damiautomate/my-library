@@ -25,37 +25,37 @@ interface QuickDestination {
 
 const STUDIO_ROUTES: QuickDestination[] = [
   {
-    label: "The Book Prescriber & Library Keeper",
-    subtitle: "Diagnose a life or business challenge & get a reading Rx",
+    label: "Today's Desk",
+    subtitle: "Resume active books, neural voice & daily rhythm",
+    href: "/library",
+    group: "Studio",
+  },
+  {
+    label: "Book Prescriber & Library Keeper",
+    subtitle: "Diagnose a life or business challenge & get a book Rx",
     href: "/library/prescriber",
     group: "Studio",
   },
   {
-    label: "Reading Plan, Timetable & Intense Sprints",
-    subtitle: "Daily rhythm, 1–2 day reading projects & Life-Balance Radar",
+    label: "Plan, Timetable & 1–2 Day Sprints",
+    subtitle: "Daily rhythm, weekend reading sprints & Life-Balance Radar",
     href: "/library/plan",
     group: "Studio",
   },
   {
-    label: "Accountability Coach, Action Board & Recall",
-    subtitle: "Check in, execute book actions & review spaced insights",
+    label: "Coach, Action Checklist & Recall",
+    subtitle: "Zero-guilt check-ins, book tasks & spaced flashcards",
     href: "/library/coach",
     group: "Studio",
   },
   {
     label: "My Shelf",
-    subtitle: "Currently reading, want to read, finished & paused books",
+    subtitle: "Currently reading, want to read, finished & paused",
     href: "/library/shelf",
     group: "Studio",
   },
   {
-    label: "Reader's Passport",
-    subtitle: "Reading streak, pages read, hours & room breakdowns",
-    href: "/library/passport",
-    group: "Studio",
-  },
-  {
-    label: "Browse All Books",
+    label: "All Books Catalogue",
     subtitle: "Filter across rooms, life domains, stages & reading modes",
     href: "/library/browse",
     group: "Studio",
@@ -127,11 +127,13 @@ export function CommandPalette({
 
     const studioHits = STUDIO_ROUTES.filter(
       (r) =>
-        r.label.toLowerCase().includes(q) || r.subtitle.toLowerCase().includes(q),
+        r.label.toLowerCase().includes(q) ||
+        r.subtitle.toLowerCase().includes(q),
     );
     const roomHits = rooms.filter(
       (r) =>
-        r.label.toLowerCase().includes(q) || r.subtitle.toLowerCase().includes(q),
+        r.label.toLowerCase().includes(q) ||
+        r.subtitle.toLowerCase().includes(q),
     );
 
     return [...bookHits, ...studioHits, ...roomHits].slice(0, 14);
@@ -146,14 +148,14 @@ export function CommandPalette({
     <StudioDialog
       open={open}
       onClose={onClose}
-      title="Quick Jump"
-      subtitle="Search books, 11 Rooms, or Studio tools (Ctrl+K)"
+      title="Quick Find"
+      subtitle="Jump to any book, life room, or Studio workspace (⌘K)"
     >
       <div className="space-y-3">
         <div className="relative">
           <Search
             size={15}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-ink-500"
+            className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-ink-400"
           />
           <input
             ref={inputRef}
@@ -175,15 +177,15 @@ export function CommandPalette({
                 navigateTo(results[activeIdx]);
               }
             }}
-            placeholder="Type a book title, author, room, 'sprint', 'prescriber'…"
-            className="w-full rounded-sm border border-ink-500/30 bg-parchment-50 py-2.5 pl-9 pr-3 text-sm text-ink-900 focus:border-oxblood-700 focus:outline-none"
+            placeholder="Search books, authors, rooms, 'sprint', 'prescriber'…"
+            className="ml-input !pl-9 !py-2.5"
           />
         </div>
 
-        <ul className="max-h-80 divide-y divide-ink-500/10 overflow-y-auto rounded-sm border ml-hairline">
+        <ul className="max-h-80 space-y-1 overflow-y-auto">
           {results.length === 0 ? (
-            <li className="p-4 text-center text-xs text-ink-500">
-              No matching books or rooms found.
+            <li className="py-6 text-center text-xs text-ink-500">
+              No matching books or workspaces found.
             </li>
           ) : (
             results.map((item, idx) => (
@@ -193,34 +195,38 @@ export function CommandPalette({
                   onClick={() => navigateTo(item)}
                   onMouseEnter={() => setActiveIdx(idx)}
                   className={
-                    "flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors " +
+                    "flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors " +
                     (idx === activeIdx
-                      ? "bg-parchment-200 text-ink-900"
-                      : "bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                      ? "bg-oxblood-50 text-ink-900"
+                      : "text-ink-800 hover:bg-parchment-100/70")
                   }
                 >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="text-oxblood-700">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <span className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-lg bg-parchment-100 text-oxblood-600">
                       {item.group === "Book" ? (
-                        <BookOpen size={14} />
+                        <BookOpen size={15} />
                       ) : item.group === "Room" ? (
-                        <Compass size={14} />
+                        <Compass size={15} />
                       ) : item.href.includes("prescriber") ? (
-                        <Stethoscope size={14} />
+                        <Stethoscope size={15} />
                       ) : item.href.includes("plan") ? (
-                        <Calendar size={14} />
+                        <Calendar size={15} />
                       ) : item.href.includes("coach") ? (
-                        <HeartHandshake size={14} />
+                        <HeartHandshake size={15} />
                       ) : (
-                        <Sparkles size={14} />
+                        <Sparkles size={15} />
                       )}
                     </span>
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium">{item.label}</p>
-                      <p className="truncate text-xs text-ink-500">{item.subtitle}</p>
+                      <p className="truncate text-sm font-semibold">
+                        {item.label}
+                      </p>
+                      <p className="truncate text-xs text-ink-500">
+                        {item.subtitle}
+                      </p>
                     </div>
                   </div>
-                  <span className="flex-shrink-0 font-mono text-[0.58rem] uppercase tracking-[0.14em] text-ink-500">
+                  <span className="flex-shrink-0 rounded-full bg-parchment-100 px-2 py-0.5 text-[10.5px] font-medium text-ink-500">
                     {item.group}
                   </span>
                 </button>

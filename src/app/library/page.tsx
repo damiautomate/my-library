@@ -2,65 +2,100 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { doc, onSnapshot } from "firebase/firestore";
 import {
+  ArrowRight,
   BookOpen,
   Brain,
   Calendar,
-  HeartHandshake,
+  Check,
+  CheckSquare,
+  Flame,
+  Headphones,
+  LayoutGrid,
+  Library,
+  Play,
   Sparkles,
   Stethoscope,
   Zap,
 } from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
-import { RoomCard } from "@/components/library/RoomCard";
+import { BookCover } from "@/components/library/BookCover";
 import { BookGrid } from "@/components/library/BookGrid";
+import { RoomCard } from "@/components/library/RoomCard";
 import { useAuth } from "@/contexts/AuthContext";
+import { db } from "@/lib/firebase/client";
 import { listBooks } from "@/lib/books";
 import { watchUserProgress } from "@/lib/progress";
-import { watchAllUserNotes } from "@/lib/notes";
+import { updateNote, watchAllUserNotes } from "@/lib/notes";
+import { computeStreaks } from "@/lib/passport";
 import { watchReadingSprints, watchTimetableSlots } from "@/lib/planning";
-import type { Room } from "@/lib/taxonomy";
+import { ROOM_KEYS, roomLabel, type Room } from "@/lib/taxonomy";
 import type {
   Book,
   Note,
   ReadingProgressDoc,
   ReadingSprint,
   TimetableSlot,
+  UserDoc,
 } from "@/lib/types";
 
-// Asymmetric layout — varied card sizes for visual rhythm (spec §10)
-const ROOM_LAYOUT: { key: Room; size: "1x1" | "2x1" | "1x2" }[] = [
-  { key: "hall_of_awakening", size: "2x1" },
-  { key: "foundation_room", size: "1x1" },
-  { key: "workshop", size: "1x1" },
-  { key: "counting_room", size: "1x1" },
-  { key: "chapel", size: "2x1" },
-  { key: "drawing_room", size: "1x1" },
-  { key: "war_room", size: "1x1" },
-  { key: "observatory", size: "1x1" },
-  { key: "garden", size: "1x1" },
-  { key: "hall_of_elders", size: "2x1" },
-  { key: "childrens_wing", size: "1x1" },
+const QUICK_ROOM_PILLS: Array<{ key: Room | "all"; label: string }> = [
+  { key: "all", label: "All Books" },
+  { key: "chapel", label: "Spiritual" },
+  { key: "counting_room", label: "Finance & Business" },
+  { key: "workshop", label: "Skills & Craft" },
+  { key: "foundation_room", label: "Habits & Health" },
+  { key: "war_room", label: "Leadership" },
+  { key: "hall_of_awakening", label: "Purpose" },
+  { key: "drawing_room", label: "Relationships" },
+  { key: "observatory", label: "Strategy & Future" },
+  { key: "hall_of_elders", label: "Biographies" },
+  { key: "garden", label: "Rest & Stories" },
 ];
 
 export default function LibraryHomePage() {
   return (
     <AuthGuard>
       <Header />
-      <LibraryHomeContent />
+      <TodayDeskWorkspace />
     </AuthGuard>
   );
 }
 
-function LibraryHomeContent() {
+function cleanFirstName(raw?: string | null): string {
+  if (!raw) return "Reader";
+  const part = raw
+    .split(/[\s|@]/)[0]
+    ?.replace(/\.(biz|com|org|net)$/i, "")
+    .trim();
+  if (!part) return "Reader";
+  return part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+}
+
+function greetingFor(d: Date): string {
+  const h = d.getHours();
+  if (h < 5) return "Good evening";
+  if (h < 12) return "Good morning";
+  if (h < 17) return "Good afternoon";
+  return "Good evening";
+}
+
+function TodayDeskWorkspace() {
   const { firebaseUser, userDoc } = useAuth();
   const [books, setBooks] = useState<Book[]>([]);
   const [progressDocs, setProgressDocs] = useState<ReadingProgressDoc[]>([]);
   const [slots, setSlots] = useState<TimetableSlot[]>([]);
   const [sprints, setSprints] = useState<ReadingSprint[]>([]);
   const [allNotes, setAllNotes] = useState<Note[]>([]);
+  const [liveUser, setLiveUser] = useState<UserDoc | null>(null);
   const [loading, setLoading] = useState(true);
+
+  // Shelf interactive controls right on Today's Desk
+  const [selectedRoom, setSelectedRoom] = useState<Room | "all">("all");
+  const [shelfView, setShelfView] = useState<"books" | "rooms">("books");
+  const [recalledId, setRecalledId] = useState<string | null>(null);
 
   useEffect(() => {
     listBooks({ status: "published" })
@@ -75,24 +110,49 @@ function LibraryHomeContent() {
       watchTimetableSlots(firebaseUser.uid, setSlots),
       watchReadingSprints(firebaseUser.uid, setSprints),
       watchAllUserNotes(firebaseUser.uid, setAllNotes),
+      onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
+        if (snap.exists()) setLiveUser(snap.data() as UserDoc);
+      }),
     ];
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser]);
 
-  const counts: Record<string, number> = {};
-  for (const b of books)
-    for (const r of b.rooms ?? []) counts[r] = (counts[r] ?? 0) + 1;
-
   const bookMap = useMemo(() => new Map(books.map((b) => [b.id, b])), [books]);
-  const recent = books.slice(0, 8);
-  const greeting = useMemo(() => greetingFor(new Date()), []);
-  const firstName = useMemo(() => {
-    const raw = userDoc?.display_name?.split(/[\s|]/)[0]?.trim();
-    if (!raw || raw.includes("@")) return "Reader";
-    return raw.charAt(0).toUpperCase() + raw.slice(1);
-  }, [userDoc?.display_name]);
+  const progressMap = useMemo(
+    () => new Map(progressDocs.map((p) => [p.book_id, p])),
+    [progressDocs],
+  );
 
-  // Today's active timetable slots
+  const firstName = useMemo(
+    () => cleanFirstName(userDoc?.display_name ?? firebaseUser?.email),
+    [userDoc?.display_name, firebaseUser?.email],
+  );
+  const greeting = useMemo(() => greetingFor(new Date()), []);
+  const streaks = useMemo(
+    () => computeStreaks(liveUser?.reading_days ?? userDoc?.reading_days),
+    [liveUser, userDoc],
+  );
+
+  // Active reading list (most recently read first)
+  const activeReads = useMemo(() => {
+    return progressDocs
+      .filter((p) => p.status === "currently_reading")
+      .sort((a, b) => {
+        const at =
+          (a.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+        const bt =
+          (b.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+        return bt - at;
+      })
+      .map((p) => {
+        const b = bookMap.get(p.book_id);
+        return b ? { book: b, progress: p } : null;
+      })
+      .filter(
+        (x): x is { book: Book; progress: ReadingProgressDoc } => x !== null,
+      );
+  }, [progressDocs, bookMap]);
+
   const todayDow = new Date().getDay();
   const todaySlots = useMemo(
     () => slots.filter((s) => s.active && s.days_of_week.includes(todayDow)),
@@ -102,242 +162,612 @@ function LibraryHomeContent() {
     () => sprints.find((s) => s.status === "active") ?? null,
     [sprints],
   );
+
+  // Primary spotlight book on desk: top currently_reading, else today's scheduled book, else newest book
+  const spotlight = useMemo(() => {
+    if (activeReads[0]) {
+      return {
+        book: activeReads[0].book,
+        progress: activeReads[0].progress,
+        badge: "Continue Reading",
+      };
+    }
+    const scheduledId = todaySlots.find((s) => s.book_id)?.book_id;
+    if (scheduledId && bookMap.get(scheduledId)) {
+      const b = bookMap.get(scheduledId)!;
+      return {
+        book: b,
+        progress: progressMap.get(b.id) ?? null,
+        badge: "Scheduled Today",
+      };
+    }
+    if (books[0]) {
+      return {
+        book: books[0],
+        progress: progressMap.get(books[0].id) ?? null,
+        badge: "Ready on Your Shelf",
+      };
+    }
+    return null;
+  }, [activeReads, todaySlots, bookMap, books, progressMap]);
+
+  const otherActiveReads = useMemo(
+    () =>
+      activeReads
+        .filter((x) => x.book.id !== spotlight?.book.id)
+        .slice(0, 3),
+    [activeReads, spotlight],
+  );
+
   const openActionsCount = useMemo(
     () =>
-      allNotes.filter((n) => (n.type === "action" || n.type === "exercise") && !n.done)
-        .length,
+      allNotes.filter(
+        (n) => (n.type === "action" || n.type === "exercise") && !n.done,
+      ).length,
     [allNotes],
   );
+
   const dailyRecallGem = useMemo(() => {
     const types = new Set(["insight", "highlight", "meditation", "reflection"]);
     const candidates = allNotes.filter(
-      (n) => types.has(n.type) && (n.quote?.trim() || n.body?.trim()),
+      (n) =>
+        types.has(n.type) &&
+        n.id !== recalledId &&
+        (n.quote?.trim() || n.body?.trim()),
     );
-    candidates.sort((a, b) => (a.last_recalled_ms ?? 0) - (b.last_recalled_ms ?? 0));
+    candidates.sort(
+      (a, b) => (a.last_recalled_ms ?? 0) - (b.last_recalled_ms ?? 0),
+    );
     return candidates[0] ?? null;
-  }, [allNotes]);
+  }, [allNotes, recalledId]);
 
-  // "Continue reading" — books with currently_reading status, newest first.
-  const continueReading = useMemo<Book[]>(() => {
-    return progressDocs
-      .filter((p) => p.status === "currently_reading")
-      .sort((a, b) => {
-        const at = (a.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-        const bt = (b.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-        return bt - at;
-      })
-      .map((p) => bookMap.get(p.book_id))
-      .filter((b): b is Book => !!b)
-      .slice(0, 5);
-  }, [progressDocs, bookMap]);
+  const roomCounts = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const b of books) {
+      for (const r of b.rooms ?? []) m[r] = (m[r] ?? 0) + 1;
+    }
+    return m;
+  }, [books]);
+
+  const displayedBooks = useMemo(() => {
+    const list =
+      selectedRoom === "all"
+        ? books
+        : books.filter((b) => (b.rooms ?? []).includes(selectedRoom));
+    return list.slice(0, 18);
+  }, [books, selectedRoom]);
+
+  async function handleQuickRecall(note: Note) {
+    setRecalledId(note.id);
+    try {
+      await updateNote(note.id, {
+        last_recalled_ms: Date.now(),
+        recall_count: (note.recall_count ?? 0) + 1,
+      });
+    } catch {}
+  }
 
   return (
-    <main className="mx-auto max-w-7xl px-4 pb-20 pt-8 sm:px-6 sm:pb-24 sm:pt-10">
-      {/* Editorial hero */}
-      <section className="pb-10">
-        <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
-          {greeting}, {firstName}
-        </p>
-        <h1 className="mt-4 font-display text-3xl leading-[1.05] tracking-tightest sm:text-4xl md:text-6xl">
-          Eleven rooms. <span className="text-ink-600">Choose where to read.</span>
-        </h1>
-      </section>
+    <main className="mx-auto max-w-6xl px-4 pb-20 pt-6 sm:px-6 lg:pt-8">
+      {/* ================================================================= */}
+      {/* CLEAN COMPACT WORKSPACE HEADER                                    */}
+      {/* ================================================================= */}
+      <header className="mb-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="font-sans text-2xl font-bold tracking-tight text-ink-900 sm:text-3xl">
+            {greeting}, {firstName}
+          </h1>
+          <p className="mt-0.5 text-sm text-ink-500">
+            {activeReads.length > 0
+              ? `You have ${activeReads.length} book${activeReads.length === 1 ? "" : "s"} in progress`
+              : "Pick a book below or diagnose a challenge to start reading"}
+            {todaySlots.length > 0
+              ? ` · ${todaySlots.length} reading block${todaySlots.length === 1 ? "" : "s"} today`
+              : ""}
+          </p>
+        </div>
 
-      {/* Today's Reading Mission & Growth Studio Strip */}
-      <section className="mb-14 grid grid-cols-1 gap-4 md:grid-cols-3">
-        {/* Card 1: Today's Timetable / Active Sprint */}
-        <div className="ml-card flex flex-col justify-between p-5 space-y-3">
-          <div>
-            <p className="flex items-center gap-1.5 font-mono text-[0.62rem] uppercase tracking-[0.2em] text-oxblood-700">
-              {activeSprint ? <Zap size={12} /> : <Calendar size={12} />}
-              {activeSprint ? "Active Intense Sprint" : "Today's Reading Mission"}
-            </p>
+        <div className="flex flex-wrap items-center gap-2">
+          {streaks.current > 0 && (
+            <Link
+              href="/library/passport"
+              className="inline-flex items-center gap-1.5 rounded-full border ml-hairline bg-surface px-3 py-1.5 text-xs font-semibold text-ink-800 shadow-2xs hover:bg-parchment-100"
+              title="Reading streak"
+            >
+              <Flame size={14} className="text-amber-500" />
+              {streaks.current}d streak
+            </Link>
+          )}
+          <Link
+            href="/library/prescriber"
+            className="inline-flex items-center gap-1.5 rounded-xl border ml-hairline bg-surface px-3.5 py-2 text-xs font-semibold text-ink-800 shadow-2xs transition-colors hover:border-oxblood-600/30 hover:bg-oxblood-50 hover:text-oxblood-700"
+          >
+            <Stethoscope size={14} className="text-oxblood-600" />
+            Solve a Challenge
+          </Link>
+          <Link
+            href="/library/plan"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-oxblood-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-oxblood-700"
+          >
+            <Zap size={13} />
+            Plan &amp; Sprints
+          </Link>
+        </div>
+      </header>
+
+      {/* ================================================================= */}
+      {/* TOP BENTO DESK: ACTIVE BOOK SPOTLIGHT + TODAY'S GAME PLAN         */}
+      {/* ================================================================= */}
+      <section className="mb-10 grid grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Left 7 Cols: Active Book Spotlight */}
+        <div className="ml-card flex flex-col justify-between p-5 sm:p-6 lg:col-span-7">
+          {spotlight ? (
+            <>
+              <div className="flex flex-col gap-5 sm:flex-row sm:items-start">
+                <Link
+                  href={`/book/${spotlight.book.id}/read`}
+                  className="mx-auto w-28 flex-shrink-0 sm:mx-0 sm:w-32"
+                >
+                  <div className="relative aspect-[2/3] overflow-hidden rounded-xl bg-parchment-100 shadow-book-cover ring-1 ring-black/[0.08] transition-transform duration-200 hover:-translate-y-0.5">
+                    <BookCover
+                      url={spotlight.book.cover_url}
+                      alt={spotlight.book.title}
+                      title={spotlight.book.title}
+                      authors={spotlight.book.authors}
+                      room={spotlight.book.rooms?.[0]}
+                      priority
+                    />
+                  </div>
+                </Link>
+
+                <div className="min-w-0 flex-1 space-y-2.5 text-center sm:text-left">
+                  <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+                    <span className="ml-chip ml-chip--accent">
+                      {spotlight.badge}
+                    </span>
+                    {spotlight.book.rooms?.[0] && (
+                      <span className="ml-chip">
+                        {roomLabel(spotlight.book.rooms[0]).replace(/^The /, "")}
+                      </span>
+                    )}
+                  </div>
+
+                  <div>
+                    <Link
+                      href={`/book/${spotlight.book.id}`}
+                      className="font-display text-2xl font-medium leading-tight text-ink-900 hover:text-oxblood-700"
+                    >
+                      {spotlight.book.title}
+                    </Link>
+                    {spotlight.book.authors?.length ? (
+                      <p className="mt-0.5 text-sm text-ink-500">
+                        {spotlight.book.authors.join(", ")}
+                      </p>
+                    ) : null}
+                  </div>
+
+                  {/* Clean Progress Bar */}
+                  <div className="pt-1">
+                    <div className="mb-1 flex items-center justify-between text-xs text-ink-500">
+                      <span>
+                        {spotlight.progress?.current_page
+                          ? `Page ${spotlight.progress.current_page}${
+                              spotlight.book.page_count
+                                ? ` of ${spotlight.book.page_count}`
+                                : ""
+                            }`
+                          : spotlight.book.page_count
+                            ? `${spotlight.book.page_count} pages`
+                            : "Ready to open"}
+                      </span>
+                      <span className="font-semibold text-ink-700">
+                        {spotlight.progress?.current_percent ?? 0}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-parchment-100">
+                      <div
+                        className="h-full rounded-full bg-oxblood-600 transition-all"
+                        style={{
+                          width: `${Math.max(
+                            3,
+                            spotlight.progress?.current_percent ?? 0,
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* 1-Click Primary Actions */}
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2 sm:justify-start">
+                    <Link
+                      href={`/book/${spotlight.book.id}/read`}
+                      className="inline-flex items-center gap-2 rounded-xl bg-oxblood-600 px-4 py-2.5 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-oxblood-700"
+                    >
+                      <Play size={13} className="fill-current" />
+                      {spotlight.progress?.current_page
+                        ? "Continue Reading"
+                        : "Start Reading"}
+                    </Link>
+                    {(spotlight.book.pdf_url || spotlight.book.epub_url) && (
+                      <Link
+                        href={`/book/${spotlight.book.id}/read?${
+                          spotlight.book.pdf_url
+                            ? "mode=pdf&voice=1"
+                            : "mode=epub"
+                        }`}
+                        className="inline-flex items-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 px-3.5 py-2.5 text-xs font-semibold text-ink-800 transition-colors hover:bg-parchment-100"
+                      >
+                        <Headphones size={14} className="text-oxblood-600" />
+                        Listen (Neural Voice)
+                      </Link>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Other books currently in progress */}
+              {otherActiveReads.length > 0 && (
+                <div className="mt-5 border-t ml-hairline pt-4">
+                  <div className="mb-2.5 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-ink-500">
+                      Also on your desk
+                    </span>
+                    <Link
+                      href="/library/shelf"
+                      className="text-xs font-medium text-oxblood-700 hover:underline"
+                    >
+                      My Shelf →
+                    </Link>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    {otherActiveReads.map(({ book, progress }) => (
+                      <Link
+                        key={book.id}
+                        href={`/book/${book.id}/read`}
+                        className="flex items-center gap-2.5 rounded-xl border ml-hairline bg-parchment-50/70 p-2 transition-colors hover:bg-parchment-100"
+                      >
+                        <div className="h-11 w-8 flex-shrink-0 overflow-hidden rounded-md bg-parchment-200 shadow-2xs">
+                          <BookCover
+                            url={book.cover_url}
+                            alt={book.title}
+                            title={book.title}
+                            authors={book.authors}
+                            room={book.rooms?.[0]}
+                          />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-semibold text-ink-900">
+                            {book.title}
+                          </p>
+                          <p className="text-[11px] text-ink-500">
+                            {progress.current_percent ?? 0}% read
+                          </p>
+                        </div>
+                      </Link>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center py-8 text-center">
+              <BookOpen size={28} className="text-ink-400" />
+              <h2 className="mt-3 font-sans text-base font-semibold text-ink-900">
+                Your reading desk is ready
+              </h2>
+              <p className="mt-1 max-w-sm text-xs text-ink-500">
+                Open any book below or add your first PDF/EPUB to begin reading
+                with free neural voices.
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Right 5 Cols: Today's Rhythm + Quick Recall / Actions */}
+        <div className="flex flex-col gap-4 lg:col-span-5">
+          {/* Today's Plan / Active Sprint Card */}
+          <div className="ml-card flex-1 p-5">
+            <div className="flex items-center justify-between">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-700">
+                {activeSprint ? (
+                  <>
+                    <Zap size={14} className="text-amber-500" />
+                    Active Sprint
+                  </>
+                ) : (
+                  <>
+                    <Calendar size={14} className="text-oxblood-600" />
+                    Today&apos;s Rhythm
+                  </>
+                )}
+              </span>
+              <Link
+                href="/library/plan"
+                className="text-xs font-medium text-oxblood-700 hover:underline"
+              >
+                {todaySlots.length > 0 || activeSprint ? "Manage →" : "Set up →"}
+              </Link>
+            </div>
+
             {activeSprint ? (
-              <div className="mt-2 space-y-1.5">
-                <h2 className="font-display text-xl leading-snug text-ink-900">
+              <div className="mt-3 space-y-2.5">
+                <p className="font-sans text-sm font-bold text-ink-900">
                   {activeSprint.title}
-                </h2>
-                <p className="text-xs text-ink-600">
-                  {activeSprint.blocks.filter((b) => b.completed).length} of{" "}
-                  {activeSprint.blocks.length} blocks finished ({activeSprint.start_date} →{" "}
-                  {activeSprint.end_date})
                 </p>
+                <div className="flex items-center justify-between text-xs text-ink-500">
+                  <span>
+                    {activeSprint.blocks.filter((b) => b.completed).length} of{" "}
+                    {activeSprint.blocks.length} blocks done
+                  </span>
+                  <span>
+                    {Math.round(
+                      (activeSprint.blocks.filter((b) => b.completed).length /
+                        Math.max(1, activeSprint.blocks.length)) *
+                        100,
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-parchment-100">
+                  <div
+                    className="h-full rounded-full bg-oxblood-600"
+                    style={{
+                      width: `${Math.round(
+                        (activeSprint.blocks.filter((b) => b.completed).length /
+                          Math.max(1, activeSprint.blocks.length)) *
+                          100,
+                      )}%`,
+                    }}
+                  />
+                </div>
               </div>
             ) : todaySlots.length > 0 ? (
-              <ul className="mt-2.5 space-y-2">
-                {todaySlots.slice(0, 2).map((s) => (
+              <ul className="mt-3 space-y-2">
+                {todaySlots.slice(0, 3).map((s) => (
                   <li
                     key={s.id}
-                    className="flex items-center justify-between gap-2 rounded-sm border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs"
+                    className="flex items-center justify-between gap-2 rounded-xl bg-parchment-50 px-3 py-2 text-xs"
                   >
                     <div className="min-w-0">
-                      <span className="font-mono font-medium text-oxblood-700">
+                      <span className="font-mono font-semibold text-oxblood-700">
                         {s.start_time}
                       </span>{" "}
-                      <span className="truncate text-ink-900">{s.label}</span>
+                      <span className="font-medium text-ink-800">{s.label}</span>
+                      <span className="ml-1 text-ink-400">
+                        · {s.duration_minutes}m
+                      </span>
                     </div>
-                    {s.book_id && (
+                    {s.book_id ? (
                       <Link
                         href={`/book/${s.book_id}/read?minutes=${s.duration_minutes}`}
-                        className="flex-shrink-0 font-mono text-[0.6rem] uppercase text-oxblood-700 hover:underline"
+                        className="flex-shrink-0 rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-oxblood-700"
                       >
-                        Start →
+                        Start
+                      </Link>
+                    ) : (
+                      <Link
+                        href="/library/browse"
+                        className="flex-shrink-0 text-[11px] font-semibold text-oxblood-700 hover:underline"
+                      >
+                        Pick book
                       </Link>
                     )}
                   </li>
                 ))}
               </ul>
             ) : (
-              <div className="mt-2">
-                <h2 className="font-display text-xl text-ink-900">
-                  Set your daily reading rhythm
-                </h2>
-                <p className="mt-1 text-xs text-ink-600">
-                  Anchor your spiritual, career, and life-growth reading into daily blocks or 1–2 day immersion sprints.
+              <div className="mt-3 flex items-center justify-between gap-3 rounded-xl bg-parchment-50 p-3">
+                <p className="text-xs leading-relaxed text-ink-600">
+                  Lock in a 25-min morning anchor + evening growth block so
+                  reading happens automatically.
                 </p>
+                <Link
+                  href="/library/plan"
+                  className="flex-shrink-0 rounded-lg bg-surface px-3 py-1.5 text-xs font-semibold text-ink-800 shadow-2xs ring-1 ring-black/5 hover:bg-parchment-100"
+                >
+                  Create
+                </Link>
               </div>
             )}
           </div>
-          <Link
-            href="/library/plan"
-            className="font-mono text-[0.65rem] uppercase tracking-[0.16em] text-oxblood-700 hover:underline"
-          >
-            Open Plan, Timetable &amp; Sprints →
-          </Link>
-        </div>
 
-        {/* Card 2: The Book Prescriber CTA */}
-        <div className="ml-card flex flex-col justify-between p-5 space-y-3">
-          <div>
-            <p className="flex items-center gap-1.5 font-mono text-[0.62rem] uppercase tracking-[0.2em] text-oxblood-700">
-              <Stethoscope size={12} />
-              The Book Prescriber
-            </p>
-            <h2 className="mt-2 font-display text-xl leading-snug text-ink-900">
-              Facing a business, spiritual, or life challenge?
-            </h2>
-            <p className="mt-1.5 text-xs leading-relaxed text-ink-600">
-              Diagnose the real root cause and receive a doctor-grade reading prescription — linking your library and tracking missing must-reads.
-            </p>
-          </div>
-          <Link
-            href="/library/prescriber"
-            className="inline-flex w-fit items-center gap-1.5 rounded-sm bg-oxblood-700 px-3 py-1.5 font-mono text-[0.62rem] uppercase tracking-[0.14em] text-parchment-50 hover:bg-oxblood-800"
-          >
-            <Sparkles size={12} />
-            Start Consultation
-          </Link>
-        </div>
-
-        {/* Card 3: Daily Recall Gem & Accountability Coach */}
-        <div className="ml-card flex flex-col justify-between p-5 space-y-3">
-          <div>
-            <p className="flex items-center gap-1.5 font-mono text-[0.62rem] uppercase tracking-[0.2em] text-forest-700">
-              {dailyRecallGem ? <Brain size={12} /> : <HeartHandshake size={12} />}
-              {dailyRecallGem ? "Daily Recall Gem" : "Accountability & Actions"}
-            </p>
+          {/* Daily Recall Flashcard OR Action/Prescriber Nudge */}
+          <div className="ml-card p-5">
             {dailyRecallGem ? (
-              <div className="mt-2 space-y-1.5">
-                <p className="line-clamp-3 font-display text-base leading-snug text-ink-900">
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-forest-700">
+                    <Brain size={14} />
+                    Daily Recall
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickRecall(dailyRecallGem)}
+                    className="inline-flex items-center gap-1 rounded-full bg-forest-50 px-2.5 py-0.5 text-[11px] font-semibold text-forest-700 hover:bg-forest-100"
+                  >
+                    <Check size={11} />
+                    Got it
+                  </button>
+                </div>
+                <p className="line-clamp-2 font-display text-[15px] italic leading-snug text-ink-900">
                   &ldquo;{dailyRecallGem.quote || dailyRecallGem.body}&rdquo;
                 </p>
-                <p className="truncate font-mono text-[0.6rem] text-ink-500">
-                  {bookMap.get(dailyRecallGem.book_id)?.title ?? "From your Notebook"}
-                  {openActionsCount > 0 ? ` · ${openActionsCount} open action${openActionsCount === 1 ? "" : "s"}` : ""}
-                </p>
+                <div className="flex items-center justify-between text-[11px] text-ink-500">
+                  <span className="truncate">
+                    {bookMap.get(dailyRecallGem.book_id)?.title ?? "Your Notes"}
+                  </span>
+                  <Link
+                    href="/library/coach"
+                    className="flex-shrink-0 font-medium text-oxblood-700 hover:underline"
+                  >
+                    {openActionsCount > 0
+                      ? `${openActionsCount} open action${openActionsCount === 1 ? "" : "s"} →`
+                      : "Coach & Recall →"}
+                  </Link>
+                </div>
               </div>
             ) : (
-              <div className="mt-2">
-                <h2 className="font-display text-xl text-ink-900">
-                  Check in &amp; execute what you read
-                </h2>
-                <p className="mt-1 text-xs text-ink-600">
-                  Zero-guilt coaching, cross-book Action Board ({openActionsCount} open), and spaced recall for your best highlights.
-                </p>
+              <div className="flex items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink-700">
+                    <CheckSquare size={14} className="text-forest-600" />
+                    Coach &amp; Action Checklist
+                  </span>
+                  <p className="text-xs text-ink-500">
+                    {openActionsCount > 0
+                      ? `You have ${openActionsCount} book action item${openActionsCount === 1 ? "" : "s"} ready to apply.`
+                      : "Check in with your zero-guilt reading coach anytime."}
+                  </p>
+                </div>
+                <Link
+                  href="/library/coach"
+                  className="inline-flex flex-shrink-0 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-3 py-2 text-xs font-semibold text-ink-800 hover:bg-parchment-100"
+                >
+                  Open
+                  <ArrowRight size={12} />
+                </Link>
               </div>
             )}
           </div>
-          <Link
-            href="/library/coach"
-            className="font-mono text-[0.65rem] uppercase tracking-[0.16em] text-oxblood-700 hover:underline"
-          >
-            Open Coach, Actions &amp; Recall →
-          </Link>
         </div>
       </section>
 
-      {/* Continue reading — only when something is active */}
-      {continueReading.length > 0 && (
-        <section className="mb-14">
-          <header className="mb-5 flex items-baseline justify-between border-b ml-hairline pb-3">
-            <div>
-              <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-ink-500">
-                Continue reading
-              </p>
-              <h2 className="mt-1 font-display text-2xl tracking-tight">
-                Where you left off
-              </h2>
-            </div>
-            <Link
-              href="/library/shelf"
-              className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-oxblood-700 hover:underline"
-            >
-              All shelves →
-            </Link>
-          </header>
-          <BookGrid books={continueReading} />
-        </section>
-      )}
-
-      {/* Rooms grid */}
-      <section>
-        <header className="mb-5 flex items-baseline justify-between border-b ml-hairline pb-3">
-          <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-ink-500">
-            The architecture
-          </p>
-          <p className="hidden font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-500 md:block">
-            {books.length} book{books.length === 1 ? "" : "s"} across 11 rooms
-          </p>
-        </header>
-        <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-          {ROOM_LAYOUT.map(({ key, size }) => (
-            <RoomCard key={key} roomKey={key} count={counts[key] ?? 0} size={size} />
-          ))}
-        </div>
-      </section>
-
-      {/* Recently added strip */}
-      <section className="mt-20">
-        <header className="mb-6 flex items-baseline justify-between border-b ml-hairline pb-3">
-          <div>
-            <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-ink-500">
-              Recently added
-            </p>
-            <h2 className="mt-1 font-display text-2xl tracking-tight">
-              On the new-arrivals table
+      {/* ================================================================= */}
+      {/* INTERACTIVE LIBRARY SHELF — BOOKS RIGHT IN FRONT OF YOU!          */}
+      {/* ================================================================= */}
+      <section className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <h2 className="font-sans text-lg font-bold tracking-tight text-ink-900">
+              {shelfView === "books" ? "Your Bookshelf" : "Life Rooms"}
             </h2>
+            <span className="rounded-full bg-parchment-100 px-2.5 py-0.5 text-xs font-medium text-ink-600">
+              {books.length}
+            </span>
           </div>
-        </header>
 
-        {loading ? (
-          <p className="font-mono text-[0.7rem] uppercase tracking-[0.2em] text-ink-500">
-            <BookOpen className="mr-1 inline" size={12} />
-            Fetching the catalogue…
-          </p>
+          <div className="flex items-center gap-2">
+            <div className="inline-flex rounded-xl bg-parchment-100 p-1">
+              <button
+                type="button"
+                onClick={() => setShelfView("books")}
+                className={
+                  "inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition-all " +
+                  (shelfView === "books"
+                    ? "bg-surface text-ink-900 shadow-2xs"
+                    : "text-ink-500 hover:text-ink-800")
+                }
+              >
+                <Library size={13} />
+                Books
+              </button>
+              <button
+                type="button"
+                onClick={() => setShelfView("rooms")}
+                className={
+                  "inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition-all " +
+                  (shelfView === "rooms"
+                    ? "bg-surface text-ink-900 shadow-2xs"
+                    : "text-ink-500 hover:text-ink-800")
+                }
+              >
+                <LayoutGrid size={13} />
+                11 Rooms
+              </button>
+            </div>
+
+            <Link
+              href="/library/browse"
+              className="hidden items-center gap-1 text-xs font-semibold text-oxblood-700 hover:underline sm:inline-flex"
+            >
+              Filter all
+              <ArrowRight size={12} />
+            </Link>
+          </div>
+        </div>
+
+        {shelfView === "books" ? (
+          <>
+            {/* Instant Life-Area Filter Pills */}
+            <div className="flex gap-1.5 overflow-x-auto pb-1">
+              {QUICK_ROOM_PILLS.map((pill) => {
+                const count =
+                  pill.key === "all"
+                    ? books.length
+                    : (roomCounts[pill.key] ?? 0);
+                if (pill.key !== "all" && count === 0) return null;
+                const active = selectedRoom === pill.key;
+                return (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    onClick={() => setSelectedRoom(pill.key)}
+                    className={
+                      "flex-shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all " +
+                      (active
+                        ? "bg-ink-900 text-surface shadow-2xs"
+                        : "bg-surface text-ink-600 ring-1 ring-black/[0.06] hover:bg-parchment-100 hover:text-ink-900")
+                    }
+                  >
+                    {pill.label}
+                    <span
+                      className={
+                        "ml-1.5 text-[11px] " +
+                        (active ? "opacity-75" : "text-ink-400")
+                      }
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {loading ? (
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div
+                    key={i}
+                    className="aspect-[2/3] animate-pulse rounded-xl bg-parchment-100"
+                  />
+                ))}
+              </div>
+            ) : (
+              <>
+                <BookGrid
+                  books={displayedBooks}
+                  emptyMessage="No books in this area yet — ask the Book Prescriber for the best titles to add!"
+                />
+                {books.length > displayedBooks.length && (
+                  <div className="pt-2 text-center">
+                    <Link
+                      href={
+                        selectedRoom === "all"
+                          ? "/library/browse"
+                          : `/library/room/${selectedRoom}`
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border ml-hairline bg-surface px-4 py-2 text-xs font-semibold text-ink-800 shadow-2xs hover:bg-parchment-100"
+                    >
+                      <Sparkles size={13} className="text-oxblood-600" />
+                      See all{" "}
+                      {selectedRoom === "all"
+                        ? books.length
+                        : roomCounts[selectedRoom]}{" "}
+                      books →
+                    </Link>
+                  </div>
+                )}
+              </>
+            )}
+          </>
         ) : (
-          <BookGrid books={recent} emptyMessage="The shelves are awaiting the first book." />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {ROOM_KEYS.map((key) => (
+              <RoomCard key={key} roomKey={key} count={roomCounts[key] ?? 0} />
+            ))}
+          </div>
         )}
       </section>
     </main>
   );
-}
-
-/** Time-of-day greeting that respects the user's wall-clock. */
-function greetingFor(d: Date): string {
-  const h = d.getHours();
-  if (h < 5) return "Still up";
-  if (h < 12) return "Good morning";
-  if (h < 17) return "Good afternoon";
-  if (h < 22) return "Good evening";
-  return "Late hour";
 }

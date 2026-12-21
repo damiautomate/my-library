@@ -131,17 +131,14 @@ export default function LoginPage() {
       <Header />
 
       <main className="mx-auto flex max-w-md flex-col gap-6 px-4 py-12 sm:px-6 sm:py-16">
-        <div>
-          <p className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
-            Enter the Library
-          </p>
-          <h1 className="mt-3 font-display text-4xl tracking-tightest">
+        <div className="text-center">
+          <h1 className="font-sans text-2xl font-bold tracking-tight text-ink-900 sm:text-3xl">
             {mode === "signup" ? "Claim your invitation" : "Welcome back"}
           </h1>
-          <p className="mt-3 text-sm text-ink-600">
+          <p className="mt-1.5 text-sm text-ink-500">
             {mode === "signup"
-              ? "You'll need an invitation. Once you sign up we'll match your email against the allowlist."
-              : "Sign in to continue reading."}
+              ? "Sign up with your invited email to open your library."
+              : "Sign in to open your reading desk."}
           </p>
         </div>
 
@@ -165,12 +162,12 @@ export default function LoginPage() {
             />
 
             {error && (
-              <div className="rounded-sm border border-oxblood-600/40 bg-oxblood-50 px-3 py-2 text-xs text-oxblood-700">
+              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-600">
                 {error}
               </div>
             )}
             {notice && (
-              <div className="rounded-sm border border-forest-600/40 bg-forest-50 px-3 py-2 text-xs text-forest-600">
+              <div className="rounded-xl border border-forest-600/30 bg-forest-50 px-3.5 py-2.5 text-xs text-forest-700">
                 {notice}
               </div>
             )}
