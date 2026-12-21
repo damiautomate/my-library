@@ -295,6 +295,8 @@ export function PDFReader({
   const programmaticScrollUntilRef = useRef<number>(0);
   const initialScrolledRef = useRef(false);
   const pinchStartRef = useRef<{ dist: number; baseScale: number } | null>(null);
+  const pageRef = useRef<number>(page);
+  pageRef.current = page;
 
   const saver = useMemo(
     () => makeDebouncedSaver(userId, bookId, 1200),
@@ -520,7 +522,10 @@ export function PDFReader({
     };
   }, [showToc, studioModel, hasEmbeddedOutline, outline, scanningSmartToc]);
 
-  // IntersectionObserver for Continuous Scroll Mode: tracks visible page smoothly!
+  const persistProgressRef = useRef(persistProgress);
+  persistProgressRef.current = persistProgress;
+
+  // IntersectionObserver for Continuous Scroll Mode: attaches ONCE per document for 60fps scrolling!
   useEffect(() => {
     if (viewMode !== "scroll" || !numPages) return;
     const visibleRatios = new Map<number, number>();
@@ -541,9 +546,9 @@ export function PDFReader({
             bestPage = pg;
           }
         });
-        if (bestPage !== null && bestPage !== page) {
+        if (bestPage !== null && bestPage !== pageRef.current) {
           setPage(bestPage);
-          persistProgress(bestPage);
+          persistProgressRef.current(bestPage);
         }
       },
       { threshold: [0.15, 0.35, 0.6, 0.85], rootMargin: "-10% 0px -15% 0px" },
@@ -551,7 +556,7 @@ export function PDFReader({
 
     pageSlotRefs.current.forEach((el) => io.observe(el));
     return () => io.disconnect();
-  }, [viewMode, numPages, page, persistProgress]);
+  }, [viewMode, numPages]);
 
   // Follow Studio Voice page turns automatically
   const lastFollowedPageRef = useRef<number | null>(null);
@@ -1138,7 +1143,16 @@ export function PDFReader({
       }
     >
       {/* Persistent, Always-Reachable Document Toolbar (NEVER vanishes!) */}
-      <div className="sticky top-14 z-20 border-b ml-hairline bg-surface/95 px-3 py-2 backdrop-blur-md">
+      <div
+        className={
+          "z-20 border-b ml-hairline bg-surface/95 px-3 py-2 backdrop-blur-md " +
+          (compact
+            ? "relative"
+            : isFullscreen
+              ? "sticky top-0"
+              : "sticky top-14")
+        }
+      >
         <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-2">
           {/* Left: Contents, Page Jumper, Bookmark, Find */}
           <div className="flex flex-wrap items-center gap-1">
