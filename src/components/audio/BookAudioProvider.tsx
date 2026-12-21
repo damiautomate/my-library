@@ -132,10 +132,19 @@ export function BookAudioProvider({
   const [externalPage, setExternalPageState] = useState<number | null>(null);
   const [sleepPopoverOpen, setSleepPopoverOpen] = useState(false);
   const [customSleepMin, setCustomSleepMin] = useState("");
+  const [studioReady, setStudioReady] = useState(false);
   const [legacyReady, setLegacyReady] = useState(false);
 
   const legacyRef = useRef<VoiceReaderHandle | null>(null);
   const studioRef = useRef<StudioNeuralHandle | null>(null);
+
+  const handleStudioControlsReady = useCallback(
+    (h: StudioNeuralHandle | null) => {
+      studioRef.current = h;
+      setStudioReady(Boolean(h));
+    },
+    [],
+  );
   const locateHandlerRef = useRef<((page: number) => void) | null>(null);
 
   useEffect(() => {
@@ -329,7 +338,7 @@ export function BookAudioProvider({
     studioState?.followSpeech,
   ]);
 
-  const ready = activeEngine === "studio" ? hasStudio : legacyReady;
+  const ready = activeEngine === "studio" ? studioReady : legacyReady;
 
   const value = useMemo<BookAudioValue>(
     () => ({
@@ -387,7 +396,6 @@ export function BookAudioProvider({
       {/* Always-mounted headless Studio Neural engine while inside /book/[bookId]/* */}
       {canMount && hasStudio && (
         <StudioNeuralPlayer
-          ref={studioRef}
           key={`studio-${book!.id}`}
           book={book!}
           userId={firebaseUser!.uid}
@@ -400,6 +408,7 @@ export function BookAudioProvider({
           chapterMap={book!.epub_chapter_map}
           onStateChange={handleStudioStateChange}
           onParagraphSync={setNarratingParagraph}
+          onControlsReady={handleStudioControlsReady}
         />
       )}
 

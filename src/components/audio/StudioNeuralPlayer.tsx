@@ -3,11 +3,9 @@
 import {
   useCallback,
   useEffect,
-  useImperativeHandle,
   useMemo,
   useRef,
   useState,
-  forwardRef,
 } from "react";
 import { pdfjs } from "react-pdf";
 import { proxyFileUrl } from "@/lib/cloudinary";
@@ -91,27 +89,23 @@ interface StudioNeuralPlayerProps {
   chapterMap?: EpubChapterMapping[];
   onStateChange: (s: StudioNarrationState) => void;
   onParagraphSync: (p: NarratingParagraph | null) => void;
+  onControlsReady: (handle: StudioNeuralHandle | null) => void;
 }
 
-export const StudioNeuralPlayer = forwardRef<
-  StudioNeuralHandle,
-  StudioNeuralPlayerProps
->(function StudioNeuralPlayer(
-  {
-    book,
-    userId,
-    idTokenGetter,
-    sharedPdfDoc,
-    initialPage = 1,
-    initialSentence = 0,
-    initialVoice,
-    externalPage,
-    chapterMap,
-    onStateChange,
-    onParagraphSync,
-  },
-  ref,
-) {
+export function StudioNeuralPlayer({
+  book,
+  userId,
+  idTokenGetter,
+  sharedPdfDoc,
+  initialPage = 1,
+  initialSentence = 0,
+  initialVoice,
+  externalPage,
+  chapterMap,
+  onStateChange,
+  onParagraphSync,
+  onControlsReady,
+}: StudioNeuralPlayerProps) {
   const [model, setModel] = useState<StudioPdfModel | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
@@ -235,9 +229,11 @@ export const StudioNeuralPlayer = forwardRef<
   }, [book.id, book.pdf_url]);
 
   // Synchronously unlock <audio> inside the user click gesture before async TTS fetch
+  // (Never asynchronously calls pause() later, avoiding any race with cached 0ms playback!)
   const unlockAudio = useCallback(() => {
     const el = audioRef.current;
     if (!el || audioUnlockedRef.current) return;
+    audioUnlockedRef.current = true;
     try {
       el.muted = true;
       el.src = SILENT_WAV_DATA_URI;
@@ -245,19 +241,20 @@ export const StudioNeuralPlayer = forwardRef<
       if (playPromise && typeof playPromise.then === "function") {
         playPromise
           .then(() => {
-            el.pause();
-            el.muted = false;
-            audioUnlockedRef.current = true;
+            if (el.src === SILENT_WAV_DATA_URI) {
+              el.muted = false;
+            }
           })
           .catch(() => {
             el.muted = false;
+            audioUnlockedRef.current = false;
           });
       } else {
         el.muted = false;
-        audioUnlockedRef.current = true;
       }
     } catch {
       el.muted = false;
+      audioUnlockedRef.current = false;
     }
   }, []);
 
@@ -760,8 +757,7 @@ export const StudioNeuralPlayer = forwardRef<
     resolveAdjacentCursor,
   ]);
 
-  useImperativeHandle(
-    ref,
+  const handle = useMemo<StudioNeuralHandle>(
     () => ({
       async togglePlay() {
         if (playingRef.current) {
@@ -1011,6 +1007,12 @@ export const StudioNeuralPlayer = forwardRef<
     ],
   );
 
+  // Register controls via callback prop (immune to next/dynamic ref stripping!)
+  useEffect(() => {
+    onControlsReady(handle);
+    return () => onControlsReady(null);
+  }, [handle, onControlsReady]);
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -1023,4 +1025,4 @@ export const StudioNeuralPlayer = forwardRef<
 
   // Headless audio element — all UI renders smoothly in BookAudioProvider's Chapter-Reader Dock
   return <audio ref={audioRef} preload="auto" playsInline className="hidden" />;
-});
+}

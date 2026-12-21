@@ -329,15 +329,19 @@ export class StudioPdfModel {
           prev &&
           prev.word.endsWith("-") &&
           /^[a-z]/.test(w);
-        const isDropCap =
-          words.length === 1 &&
+        // Merge decorative chapter drop-caps (e.g. "T" + "he" -> "The") whether at top of page OR after a heading!
+        const prevWasDropCapStart =
           prev &&
           prev.word.length === 1 &&
           /^[A-Z]$/.test(prev.word) &&
           /^[a-z]/.test(w) &&
           prev.word !== "I" &&
           (prev.word !== "A" ||
-            DROP_CAP_A_TAILS.has(w.replace(/[.,;:!?]+$/, "").toLowerCase()));
+            DROP_CAP_A_TAILS.has(w.replace(/[.,;:!?]+$/, "").toLowerCase())) &&
+          (words.length === 1 ||
+            wi <= 1 ||
+            Math.abs(ln.yTop - prev.y0) < 0.045);
+        const isDropCap = Boolean(prevWasDropCapStart);
 
         if (isHyphenWrap && prev) {
           prev.word = prev.word.slice(0, -1) + w;
@@ -394,8 +398,11 @@ export class StudioPdfModel {
       const isEnd =
         /[.?!]$/.test(checkTok) && !ABBREVIATIONS.has(checkTok.toLowerCase());
       const nextWord = words[i + 1];
+      const verticalGap = nextWord ? nextWord.y0 - item.y1 : 0;
       const bigVerticalGap =
-        nextWord && nextWord.y0 - item.y1 > 0.024 && chunk.length >= 3;
+        nextWord &&
+        ((verticalGap > 0.024 && chunk.length >= 3) ||
+          (verticalGap > 0.032 && chunk.length >= 1));
 
       if (
         isEnd ||
