@@ -325,7 +325,7 @@ function TodayDeskWorkspace() {
         ]
       : null;
 
-  // Auto-advance Daily Recall smoothly every 5.5 seconds (pauses on hover, pause toggle, or expanded modal!)
+  // Auto-advance Daily Recall calmly every 10 seconds (pauses on hover, pause toggle, or expanded modal)
   useEffect(() => {
     if (
       !recallAutoPlay ||
@@ -338,7 +338,7 @@ function TodayDeskWorkspace() {
     const id = window.setTimeout(() => {
       setRecallSlideDir("next");
       setRecallIndex((i) => i + 1);
-    }, 5500);
+    }, 10000);
     return () => window.clearTimeout(id);
   }, [
     recallAutoPlay,
@@ -895,19 +895,6 @@ function TodayDeskWorkspace() {
                       : "All Recall →"}
                   </Link>
                 </div>
-
-                {/* Auto-Slide Timer Bar along bottom edge */}
-                {recallAutoPlay &&
-                  !recallHoverPaused &&
-                  expandedRecallNote === null &&
-                  recallCandidates.length > 1 && (
-                    <div className="pointer-events-none absolute inset-x-0 bottom-0 h-[3px] bg-parchment-200/70">
-                      <div
-                        key={`prog-${dailyRecallGem.id}-${recallIndex}`}
-                        className="animate-recall-progress h-full w-full bg-forest-600/80"
-                      />
-                    </div>
-                  )}
               </div>
             ) : (
               <div className="flex items-center justify-between gap-3">

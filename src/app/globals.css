@@ -372,26 +372,12 @@ dialog.studio-modal::backdrop {
   }
 }
 
-@keyframes recallProgressFill {
-  from {
-    transform: scaleX(0);
-  }
-  to {
-    transform: scaleX(1);
-  }
-}
-
 .animate-recall-next {
   animation: recallSlideNext 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .animate-recall-prev {
   animation: recallSlidePrev 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.animate-recall-progress {
-  transform-origin: left center;
-  animation: recallProgressFill 5500ms linear forwards;
 }
 
 /* Legacy scrollbar fallback */

@@ -67,6 +67,15 @@ export function NavigationProgress() {
       timerRef.current = window.setInterval(() => {
         setProgress((p) => (p >= 90 ? 90 : p + Math.max(2, (90 - p) * 0.18)));
       }, 160);
+      // Safety auto-hide if a navigation cancels or fails so the bar can never get stuck
+      hideRef.current = window.setTimeout(() => {
+        if (timerRef.current) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        setActive(false);
+        setProgress(0);
+      }, 6000);
     }
 
     document.addEventListener("click", onClick, true);
