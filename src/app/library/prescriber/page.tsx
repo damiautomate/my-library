@@ -10,6 +10,7 @@ import {
   Check,
   CheckCircle2,
   Compass,
+  Globe,
   Headphones,
   KeyRound,
   Plus,
@@ -732,13 +733,23 @@ function PrescriberWorkspace() {
                           {item.status === "acquired" ? "Mark Wanted" : "Mark Acquired"}
                         </button>
                         {isAdmin && item.status === "wanted" && (
-                          <Link
-                            href="/admin/books/new"
-                            className="inline-flex items-center gap-1 rounded-sm bg-oxblood-700 px-2.5 py-1.5 text-xs text-parchment-50 hover:bg-oxblood-800"
-                          >
-                            <Plus size={13} />
-                            Upload Copy
-                          </Link>
+                          <>
+                            <Link
+                              href={`/admin/books/bulk?mode=public_domain&q=${encodeURIComponent(item.title)}`}
+                              className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2.5 py-1.5 text-xs text-ink-800 hover:bg-parchment-100"
+                              title="Search Project Gutenberg for a free public-domain edition"
+                            >
+                              <Globe size={13} />
+                              Free Public Domain
+                            </Link>
+                            <Link
+                              href="/admin/books/new"
+                              className="inline-flex items-center gap-1 rounded-sm bg-oxblood-700 px-2.5 py-1.5 text-xs text-parchment-50 hover:bg-oxblood-800"
+                            >
+                              <Plus size={13} />
+                              Upload Copy
+                            </Link>
+                          </>
                         )}
                         <button
                           type="button"
@@ -994,15 +1005,27 @@ function PrescriberWorkspace() {
                                   </Link>
                                 </>
                               ) : (
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  disabled={onWishlist || actionBusy === `wish:${item.title}`}
-                                  onClick={() => handleAddSingleWishlist(item, activeRx.id)}
-                                >
-                                  <BookMarked size={13} />
-                                  {onWishlist ? "On Wishlist ✓" : "Add to Wishlist"}
-                                </Button>
+                                <>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    disabled={onWishlist || actionBusy === `wish:${item.title}`}
+                                    onClick={() => handleAddSingleWishlist(item, activeRx.id)}
+                                  >
+                                    <BookMarked size={13} />
+                                    {onWishlist ? "On Wishlist ✓" : "Add to Wishlist"}
+                                  </Button>
+                                  {isAdmin && (
+                                    <Link
+                                      href={`/admin/books/bulk?mode=public_domain&q=${encodeURIComponent(item.title)}`}
+                                      className="inline-flex items-center gap-1 rounded-sm border border-ink-500/25 px-2.5 py-1.5 text-xs text-ink-800 hover:bg-parchment-100"
+                                      title="Check Project Gutenberg for a free public-domain edition"
+                                    >
+                                      <Globe size={12} />
+                                      Public Domain
+                                    </Link>
+                                  )}
+                                </>
                               )}
                             </div>
                           </div>

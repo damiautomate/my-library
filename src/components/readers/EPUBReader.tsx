@@ -6,12 +6,20 @@ import type { Rendition, Book as EpubBook } from "epubjs";
 import {
   ChevronLeft,
   ChevronRight,
+  Loader2,
+  Pause,
   PenLine,
+  Play,
+  SkipForward,
+  Sparkles,
+  Square,
   Trash2,
   Type,
+  Volume2,
   X as XIcon,
 } from "lucide-react";
 import { makeDebouncedSaver } from "@/lib/progress";
+import { STUDIO_SPEEDS, STUDIO_VOICES } from "@/lib/studio-voices";
 import {
   chapterForPageIndex,
   createNote,
@@ -47,6 +55,11 @@ interface EPUBReaderProps {
     paragraphIndex: number;
   } | null;
   onPercentChange?: (pct: number) => void;
+  /** Open the Ask This Book AI Study Companion with a selected EPUB passage. */
+  onAskBookPassage?: (passage: string) => void;
+  /** Enable standalone free Studio Neural TTS inside EPUBReader when no PDF/recorded voice exists. */
+  enableStandaloneNeuralTts?: boolean;
+  idTokenGetter?: () => Promise<string | null>;
 }
 
 export function EPUBReader({
@@ -59,6 +72,9 @@ export function EPUBReader({
   currentReadingPage,
   currentReadingParagraph,
   onPercentChange,
+  onAskBookPassage,
+  enableStandaloneNeuralTts = false,
+  idTokenGetter,
 }: EPUBReaderProps) {
   const [location, setLocation] = useState<string | number>(initialCfi ?? 0);
   const renditionRef = useRef<Rendition | null>(null);
@@ -103,6 +119,126 @@ export function EPUBReader({
   // (e.g. user switches to the EPUB tab while listening), the highlight runs
   // as soon as the iframe content exists — not only on the next paragraph.
   const [renditionReady, setRenditionReady] = useState(0);
+
+  // Standalone Studio Neural Voice for EPUB-only books (e.g. Gutenberg classics)
+  const [epubVoiceId, setEpubVoiceId] = useState<string>("Ava");
+  const [epubSpeed, setEpubSpeed] = useState<number>(1.0);
+  const [epubTtsPlaying, setEpubTtsPlaying] = useState(false);
+  const [epubTtsLoading, setEpubTtsLoading] = useState(false);
+  const epubAudioRef = useRef<HTMLAudioElement | null>(null);
+  const epubTtsAbortRef = useRef(false);
+  const epubParagraphsRef = useRef<HTMLElement[]>([]);
+  const epubParaIdxRef = useRef<number>(0);
+
+  const stopEpubTts = useCallback(() => {
+    epubTtsAbortRef.current = true;
+    setEpubTtsPlaying(false);
+    setEpubTtsLoading(false);
+    if (epubAudioRef.current) {
+      epubAudioRef.current.pause();
+      epubAudioRef.current.src = "";
+    }
+    try {
+      const contents = renditionRef.current?.getContents() as unknown as Array<{
+        document?: Document;
+      }>;
+      for (const c of contents ?? []) {
+        c?.document
+          ?.querySelectorAll(".voice-highlight")
+          .forEach((el) => el.classList.remove("voice-highlight"));
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopEpubTts();
+    };
+  }, [stopEpubTts]);
+
+  const speakEpubFromIndex = useCallback(
+    async (startIndex: number) => {
+      const r = renditionRef.current;
+      if (!r) return;
+      const contents = r.getContents() as unknown as Array<{
+        document?: Document;
+        window: Window;
+        cfiFromNode?: (n: Node) => string;
+      }>;
+      const doc = contents?.[0]?.document;
+      if (!doc) return;
+
+      const nodes = Array.from(
+        doc.querySelectorAll("h1, h2, h3, p, blockquote, li"),
+      ).filter((el) => {
+        const txt = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        return txt.length >= 3 && !(el.tagName === "P" && el.closest("blockquote, li"));
+      }) as HTMLElement[];
+
+      if (nodes.length === 0) return;
+      epubParagraphsRef.current = nodes;
+      epubTtsAbortRef.current = false;
+      setEpubTtsPlaying(true);
+
+      for (let i = Math.max(0, startIndex); i < nodes.length; i++) {
+        if (epubTtsAbortRef.current) break;
+        epubParaIdxRef.current = i;
+        const target = nodes[i];
+        const rawText = (target.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (!rawText) continue;
+
+        doc
+          .querySelectorAll(".voice-highlight")
+          .forEach((el) => el.classList.remove("voice-highlight"));
+        target.classList.add("voice-highlight");
+        try {
+          target.scrollIntoView({ block: "center", behavior: "smooth" });
+        } catch {}
+
+        setEpubTtsLoading(true);
+        let b64Audio = "";
+        try {
+          const tok = idTokenGetter ? await idTokenGetter() : null;
+          const res = await fetch("/api/studio-tts", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+            },
+            body: JSON.stringify({
+              text: rawText.slice(0, 1800),
+              voice: epubVoiceId,
+              speed: epubSpeed,
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok || !data.audioBase64) break;
+          b64Audio = data.audioBase64;
+        } catch {
+          break;
+        } finally {
+          setEpubTtsLoading(false);
+        }
+
+        if (epubTtsAbortRef.current) break;
+
+        await new Promise<void>((resolve) => {
+          const audioEl = epubAudioRef.current ?? new Audio();
+          epubAudioRef.current = audioEl;
+          audioEl.src = `data:audio/mpeg;base64,${b64Audio}`;
+          audioEl.onended = () => resolve();
+          audioEl.onerror = () => resolve();
+          audioEl.play().catch(() => resolve());
+        });
+      }
+
+      if (!epubTtsAbortRef.current) {
+        // Auto-advance to next EPUB section/page when chapter finishes
+        setEpubTtsPlaying(false);
+      }
+    },
+    [epubSpeed, epubVoiceId, idTokenGetter],
+  );
 
   const saver = useMemo(
     () => makeDebouncedSaver(userId, bookId, 1500),
@@ -739,7 +875,84 @@ export function EPUBReader({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {enableStandaloneNeuralTts && (
+            <div className="mr-1 flex flex-wrap items-center gap-1 rounded-sm border border-ink-500/20 bg-parchment-100/70 px-2 py-0.5">
+              <Volume2 size={12} className="text-oxblood-700" />
+              <button
+                type="button"
+                onClick={() => {
+                  if (epubTtsPlaying) {
+                    stopEpubTts();
+                  } else {
+                    void speakEpubFromIndex(epubParaIdxRef.current || 0);
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-sm bg-oxblood-700 px-2 py-0.5 font-mono text-[0.6rem] uppercase text-parchment-50 hover:bg-oxblood-800"
+                title="Read current EPUB chapter aloud with free Studio Neural Voice"
+              >
+                {epubTtsLoading ? (
+                  <Loader2 size={11} className="animate-spin" />
+                ) : epubTtsPlaying ? (
+                  <Pause size={11} />
+                ) : (
+                  <Play size={11} />
+                )}
+                {epubTtsPlaying ? "Stop" : "Read Aloud"}
+              </button>
+              {epubTtsPlaying && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextIdx = epubParaIdxRef.current + 1;
+                      stopEpubTts();
+                      setTimeout(() => void speakEpubFromIndex(nextIdx), 40);
+                    }}
+                    className="rounded-sm p-1 text-ink-700 hover:bg-parchment-200"
+                    title="Next paragraph"
+                  >
+                    <SkipForward size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      epubParaIdxRef.current = 0;
+                      stopEpubTts();
+                    }}
+                    className="rounded-sm p-1 text-ink-700 hover:bg-parchment-200"
+                    title="Reset chapter narration"
+                  >
+                    <Square size={10} />
+                  </button>
+                </>
+              )}
+              <select
+                aria-label="EPUB Neural Voice"
+                value={epubVoiceId}
+                onChange={(e) => setEpubVoiceId(e.target.value)}
+                className="rounded-sm border border-ink-500/20 bg-parchment-50 px-1.5 py-0.5 text-[0.65rem] text-ink-800"
+              >
+                {STUDIO_VOICES.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label} ({v.accent})
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="EPUB Voice Speed"
+                value={epubSpeed}
+                onChange={(e) => setEpubSpeed(Number(e.target.value))}
+                className="rounded-sm border border-ink-500/20 bg-parchment-50 px-1 py-0.5 font-mono text-[0.62rem] text-ink-800"
+              >
+                {STUDIO_SPEEDS.map((s) => (
+                  <option key={s} value={s}>
+                    {s}×
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <Type size={13} className="text-ink-500" />
           <button
             type="button"
@@ -803,6 +1016,20 @@ export function EPUBReader({
             >
               <PenLine size={12} /> Note
             </button>
+            {onAskBookPassage && (
+              <button
+                type="button"
+                onClick={() => {
+                  const passage = pendingSelection.text;
+                  setPendingSelection(null);
+                  clearIframeSelection();
+                  onAskBookPassage(passage);
+                }}
+                className="inline-flex items-center gap-1 rounded-sm border border-oxblood-700/35 bg-oxblood-50 px-2 py-1 text-xs text-oxblood-700 hover:bg-oxblood-100"
+              >
+                <Sparkles size={12} /> Ask Book
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

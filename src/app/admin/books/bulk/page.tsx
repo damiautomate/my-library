@@ -145,6 +145,7 @@ function BulkContent() {
   const [gSearching, setGSearching] = useState(false);
   const [gError, setGError] = useState<string | null>(null);
   const [seUrls, setSeUrls] = useState("");
+  const urlInitDoneRef = useRef(false);
 
   // ----- Titles mode parsing -----------------------------------------------
 
@@ -261,8 +262,8 @@ function BulkContent() {
 
   // ----- Public-domain mode -----------------------------------------------
 
-  async function runGutenbergSearch() {
-    const q = gQuery.trim();
+  const runGutenbergSearchWithQuery = useCallback(async (rawQuery: string) => {
+    const q = rawQuery.trim();
     if (!q) return;
     setGError(null);
     setGSearching(true);
@@ -287,7 +288,27 @@ function BulkContent() {
     } finally {
       setGSearching(false);
     }
+  }, []);
+
+  async function runGutenbergSearch() {
+    await runGutenbergSearchWithQuery(gQuery);
   }
+
+  // Deep-link support from Book Prescriber Wishlist (?mode=public_domain&q=...)
+  useEffect(() => {
+    if (urlInitDoneRef.current || !firebaseUser || typeof window === "undefined") return;
+    urlInitDoneRef.current = true;
+    const sp = new URLSearchParams(window.location.search);
+    const reqMode = sp.get("mode");
+    const reqQ = (sp.get("q") ?? "").trim();
+    if (reqMode === "public_domain") {
+      setMode("public_domain");
+      if (reqQ) {
+        setGQuery(reqQ);
+        void runGutenbergSearchWithQuery(reqQ);
+      }
+    }
+  }, [firebaseUser, runGutenbergSearchWithQuery]);
 
   function queueGutenberg(book: GutenbergSearchResult) {
     setPendingSources((prev) => {

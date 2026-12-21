@@ -81,6 +81,7 @@ export async function POST(req: NextRequest) {
   }
 
   const needUpload: string[] = [];
+  const needCover: Array<{ docId: string; bookId: string }> = [];
   const mergedBooks: Record<string, Record<string, unknown>> = {};
   const matchedBooksSummary: Array<{ desktopDocId: string; libraryBookId: string; title: string }> =
     [];
@@ -102,6 +103,9 @@ export async function POST(req: NextRequest) {
 
     const bookId = match.id;
     const bookData = match.data;
+    if (!bookData.cover_url) {
+      needCover.push({ docId: did, bookId });
+    }
     matchedBooksSummary.push({
       desktopDocId: did,
       libraryBookId: bookId,
@@ -225,6 +229,84 @@ export async function POST(req: NextRequest) {
       await progRef.set(writePatch, { merge: true });
     }
 
+    // Page notes two-way merge via unified book_notes collection
+    const desktopNotesRaw =
+      dBook.notes && typeof dBook.notes === "object" ? dBook.notes : {};
+    const dNotesSec = Number(dBook.notesUpdatedAt ?? 0);
+    const notesSnap = await adminDb
+      .collection("book_notes")
+      .where("user_book", "==", `${ownerUid}_${bookId}`)
+      .get();
+
+    const cloudPageNotes: Record<string, { text: string; updatedSec: number; docId: string }> = {};
+    let maxCloudNoteSec = 0;
+    for (const nd of notesSnap.docs) {
+      const ndata = nd.data() as Record<string, unknown>;
+      const anchor = (ndata.anchor ?? {}) as Record<string, unknown>;
+      const page1 = typeof anchor.page === "number" ? anchor.page : null;
+      const bodyText = typeof ndata.body === "string" ? ndata.body.trim() : "";
+      if (page1 !== null && page1 >= 1 && bodyText) {
+        const page0Key = String(page1 - 1);
+        const upMs =
+          (ndata.updated_at as { toMillis?: () => number } | undefined)?.toMillis?.() ??
+          (ndata.created_at as { toMillis?: () => number } | undefined)?.toMillis?.() ??
+          0;
+        const upSec = Math.floor(upMs / 1000);
+        if (upSec > maxCloudNoteSec) maxCloudNoteSec = upSec;
+        const prev = cloudPageNotes[page0Key];
+        if (!prev || nd.id.startsWith(`${ownerUid}_desk_`) || upSec >= prev.updatedSec) {
+          cloudPageNotes[page0Key] = { text: bodyText, updatedSec: upSec, docId: nd.id };
+        }
+      }
+    }
+
+    const mergedPageNotes: Record<string, string> = {};
+    for (const [k, v] of Object.entries(cloudPageNotes)) {
+      mergedPageNotes[k] = v.text;
+    }
+
+    for (const [page0Key, rawVal] of Object.entries(desktopNotesRaw)) {
+      const page0 = Number(page0Key);
+      if (!Number.isInteger(page0) || page0 < 0) continue;
+      const text = typeof rawVal === "string" ? rawVal.trim() : "";
+      const existingCloud = cloudPageNotes[page0Key];
+      const noteDocId = `${ownerUid}_desk_${bookId}_p${page0 + 1}`;
+      if (text) {
+        if (!existingCloud || dNotesSec > existingCloud.updatedSec) {
+          mergedPageNotes[page0Key] = text;
+          if (existingCloud?.text !== text) {
+            await adminDb
+              .collection("book_notes")
+              .doc(noteDocId)
+              .set(
+                {
+                  user_id: ownerUid,
+                  book_id: bookId,
+                  user_book: `${ownerUid}_${bookId}`,
+                  type: "reflection",
+                  body: text,
+                  anchor: {
+                    medium: "pdf",
+                    page: page0 + 1,
+                    chapter_index: null,
+                    chapter_title: null,
+                    paragraph_index: null,
+                    cfi: null,
+                    cfi_range: null,
+                    segment_index: null,
+                    audio_seconds: null,
+                  },
+                  order: (page0 + 1) * 1000,
+                  updated_at: FieldValue.serverTimestamp(),
+                  ...(existingCloud ? {} : { created_at: FieldValue.serverTimestamp() }),
+                },
+                { merge: true },
+              );
+          }
+        }
+      }
+    }
+
     // 3. Return cloud state to Desktop (converting 1-indexed web pages back to 0-indexed desktop pages)
     const finalPage1 = cloudWinsPlace ? cPage1 : dPage1;
     mergedBooks[did] = {
@@ -249,6 +331,8 @@ export async function POST(req: NextRequest) {
         createdAt: b.created_at_ms,
       })),
       bookmarksUpdatedAt: Math.max(cloudUpdatedSec, Number(dBook.bookmarksUpdatedAt ?? 0)),
+      notes: mergedPageNotes,
+      notesUpdatedAt: Math.max(maxCloudNoteSec, dNotesSec, cloudUpdatedSec),
       annotations: mergedAnn,
       annotationsUpdatedAt: Math.max(
         cloudUpdatedSec,
@@ -261,6 +345,7 @@ export async function POST(req: NextRequest) {
     ok: true,
     platform: "my-library-studio",
     needUpload,
+    needCover,
     matched: matchedBooksSummary,
     merged: {
       books: mergedBooks,

@@ -527,6 +527,12 @@ function ReadContent() {
               currentReadingPage={audio.narratingPage}
               currentReadingParagraph={audio.narratingParagraph}
               onPercentChange={setLivePct}
+              onAskBookPassage={(txt) => {
+                setAskPassage(txt);
+                setAskOpen(true);
+              }}
+              enableStandaloneNeuralTts={!hasVoice}
+              idTokenGetter={idTokenGetter}
             />
           )}
 
