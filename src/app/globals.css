@@ -299,12 +299,47 @@ dialog.studio-modal::backdrop {
   }
 }
 
-/* ----- PDF voice-narration paragraph & word highlight -------------------- */
-.react-pdf__Page__textContent .voice-para-highlight {
-  background-color: rgba(37, 99, 235, 0.22) !important;
+/* ----- Chapter Reader Studio PDF Word-by-Word Karaoke & Search Overlays -- */
+.studio-sent-band {
+  position: absolute;
+  background: rgba(37, 99, 235, 0.13);
   border-radius: 3px;
-  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.28);
-  transition: background-color 0.18s ease;
+  mix-blend-mode: multiply;
+  pointer-events: none;
+}
+
+[data-paper-tint="dim"] .studio-sent-band {
+  background: rgba(96, 165, 250, 0.24);
+  mix-blend-mode: normal;
+}
+
+.studio-word-pill {
+  position: absolute;
+  background: rgba(245, 158, 11, 0.44);
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.78);
+  border-radius: 3px;
+  mix-blend-mode: multiply;
+  pointer-events: none;
+  transition: left 55ms linear, top 55ms linear, width 55ms linear, height 55ms linear;
+}
+
+[data-paper-tint="dim"] .studio-word-pill {
+  background: rgba(251, 191, 36, 0.48);
+  box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.85);
+  mix-blend-mode: normal;
+}
+
+.studio-search-rect {
+  position: absolute;
+  background: rgba(250, 204, 21, 0.44);
+  outline: 1.5px solid rgba(202, 138, 4, 0.85);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.react-pdf__Page__textContent .voice-para-highlight {
+  background-color: rgba(37, 99, 235, 0.16) !important;
+  border-radius: 3px;
 }
 
 /* Legacy scrollbar fallback */

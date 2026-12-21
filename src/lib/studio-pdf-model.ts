@@ -3,20 +3,27 @@
 import { hasSpeakableWords } from "./studio-voices";
 
 /**
- * Browser-side Smart PDF Text, Sentence & Auto-TOC Model (using pdfjs-dist).
- * Ports Chapter Reader Studio's `book.py` intelligence into the unified web/PWA reader:
- *  - Detects & strips repeating running headers, footers, copyright lines, and page folios
- *  - Merges hyphenated line-wraps and decorative paragraph drop-caps
- *  - Synthesizes a Smart Auto-TOC when a PDF has no embedded outline bookmarks
- *  - Splits pages into speakable sentences with normalized page coordinates for highlighting
+ * Browser-side Smart PDF Text, Per-Word Geometry, Sentence & Auto-TOC Model.
+ * Mirrors Chapter Reader Studio's `book.py` word-level karaoke geometry:
+ *  - Exact per-word bounding boxes [x0, y0, x1, y1] (0..1 normalized) for golden word-pill tracking
+ *  - Tight per-line bounding bands [x0, y0, x1, y1] for soft blue sentence ribbons
+ *  - Merges hyphenated line-wraps and decorative drop-caps (e.g. "T" + "he" -> "The")
+ *  - Strips running headers, footers, copyright lines, and page folios
+ *  - Synthesizes a Smart Auto-TOC lazily when a PDF has no embedded outline
  */
+
+export type NormRect = [number, number, number, number]; // [x0, y0, x1, y1] in 0..1 page coords
 
 export interface StudioSentence {
   index: number;
   text: string;
   words: string[];
-  /** Normalized bounding box [x0, y0, x1, y1] (0..1 of page width/height) covering the sentence. */
-  bbox: [number, number, number, number];
+  /** Exact 1-to-1 normalized bounding box for each word in `words` (drives golden .word-pill). */
+  wordRects: NormRect[];
+  /** Tight per-line normalized bounding boxes for this sentence (drives soft blue .sent-band). */
+  lineRects: NormRect[];
+  /** Overall normalized bounding box covering the whole sentence. */
+  bbox: NormRect;
 }
 
 export interface SmartTocEntry {
@@ -95,14 +102,27 @@ function marginNorm(text: string): string {
     .replace(/\s+/g, " ");
 }
 
+interface RawWordToken {
+  word: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
 interface RawLine {
-  yTop: number; // normalized 0..1 from top
+  yTop: number;
   yBottom: number;
   xLeft: number;
   xRight: number;
   text: string;
+  words: RawWordToken[];
 }
 
+/**
+ * Extract horizontal lines WITH exact per-word bounding boxes derived directly
+ * from each individual PDF.js text item (not interpolated across the entire line).
+ */
 async function extractPageLines(
   doc: PdfJsDocLike,
   pageNumber: number,
@@ -113,69 +133,99 @@ async function extractPageLines(
   const ph = Math.max(1, vp.height);
   const tc = await page.getTextContent();
 
-  interface TokenItem {
-    str: string;
-    x0: number;
-    x1: number;
-    yTop: number;
-    yBottom: number;
-  }
-
-  const tokens: TokenItem[] = [];
+  const rawWords: RawWordToken[] = [];
   for (const item of tc.items) {
-    const str = cleanStr(item.str ?? "").trim();
-    if (!str || !item.transform) continue;
+    const raw = cleanStr(item.str ?? "");
+    if (!raw.trim() || !item.transform) continue;
     const tx = item.transform[4] ?? 0;
     const ty = item.transform[5] ?? 0; // PDF bottom-up origin
-    const h = Math.max(8, Math.abs(item.height || item.transform[3] || 11));
-    const w = Math.max(4, item.width || str.length * (h * 0.45));
-    const yBottomPdf = ty;
-    const yTopPdf = ty + h;
-    const yTop = Math.max(0, Math.min(1, 1 - yTopPdf / ph));
-    const yBottom = Math.max(0, Math.min(1, 1 - yBottomPdf / ph));
-    const x0 = Math.max(0, Math.min(1, tx / pw));
-    const x1 = Math.max(0, Math.min(1, (tx + w) / pw));
-    tokens.push({ str, x0, x1, yTop, yBottom });
+    const fontScaleY = Math.hypot(item.transform[2] ?? 0, item.transform[3] ?? 0);
+    const h = Math.max(7, Math.abs(item.height || fontScaleY || 11));
+    const w = Math.max(2, item.width || raw.length * (h * 0.48));
+
+    // Tight visual glyph box (slight vertical padding for descenders/ascenders)
+    const yBottomPdf = ty - h * 0.16;
+    const yTopPdf = ty + h * 0.96;
+    const y0 = Math.max(0, Math.min(1, 1 - yTopPdf / ph));
+    const y1 = Math.max(0, Math.min(1, 1 - yBottomPdf / ph));
+    const itemX0 = Math.max(0, Math.min(1, tx / pw));
+    const itemX1 = Math.max(0, Math.min(1, (tx + w) / pw));
+    const itemW = Math.max(0.002, itemX1 - itemX0);
+
+    // Split this individual text run into words keeping exact character offsets inside the run
+    const totalLen = Math.max(1, raw.length);
+    const wordRe = /\S+/g;
+    let m: RegExpExecArray | null;
+    while ((m = wordRe.exec(raw)) !== null) {
+      const startFrac = m.index / totalLen;
+      const endFrac = (m.index + m[0].length) / totalLen;
+      rawWords.push({
+        word: m[0],
+        x0: itemX0 + startFrac * itemW,
+        x1: itemX0 + endFrac * itemW,
+        y0,
+        y1,
+      });
+    }
   }
 
-  if (tokens.length === 0) return [];
+  if (rawWords.length === 0) return [];
 
-  // Sort top-to-bottom, then left-to-right
-  tokens.sort((a, b) => {
-    if (Math.abs(a.yTop - b.yTop) > 0.008) return a.yTop - b.yTop;
+  // Sort top-to-bottom (by vertical midpoint), then left-to-right
+  rawWords.sort((a, b) => {
+    const ay = (a.y0 + a.y1) * 0.5;
+    const by = (b.y0 + b.y1) * 0.5;
+    if (Math.abs(ay - by) > 0.008) return ay - by;
     return a.x0 - b.x0;
   });
 
-  // Group into horizontal lines
+  // Group into horizontal lines (keeping drop-caps aligned if they overlap vertically with the first line!)
   const lines: RawLine[] = [];
-  let cur: TokenItem[] = [tokens[0]];
-  for (let i = 1; i < tokens.length; i++) {
-    const prev = cur[cur.length - 1];
-    const tok = tokens[i];
-    if (Math.abs(tok.yTop - prev.yTop) <= 0.011) {
+  let cur: RawWordToken[] = [rawWords[0]];
+  let curMidY = (rawWords[0].y0 + rawWords[0].y1) * 0.5;
+
+  const flushLine = () => {
+    cur.sort((a, b) => a.x0 - b.x0);
+    // Merge fragments that touch horizontally with zero space (PDF.js splits kerning/ligatures!)
+    const merged: RawWordToken[] = [];
+    for (const tok of cur) {
+      const prev = merged[merged.length - 1];
+      const lineH = Math.max(0.01, tok.y1 - tok.y0);
+      const gap = prev ? tok.x0 - prev.x1 : 1;
+      if (prev && gap >= -0.004 && gap < lineH * 0.14) {
+        prev.word += tok.word;
+        prev.x1 = Math.max(prev.x1, tok.x1);
+        prev.y0 = Math.min(prev.y0, tok.y0);
+        prev.y1 = Math.max(prev.y1, tok.y1);
+      } else {
+        merged.push({ ...tok });
+      }
+    }
+
+    lines.push({
+      yTop: Math.min(...merged.map((c) => c.y0)),
+      yBottom: Math.max(...merged.map((c) => c.y1)),
+      xLeft: Math.min(...merged.map((c) => c.x0)),
+      xRight: Math.max(...merged.map((c) => c.x1)),
+      text: merged.map((c) => c.word).join(" ").trim(),
+      words: merged,
+    });
+  };
+
+  for (let i = 1; i < rawWords.length; i++) {
+    const tok = rawWords[i];
+    const midY = (tok.y0 + tok.y1) * 0.5;
+    if (Math.abs(midY - curMidY) <= 0.011) {
       cur.push(tok);
+      curMidY =
+        cur.reduce((acc, c) => acc + (c.y0 + c.y1) * 0.5, 0) / cur.length;
     } else {
-      cur.sort((a, b) => a.x0 - b.x0);
-      lines.push({
-        yTop: Math.min(...cur.map((c) => c.yTop)),
-        yBottom: Math.max(...cur.map((c) => c.yBottom)),
-        xLeft: Math.min(...cur.map((c) => c.x0)),
-        xRight: Math.max(...cur.map((c) => c.x1)),
-        text: cur.map((c) => c.str).join(" ").replace(/\s+/g, " ").trim(),
-      });
+      flushLine();
       cur = [tok];
+      curMidY = midY;
     }
   }
-  if (cur.length > 0) {
-    cur.sort((a, b) => a.x0 - b.x0);
-    lines.push({
-      yTop: Math.min(...cur.map((c) => c.yTop)),
-      yBottom: Math.max(...cur.map((c) => c.yBottom)),
-      xLeft: Math.min(...cur.map((c) => c.x0)),
-      xRight: Math.max(...cur.map((c) => c.x1)),
-      text: cur.map((c) => c.str).join(" ").replace(/\s+/g, " ").trim(),
-    });
-  }
+  if (cur.length > 0) flushLine();
 
   return lines;
 }
@@ -185,8 +235,8 @@ function isHeaderOrFooterLine(
   pageNumber: number,
   repeatedMargins: Set<string>,
 ): boolean {
-  const inTop = ln.yTop < 0.115;
-  const inBottom = ln.yBottom > 0.885;
+  const inTop = ln.yTop < 0.11;
+  const inBottom = ln.yBottom > 0.89;
   if (!inTop && !inBottom) return false;
 
   const txt = ln.text.trim();
@@ -225,6 +275,33 @@ function isHeaderOrFooterLine(
   return false;
 }
 
+/** Group word rects of a sentence into crisp tight per-line bands (matching Chapter Reader `.sent-band`). */
+function buildLineRects(words: RawWordToken[]): NormRect[] {
+  if (words.length === 0) return [];
+  const bands: NormRect[] = [];
+  let cur: NormRect = [words[0].x0, words[0].y0, words[0].x1, words[0].y1];
+  let curMidY = (words[0].y0 + words[0].y1) * 0.5;
+
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i];
+    const midY = (w.y0 + w.y1) * 0.5;
+    if (Math.abs(midY - curMidY) <= 0.014) {
+      cur = [
+        Math.min(cur[0], w.x0),
+        Math.min(cur[1], w.y0),
+        Math.max(cur[2], w.x1),
+        Math.max(cur[3], w.y1),
+      ];
+    } else {
+      bands.push(cur);
+      cur = [w.x0, w.y0, w.x1, w.y1];
+      curMidY = midY;
+    }
+  }
+  bands.push(cur);
+  return bands;
+}
+
 export class StudioPdfModel {
   private doc: PdfJsDocLike;
   private repeatedMarginsCache: Set<string> = new Set();
@@ -240,10 +317,6 @@ export class StudioPdfModel {
     return this.doc.numPages;
   }
 
-  /**
-   * Kick off lightweight background margin sampling AFTER first page plays,
-   * never blocking immediate first-sentence playback!
-   */
   private warmRepeatedMarginsInBackground(): void {
     if (this.repeatedMarginsStarted || this.doc.numPages < 6) return;
     this.repeatedMarginsStarted = true;
@@ -260,7 +333,7 @@ export class StudioPdfModel {
           const lines = await extractPageLines(this.doc, p);
           const seen = new Set<string>();
           for (const ln of lines) {
-            if (ln.yTop < 0.115 || ln.yBottom > 0.885) {
+            if (ln.yTop < 0.11 || ln.yBottom > 0.89) {
               const norm = marginNorm(ln.text);
               if (norm.length >= 4) seen.add(norm);
             }
@@ -276,9 +349,7 @@ export class StudioPdfModel {
       for (const [norm, c] of counts.entries()) {
         if (c >= threshold) out.add(norm);
       }
-      if (out.size > 0) {
-        this.repeatedMarginsCache = out;
-      }
+      if (out.size > 0) this.repeatedMarginsCache = out;
     })();
   }
 
@@ -300,81 +371,62 @@ export class StudioPdfModel {
     }
 
     // Merge hyphenated line-wraps and decorative drop-caps across lines
-    interface WordWithBox {
-      word: string;
-      x0: number;
-      y0: number;
-      x1: number;
-      y1: number;
-    }
-
-    const words: WordWithBox[] = [];
+    const words: RawWordToken[] = [];
     for (let li = 0; li < bodyLines.length; li++) {
       const ln = bodyLines[li];
-      const parts = ln.text.split(/\s+/).filter(Boolean);
-      if (parts.length === 0) continue;
-      const lineW = Math.max(0.02, ln.xRight - ln.xLeft);
-      const totalChars = Math.max(1, parts.reduce((acc, w) => acc + w.length, 0));
-      let charAcc = 0;
-
-      for (let wi = 0; wi < parts.length; wi++) {
-        const w = parts[wi];
-        const wx0 = ln.xLeft + (charAcc / totalChars) * lineW;
-        charAcc += w.length;
-        const wx1 = ln.xLeft + (charAcc / totalChars) * lineW;
-
+      for (let wi = 0; wi < ln.words.length; wi++) {
+        const tok = ln.words[wi];
+        const w = tok.word;
         const prev = words[words.length - 1];
+
         const isHyphenWrap =
-          wi === 0 &&
+          wi === 0 && prev && prev.word.endsWith("-") && /^[a-z]/.test(w);
+
+        const isDropCap = Boolean(
           prev &&
-          prev.word.endsWith("-") &&
-          /^[a-z]/.test(w);
-        // Merge decorative chapter drop-caps (e.g. "T" + "he" -> "The") whether at top of page OR after a heading!
-        const prevWasDropCapStart =
-          prev &&
-          prev.word.length === 1 &&
-          /^[A-Z]$/.test(prev.word) &&
-          /^[a-z]/.test(w) &&
-          prev.word !== "I" &&
-          (prev.word !== "A" ||
-            DROP_CAP_A_TAILS.has(w.replace(/[.,;:!?]+$/, "").toLowerCase())) &&
-          (words.length === 1 ||
-            wi <= 1 ||
-            Math.abs(ln.yTop - prev.y0) < 0.045);
-        const isDropCap = Boolean(prevWasDropCapStart);
+            prev.word.length === 1 &&
+            /^[A-Z]$/.test(prev.word) &&
+            /^[a-z]/.test(w) &&
+            prev.word !== "I" &&
+            (prev.word !== "A" ||
+              DROP_CAP_A_TAILS.has(w.replace(/[.,;:!?]+$/, "").toLowerCase())) &&
+            (words.length === 1 ||
+              wi <= 1 ||
+              Math.abs(tok.y0 - prev.y0) < 0.045),
+        );
 
         if (isHyphenWrap && prev) {
           prev.word = prev.word.slice(0, -1) + w;
-          prev.x0 = Math.min(prev.x0, wx0);
-          prev.x1 = Math.max(prev.x1, wx1);
-          prev.y1 = Math.max(prev.y1, ln.yBottom);
+          prev.x0 = Math.min(prev.x0, tok.x0);
+          prev.x1 = Math.max(prev.x1, tok.x1);
+          prev.y1 = Math.max(prev.y1, tok.y1);
         } else if (isDropCap && prev) {
           prev.word = prev.word + w;
-          prev.x1 = Math.max(prev.x1, wx1);
-          prev.y1 = Math.max(prev.y1, ln.yBottom);
+          prev.x0 = Math.min(prev.x0, tok.x0);
+          prev.x1 = Math.max(prev.x1, tok.x1);
+          prev.y0 = Math.min(prev.y0, tok.y0);
+          prev.y1 = Math.max(prev.y1, tok.y1);
         } else {
-          words.push({
-            word: w,
-            x0: wx0,
-            y0: ln.yTop,
-            x1: wx1,
-            y1: ln.yBottom,
-          });
+          words.push({ ...tok });
         }
       }
     }
 
     const sentences: StudioSentence[] = [];
-    let chunk: WordWithBox[] = [];
+    let chunk: RawWordToken[] = [];
 
     const flushChunk = () => {
       if (chunk.length === 0) return;
       const text = chunk.map((c) => c.word).join(" ").trim();
       if (hasSpeakableWords(text)) {
+        const wordRects: NormRect[] = chunk.map((c) => [c.x0, c.y0, c.x1, c.y1]);
+        const lineRects = buildLineRects(chunk);
         sentences.push({
           index: sentences.length,
           text,
           words: chunk.map((c) => c.word),
+          wordRects,
+          lineRects,
           bbox: [
             Math.min(...chunk.map((c) => c.x0)),
             Math.min(...chunk.map((c) => c.y0)),
@@ -401,8 +453,8 @@ export class StudioPdfModel {
       const verticalGap = nextWord ? nextWord.y0 - item.y1 : 0;
       const bigVerticalGap =
         nextWord &&
-        ((verticalGap > 0.024 && chunk.length >= 3) ||
-          (verticalGap > 0.032 && chunk.length >= 1));
+        ((verticalGap > 0.022 && chunk.length >= 3) ||
+          (verticalGap > 0.028 && chunk.length >= 1));
 
       if (
         isEnd ||
@@ -419,9 +471,7 @@ export class StudioPdfModel {
     return sentences;
   }
 
-  /**
-   * Synthesize a Smart Auto-TOC when the PDF lacks embedded bookmarks.
-   */
+  /** Lazily synthesize a Smart Auto-TOC when the PDF lacks embedded bookmarks. */
   async extractSmartOutline(): Promise<SmartTocEntry[]> {
     if (this.smartTocPromise) return this.smartTocPromise;
     this.smartTocPromise = (async () => {
@@ -432,9 +482,7 @@ export class StudioPdfModel {
 
       for (let p = 1; p <= maxScan; p += step) {
         try {
-          if (p % 8 === 0) {
-            await new Promise((r) => setTimeout(r, 15));
-          }
+          if (p % 8 === 0) await new Promise((r) => setTimeout(r, 15));
           const lines = await extractPageLines(this.doc, p);
           for (let li = 0; li < Math.min(12, lines.length); li++) {
             const txt = lines[li].text.trim();
@@ -469,9 +517,7 @@ export class StudioPdfModel {
     return this.smartTocPromise;
   }
 
-  /**
-   * Full-document search returning snippet + page + chapter context (Chapter Reader Studio Find in Book).
-   */
+  /** Full-document search returning snippet + page + chapter context. */
   async searchDocument(
     query: string,
     chapters?: Array<{ title: string; page: number }>,
@@ -495,10 +541,11 @@ export class StudioPdfModel {
 
     for (let p = 1; p <= this.doc.numPages; p++) {
       try {
+        if (p % 10 === 0) await new Promise((r) => setTimeout(r, 10));
         const lines = await extractPageLines(this.doc, p);
         const full = lines.map((l) => l.text).join(" ").replace(/\s+/g, " ").trim();
         const low = full.toLowerCase();
-        let pos = low.indexOf(q);
+        const pos = low.indexOf(q);
         if (pos < 0) continue;
 
         let count = 0;

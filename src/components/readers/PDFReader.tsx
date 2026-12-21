@@ -12,27 +12,33 @@ import { Document, Page, pdfjs } from "react-pdf";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 import {
+  ArrowLeft as HistoryBackIcon,
+  ArrowRight as HistoryFwdIcon,
   Bookmark,
+  Check,
+  CheckCheck,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronRight as ChevronRightSmall,
-  Check,
+  Copy,
   Download,
   Eraser,
+  FastForward,
   FileText,
   Highlighter,
-  List,
+  Keyboard,
   Loader2,
   Maximize,
   Minimize,
   MousePointer,
+  NotebookPen,
+  PanelLeft,
   Pause,
   Pencil,
   PenLine,
   Play,
   Rewind,
-  FastForward,
   ScrollText,
   Search,
   Sparkles,
@@ -61,6 +67,7 @@ import {
 } from "@/lib/notes";
 import {
   StudioPdfModel,
+  type NormRect,
   type PdfJsDocLike,
   type SmartTocEntry,
 } from "@/lib/studio-pdf-model";
@@ -80,6 +87,7 @@ if (typeof window !== "undefined") {
 type MarkupTool = "read" | "highlight" | "underline" | "ink" | "text" | "eraser";
 type SwatchName = "yellow" | "green" | "blue" | "pink" | "violet";
 type ViewMode = "scroll" | "single";
+type DockTab = "toc" | "notes" | "search";
 
 const STUDIO_SWATCHES: Array<{ name: SwatchName; hex: string; label: string }> = [
   { name: "yellow", hex: "#E8C766", label: "Gold" },
@@ -88,6 +96,8 @@ const STUDIO_SWATCHES: Array<{ name: SwatchName; hex: string; label: string }> =
   { name: "pink", hex: "#F43F5E", label: "Coral" },
   { name: "violet", hex: "#8B5CF6", label: "Violet" },
 ];
+
+const ZOOM_PRESETS = [0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0] as const;
 
 export interface PDFReaderProps {
   url: string;
@@ -98,8 +108,18 @@ export interface PDFReaderProps {
   onPercentChange?: (pct: number) => void;
   onPageChange?: (page: number) => void;
   onPdfDocReady?: (doc: PdfJsDocLike | null) => void;
-  onRegisterLocate?: (fn: ((page: number) => void) | null) => void;
+  onRegisterLocate?: (fn: ((page: number, relY?: number) => void) | null) => void;
+  /** Currently spoken page (1-indexed) while voice is active */
   currentReadingPage?: number | null;
+  /** Live Studio Neural spoken page regardless of follow toggle (for painting karaoke highlight) */
+  spokenPage?: number | null;
+  spokenSentenceIndex?: number | null;
+  studioLineRects?: NormRect[];
+  studioWordRect?: NormRect | null;
+  studioVoiceBbox?: NormRect | null;
+  followSpeech?: boolean;
+  userDetachedFollow?: boolean;
+  onUserDetachFollow?: (detached: boolean) => void;
   currentReadingParagraph?: {
     page: number;
     paragraphIndex: number;
@@ -107,7 +127,6 @@ export interface PDFReaderProps {
     nextText?: string | null;
     nextIsSamePage?: boolean;
   } | null;
-  studioVoiceBbox?: [number, number, number, number] | null;
   voicePlaying?: boolean;
   onVoiceTogglePlay?: () => void;
   onVoiceNudgeBackward?: () => void;
@@ -131,7 +150,7 @@ interface RawOutlineItem {
   items?: RawOutlineItem[];
 }
 
-const MIN_SCALE = 0.6;
+const MIN_SCALE = 0.55;
 const MAX_SCALE = 2.4;
 const SCALE_STEP = 0.15;
 
@@ -190,6 +209,15 @@ function smartEntriesToTocNodes(entries: SmartTocEntry[]): TocNode[] {
   return roots;
 }
 
+function flattenTocNodes(nodes: TocNode[]): TocNode[] {
+  const out: TocNode[] = [];
+  for (const n of nodes) {
+    out.push(n);
+    if (n.children.length > 0) out.push(...flattenTocNodes(n.children));
+  }
+  return out;
+}
+
 export function PDFReader({
   url,
   userId,
@@ -201,8 +229,15 @@ export function PDFReader({
   onPdfDocReady,
   onRegisterLocate,
   currentReadingPage,
-  currentReadingParagraph,
+  spokenPage,
+  spokenSentenceIndex,
+  studioLineRects,
+  studioWordRect,
   studioVoiceBbox,
+  followSpeech = true,
+  userDetachedFollow = false,
+  onUserDetachFollow,
+  currentReadingParagraph,
   voicePlaying,
   onVoiceTogglePlay,
   onVoiceNudgeBackward,
@@ -216,9 +251,9 @@ export function PDFReader({
 
   const [numPages, setNumPages] = useState<number | null>(null);
   const [page, setPage] = useState<number>(Math.max(1, initialPage ?? 1));
-  const [pageAspectRatio, setPageAspectRatio] = useState<number>(1.38); // h / w default
-  const [containerWidth, setContainerWidth] = useState<number>(780);
-  const [scale, setScale] = useState(1);
+  const [pageAspectRatio, setPageAspectRatio] = useState<number>(1.38);
+  const [containerWidth, setContainerWidth] = useState<number>(760);
+  const [scale, setScale] = useState<number>(1);
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     if (typeof window !== "undefined") {
       const saved = window.localStorage.getItem("ml.reader.viewMode");
@@ -230,8 +265,16 @@ export function PDFReader({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pageInput, setPageInput] = useState<string>(String(initialPage ?? 1));
 
+  // Jump history (Chapter Reader Studio Alt+Left / Alt+Right)
+  const [historyBack, setHistoryBack] = useState<number[]>([]);
+  const [historyFwd, setHistoryFwd] = useState<number[]>([]);
+
+  // Unblurred Side-by-Side Docked Study Sidebar (Contents · Notes & Bookmarks · Find)
+  const [dockOpen, setDockOpen] = useState<boolean>(false);
+  const [dockTab, setDockTab] = useState<DockTab>("toc");
+  const [shortcutsOpen, setShortcutsOpen] = useState<boolean>(false);
+
   // Contents, Lazy Smart Auto-TOC, Chapter Mastery & Bookmarks
-  const [showToc, setShowToc] = useState(false);
   const [outline, setOutline] = useState<TocNode[] | null>(null);
   const [hasEmbeddedOutline, setHasEmbeddedOutline] = useState(false);
   const [isSmartToc, setIsSmartToc] = useState(false);
@@ -241,7 +284,6 @@ export function PDFReader({
 
   // Studio Model + Full-Book Search
   const [studioModel, setStudioModel] = useState<StudioPdfModel | null>(null);
-  const [showSearch, setShowSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<
@@ -263,6 +305,10 @@ export function PDFReader({
 
   // Selection, Notes, Highlight Popover, Callouts, Toast
   const [notes, setNotes] = useState<Note[]>([]);
+  const [quickNoteDraft, setQuickNoteDraft] = useState("");
+  const [quickNoteType, setQuickNoteType] = useState<NoteType>("reflection");
+  const [savingQuickNote, setSavingQuickNote] = useState(false);
+
   const [selection, setSelection] = useState<{
     text: string;
     rect: DOMRect;
@@ -303,7 +349,7 @@ export function PDFReader({
     [userId, bookId],
   );
 
-  // Hydrate progress extras (bookmarks, studied chapters, ink)
+  // Hydrate progress extras
   useEffect(() => {
     if (isGuest) return;
     let cancelled = false;
@@ -328,12 +374,12 @@ export function PDFReader({
     return watchBookNotes(userId, bookId, setNotes);
   }, [userId, bookId, isGuest]);
 
-  // Measure available stage width cleanly (capped at crisp readable 880px default)
+  // Measure available stage width smoothly (auto-adjusts when docked sidebar opens/closes!)
   useLayoutEffect(() => {
     function measure() {
       if (!stageRef.current) return;
       const w = stageRef.current.clientWidth;
-      const maxReadable = compact ? w - 16 : Math.min(880, w - 32);
+      const maxReadable = compact ? w - 16 : Math.min(860, w - 36);
       setContainerWidth(Math.max(280, maxReadable));
     }
     measure();
@@ -347,9 +393,8 @@ export function PDFReader({
       ro?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [compact]);
+  }, [compact, dockOpen]);
 
-  // Persist view mode choice
   const switchViewMode = useCallback((next: ViewMode) => {
     setViewMode(next);
     try {
@@ -363,21 +408,31 @@ export function PDFReader({
       const pct = Math.round(((newPage - 1) / Math.max(1, numPages - 1)) * 100);
       onPercentChange?.(pct);
       onPageChange?.(newPage);
-      saver.save({
-        current_page: newPage,
-        current_percent: pct,
-      });
+      saver.save({ current_page: newPage, current_percent: pct });
     },
     [numPages, onPercentChange, onPageChange, saver],
   );
+  const persistProgressRef = useRef(persistProgress);
+  persistProgressRef.current = persistProgress;
 
-  // Smooth jump to any page (works in BOTH Scroll mode and Single-Page mode!)
+  // Smooth jump to any page (with optional jump-history recording!)
   const jumpTo = useCallback(
-    (target: number, smooth = true) => {
+    (
+      target: number,
+      opts?: { smooth?: boolean; recordHistory?: boolean },
+    ) => {
       if (!numPages) return;
+      const smooth = opts?.smooth ?? true;
       const clamped = Math.max(1, Math.min(numPages, Math.round(target)));
+      const prev = pageRef.current;
+
+      if (opts?.recordHistory && Math.abs(clamped - prev) >= 2) {
+        setHistoryBack((h) => [...h.slice(-24), prev]);
+        setHistoryFwd([]);
+      }
+
       setPage(clamped);
-      persistProgress(clamped);
+      persistProgressRef.current(clamped);
 
       if (viewMode === "scroll") {
         programmaticScrollUntilRef.current = Date.now() + 900;
@@ -390,23 +445,159 @@ export function PDFReader({
         }
       }
     },
-    [numPages, persistProgress, viewMode],
+    [numPages, viewMode],
   );
 
   const go = useCallback(
     (delta: number) => {
-      jumpTo(page + delta, true);
+      jumpTo(pageRef.current + delta, { smooth: true });
     },
-    [jumpTo, page],
+    [jumpTo],
   );
 
-  // Register Locate Speech handler with BookAudioProvider
-  useEffect(() => {
-    onRegisterLocate?.((pg: number) => jumpTo(pg, true));
-    return () => onRegisterLocate?.(null);
-  }, [onRegisterLocate, jumpTo]);
+  const jumpBack = useCallback(() => {
+    setHistoryBack((prev) => {
+      if (prev.length === 0) return prev;
+      const target = prev[prev.length - 1];
+      setHistoryFwd((fwd) => [...fwd, pageRef.current]);
+      jumpTo(target, { smooth: true, recordHistory: false });
+      return prev.slice(0, -1);
+    });
+  }, [jumpTo]);
 
-  // PDF Load Success: share doc immediately with StudioNeuralPlayer, NEVER auto-scan 380 pages!
+  const jumpForward = useCallback(() => {
+    setHistoryFwd((prev) => {
+      if (prev.length === 0) return prev;
+      const target = prev[prev.length - 1];
+      setHistoryBack((back) => [...back, pageRef.current]);
+      jumpTo(target, { smooth: true, recordHistory: false });
+      return prev.slice(0, -1);
+    });
+  }, [jumpTo]);
+
+  // =========================================================================
+  // EXACT CHAPTER READER STUDIO `scrollSpokenIntoView(pg, relY, forceCenter)`
+  // Keeps the active spoken word centered smoothly BOTH within a page AND across pages!
+  // =========================================================================
+  const scrollSpokenIntoView = useCallback(
+    (targetPage: number, relY?: number, forceCenter = false) => {
+      if (!numPages) return;
+      const clamped = Math.max(1, Math.min(numPages, targetPage));
+
+      if (clamped !== pageRef.current) {
+        setPage(clamped);
+        persistProgressRef.current(clamped);
+      }
+
+      if (viewMode === "single") {
+        // In single-page mode, scroll window if page is taller than viewport
+        const slot = pageSlotRefs.current.get(clamped);
+        if (!slot) return;
+        const slotRect = slot.getBoundingClientRect();
+        const yFrac = typeof relY === "number" ? relY : 0.15;
+        const targetClientY = slotRect.top + slotRect.height * yFrac;
+        const vpTop = isFullscreen ? 58 : 116;
+        const vpBottom = window.innerHeight - 134;
+        if (
+          forceCenter ||
+          targetClientY < vpTop + 44 ||
+          targetClientY > vpBottom - 76
+        ) {
+          const desiredY = vpTop + (vpBottom - vpTop) * 0.34;
+          const delta = targetClientY - desiredY;
+          programmaticScrollUntilRef.current = Date.now() + 700;
+          window.scrollBy({ top: delta, behavior: "smooth" });
+        }
+        return;
+      }
+
+      // Continuous vertical scroll mode
+      const slot = pageSlotRefs.current.get(clamped);
+      if (!slot) return;
+      const slotRect = slot.getBoundingClientRect();
+      const yFrac = typeof relY === "number" ? relY : 0.12;
+      const targetClientY = slotRect.top + slotRect.height * yFrac;
+      const vpTop = isFullscreen ? 58 : 116;
+      const vpBottom = window.innerHeight - 134;
+
+      if (
+        forceCenter ||
+        targetClientY < vpTop + 48 ||
+        targetClientY > vpBottom - 84
+      ) {
+        const desiredY = vpTop + (vpBottom - vpTop) * 0.34;
+        const delta = targetClientY - desiredY;
+        programmaticScrollUntilRef.current = Date.now() + 750;
+        if (isFullscreen && containerRef.current) {
+          containerRef.current.scrollBy({ top: delta, behavior: "smooth" });
+        } else {
+          window.scrollBy({ top: delta, behavior: "smooth" });
+        }
+      }
+    },
+    [numPages, viewMode, isFullscreen],
+  );
+
+  // Register Locate Speech handler with BookAudioProvider (used by Locate p.X & Follow toggle!)
+  useEffect(() => {
+    onRegisterLocate?.((pg: number, relY?: number) => {
+      scrollSpokenIntoView(pg, relY, true);
+    });
+    return () => onRegisterLocate?.(null);
+  }, [onRegisterLocate, scrollSpokenIntoView]);
+
+  // Trigger continuous Follow auto-scroll whenever spoken page OR sentence OR word line advances!
+  const activeSpokenPage = spokenPage ?? currentReadingPage ?? null;
+  const activeRelY =
+    studioWordRect?.[1] ??
+    studioLineRects?.[0]?.[1] ??
+    studioVoiceBbox?.[1] ??
+    undefined;
+
+  const lastFollowedSentenceKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!voicePlaying || !followSpeech || userDetachedFollow || !activeSpokenPage) {
+      return;
+    }
+    const lineBucket =
+      typeof activeRelY === "number" ? Math.round(activeRelY * 28) : 0;
+    const key = `${activeSpokenPage}:${spokenSentenceIndex ?? 0}:${lineBucket}`;
+    if (lastFollowedSentenceKeyRef.current === key) return;
+    lastFollowedSentenceKeyRef.current = key;
+    scrollSpokenIntoView(activeSpokenPage, activeRelY, false);
+  }, [
+    voicePlaying,
+    followSpeech,
+    userDetachedFollow,
+    activeSpokenPage,
+    spokenSentenceIndex,
+    activeRelY,
+    scrollSpokenIntoView,
+  ]);
+
+  // Reset followed key when paused or when Follow is re-attached
+  useEffect(() => {
+    if (!voicePlaying || !userDetachedFollow) {
+      lastFollowedSentenceKeyRef.current = null;
+    }
+  }, [voicePlaying, userDetachedFollow]);
+
+  // Detect deliberate user scroll (wheel/touchmove) while listening -> detach Follow politely
+  useEffect(() => {
+    if (!voicePlaying || !followSpeech || userDetachedFollow) return;
+    const onUserScrollIntent = () => {
+      if (Date.now() < programmaticScrollUntilRef.current) return;
+      onUserDetachFollow?.(true);
+    };
+    window.addEventListener("wheel", onUserScrollIntent, { passive: true });
+    window.addEventListener("touchmove", onUserScrollIntent, { passive: true });
+    return () => {
+      window.removeEventListener("wheel", onUserScrollIntent);
+      window.removeEventListener("touchmove", onUserScrollIntent);
+    };
+  }, [voicePlaying, followSpeech, userDetachedFollow, onUserDetachFollow]);
+
+  // PDF Load Success: share doc immediately with StudioNeuralPlayer
   const handleLoadSuccess = useCallback(
     async (
       info: PdfJsDocLike & {
@@ -420,7 +611,6 @@ export function PDFReader({
       setNumPages(info.numPages);
       onPdfDocReady?.(info);
 
-      // Measure page 1 aspect ratio once for accurate offscreen placeholders
       try {
         const p1 = await info.getPage(1);
         const vp = p1.getViewport({ scale: 1 });
@@ -429,7 +619,7 @@ export function PDFReader({
         }
       } catch {}
 
-      const startPage = Math.max(1, Math.min(info.numPages, page));
+      const startPage = Math.max(1, Math.min(info.numPages, pageRef.current));
       const pct = Math.round(
         ((startPage - 1) / Math.max(1, info.numPages - 1)) * 100,
       );
@@ -438,7 +628,7 @@ export function PDFReader({
       const m = new StudioPdfModel(info);
       setStudioModel(m);
 
-      // Only read lightweight embedded PDF bookmarks right now (<10ms)
+      // Read lightweight embedded PDF bookmarks right away (<10ms)
       if (info.getOutline && info.getDestination && info.getPageIndex) {
         try {
           const raw = (await info.getOutline()) as RawOutlineItem[] | null;
@@ -457,17 +647,16 @@ export function PDFReader({
         } catch {}
       }
     },
-    [page, onPercentChange, onPdfDocReady],
+    [onPercentChange, onPdfDocReady],
   );
 
-  // Clear shared PDF ref on unmount
   useEffect(() => {
     return () => {
       onPdfDocReady?.(null);
     };
   }, [onPdfDocReady]);
 
-  // Scroll to initial resumed page once numPages is known in Scroll Mode
+  // Scroll to resumed page once numPages is ready
   useEffect(() => {
     if (
       viewMode !== "scroll" ||
@@ -486,10 +675,11 @@ export function PDFReader({
     return () => window.clearTimeout(t);
   }, [viewMode, numPages, page]);
 
-  // Lazy Smart Auto-TOC: ONLY scan document headings if user actually opens Contents
+  // Lazy Smart Auto-TOC: ONLY scan document headings if user opens Contents & no embedded TOC exists
   useEffect(() => {
     if (
-      !showToc ||
+      !dockOpen ||
+      dockTab !== "toc" ||
       !studioModel ||
       hasEmbeddedOutline ||
       outline !== null ||
@@ -520,12 +710,9 @@ export function PDFReader({
     return () => {
       cancelled = true;
     };
-  }, [showToc, studioModel, hasEmbeddedOutline, outline, scanningSmartToc]);
+  }, [dockOpen, dockTab, studioModel, hasEmbeddedOutline, outline, scanningSmartToc]);
 
-  const persistProgressRef = useRef(persistProgress);
-  persistProgressRef.current = persistProgress;
-
-  // IntersectionObserver for Continuous Scroll Mode: attaches ONCE per document for 60fps scrolling!
+  // IntersectionObserver for Continuous Scroll Mode (attaches ONCE per document!)
   useEffect(() => {
     if (viewMode !== "scroll" || !numPages) return;
     const visibleRatios = new Map<number, number>();
@@ -558,90 +745,47 @@ export function PDFReader({
     return () => io.disconnect();
   }, [viewMode, numPages]);
 
-  // Follow Studio Voice page turns automatically
-  const lastFollowedPageRef = useRef<number | null>(null);
-  useEffect(() => {
-    if (currentReadingPage == null) {
-      lastFollowedPageRef.current = null;
-      return;
-    }
-    if (currentReadingPage === lastFollowedPageRef.current) return;
-    if (!numPages) return;
-    lastFollowedPageRef.current = currentReadingPage;
-    if (currentReadingPage !== page) {
-      jumpTo(currentReadingPage, true);
-    }
-  }, [currentReadingPage, page, numPages, jumpTo]);
-
-  // Highlight active spoken sentence in PDF text layer
+  // Legacy Pre-Recorded Voice fallback span highlighting (ONLY when Studio per-word rects aren't active)
   useEffect(() => {
     const scope = stageRef.current ?? document;
     scope
       .querySelectorAll(".voice-para-highlight")
       .forEach((el) => el.classList.remove("voice-para-highlight"));
 
-    if (!currentReadingParagraph) return;
+    if (!currentReadingParagraph || (studioLineRects && studioLineRects.length > 0)) {
+      return;
+    }
+    const slot =
+      viewMode === "scroll"
+        ? pageSlotRefs.current.get(currentReadingParagraph.page)
+        : stageRef.current;
+    const textLayer = slot?.querySelector(".react-pdf__Page__textContent");
+    if (!textLayer) return;
+    const spans = Array.from(textLayer.querySelectorAll("span")) as HTMLElement[];
+    if (spans.length === 0) return;
 
-    const apply = () => {
-      const slot =
-        viewMode === "scroll"
-          ? pageSlotRefs.current.get(currentReadingParagraph.page)
-          : stageRef.current;
-      const textLayer = slot?.querySelector(".react-pdf__Page__textContent");
-      if (!textLayer) return false;
-      const spans = Array.from(
-        textLayer.querySelectorAll("span"),
-      ) as HTMLElement[];
-      if (spans.length === 0) return false;
-
-      let concat = "";
-      const ranges: Array<{ start: number; end: number; el: HTMLElement }> = [];
-      for (const span of spans) {
-        const start = concat.length;
-        const txt = span.textContent ?? "";
-        concat += txt;
-        ranges.push({ start, end: concat.length, el: span });
-        if (txt && !/\s$/.test(txt)) concat += " ";
+    let concat = "";
+    const ranges: Array<{ start: number; end: number; el: HTMLElement }> = [];
+    for (const span of spans) {
+      const start = concat.length;
+      const txt = span.textContent ?? "";
+      concat += txt;
+      ranges.push({ start, end: concat.length, el: span });
+      if (txt && !/\s$/.test(txt)) concat += " ";
+    }
+    const target = currentReadingParagraph.text.replace(/\s+/g, " ").trim();
+    if (target.length < 8) return;
+    const idx = concat.toLowerCase().indexOf(target.slice(0, 32).toLowerCase());
+    if (idx === -1) return;
+    const endIdx = idx + Math.min(Math.floor(target.length * 1.15), 1800);
+    for (const r of ranges) {
+      if (r.end > idx && r.start < endIdx) {
+        r.el.classList.add("voice-para-highlight");
       }
+    }
+  }, [currentReadingParagraph, studioLineRects, viewMode, page]);
 
-      const fullTarget = currentReadingParagraph.text.replace(/\s+/g, " ").trim();
-      if (fullTarget.length < 6) return false;
-      const candidates = [
-        fullTarget.slice(0, Math.min(64, fullTarget.length)),
-        ...(fullTarget.length > 22 ? [fullTarget.slice(0, 22)] : []),
-        ...(fullTarget.length > 12 ? [fullTarget.slice(0, 12)] : []),
-      ];
-
-      const concatLower = concat.toLowerCase();
-      let startIdx = -1;
-      for (const cand of candidates) {
-        const idx = concatLower.indexOf(cand.toLowerCase());
-        if (idx !== -1) {
-          startIdx = idx;
-          break;
-        }
-      }
-      if (startIdx === -1) return false;
-
-      const endIdx = startIdx + Math.min(Math.floor(fullTarget.length * 1.25), 2500);
-      for (const r of ranges) {
-        if (r.end > startIdx && r.start < endIdx) {
-          r.el.classList.add("voice-para-highlight");
-        }
-      }
-      return true;
-    };
-
-    if (apply()) return;
-    let tries = 0;
-    const id = window.setInterval(() => {
-      tries += 1;
-      if (apply() || tries >= 10) window.clearInterval(id);
-    }, 150);
-    return () => window.clearInterval(id);
-  }, [currentReadingParagraph, viewMode, page]);
-
-  // Bookmarks & Chapter Mastery
+  // Bookmarks & Chapter Mastery (including Chapter Reader Studio's "✓ Prior" and "✓ Current"!)
   const isPageBookmarked = useMemo(
     () => bookmarks.some((b) => b.page === page),
     [bookmarks, page],
@@ -649,24 +793,25 @@ export function PDFReader({
 
   const toggleBookmark = useCallback(() => {
     setBookmarks((prev) => {
-      const exists = prev.some((b) => b.page === page);
-      const ch = chapterForPageIndex(chapterMap, page);
+      const curPg = pageRef.current;
+      const exists = prev.some((b) => b.page === curPg);
+      const ch = chapterForPageIndex(chapterMap, curPg);
       const next = exists
-        ? prev.filter((b) => b.page !== page)
+        ? prev.filter((b) => b.page !== curPg)
         : [
             ...prev,
             {
-              page,
-              title: ch.title ? `${ch.title} (p. ${page})` : `Page ${page}`,
+              page: curPg,
+              title: ch.title ? `${ch.title} (p. ${curPg})` : `Page ${curPg}`,
               created_at_ms: Date.now(),
             },
           ].sort((a, b) => a.page - b.page);
       if (!isGuest) saver.save({ bookmarks: next });
-      setSavedToast(exists ? "Bookmark removed" : `Bookmarked page ${page}`);
+      setSavedToast(exists ? "Bookmark removed" : `Bookmarked page ${curPg}`);
       setTimeout(() => setSavedToast(null), 1600);
       return next;
     });
-  }, [page, chapterMap, isGuest, saver]);
+  }, [chapterMap, isGuest, saver]);
 
   const toggleStudiedChapter = useCallback(
     (chapterId: string) => {
@@ -681,7 +826,46 @@ export function PDFReader({
     [isGuest, saver],
   );
 
-  // Keyboard shortcuts
+  const markPriorChaptersCompleted = useCallback(() => {
+    if (!outline || outline.length === 0) return;
+    const flat = flattenTocNodes(outline);
+    const curPg = pageRef.current;
+    const priorIds = flat
+      .filter((n) => typeof n.page === "number" && n.page < curPg)
+      .map((n) => n.id);
+    if (priorIds.length === 0) return;
+    setStudiedChapters((prev) => {
+      const next = Array.from(new Set([...prev, ...priorIds]));
+      if (!isGuest) saver.save({ studied_chapters: next });
+      return next;
+    });
+    setSavedToast(`Marked ${priorIds.length} prior sections completed`);
+    setTimeout(() => setSavedToast(null), 1800);
+  }, [outline, isGuest, saver]);
+
+  const toggleCurrentChapterCompleted = useCallback(() => {
+    if (!outline || outline.length === 0) return;
+    const flat = flattenTocNodes(outline).filter(
+      (n) => typeof n.page === "number",
+    );
+    const curPg = pageRef.current;
+    let currentNode: TocNode | null = null;
+    for (const n of flat) {
+      if ((n.page ?? Infinity) <= curPg) currentNode = n;
+    }
+    if (currentNode) toggleStudiedChapter(currentNode.id);
+  }, [outline, toggleStudiedChapter]);
+
+  // Open specific Study Dock tab cleanly
+  const openDockTab = useCallback((tab: DockTab) => {
+    setDockOpen((prevOpen) => {
+      if (prevOpen && dockTab === tab) return false;
+      return true;
+    });
+    setDockTab(tab);
+  }, [dockTab]);
+
+  // Full Chapter Reader Studio Keyboard Shortcuts
   useEffect(() => {
     if (compact) return;
     function handleKey(e: KeyboardEvent) {
@@ -692,15 +876,45 @@ export function PDFReader({
       ) {
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setDockOpen((v) => !v);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setShowSearch(true);
+        setDockOpen(true);
+        setDockTab("search");
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
         e.preventDefault();
         toggleBookmark();
         return;
+      }
+      if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        jumpBack();
+        return;
+      }
+      if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        jumpForward();
+        return;
+      }
+      if (e.key === "?") {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && showMarkupBar) {
+        const k = e.key.toLowerCase();
+        if (k === "v") { setActiveTool("read"); return; }
+        if (k === "h") { setActiveTool("highlight"); return; }
+        if (k === "u") { setActiveTool("underline"); return; }
+        if (k === "p") { setActiveTool("ink"); return; }
+        if (k === "t") { setActiveTool("text"); return; }
+        if (k === "e") { setActiveTool("eraser"); return; }
       }
       if (e.key === "ArrowLeft" || e.key === "PageUp") {
         e.preventDefault();
@@ -722,9 +936,9 @@ export function PDFReader({
     }
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [compact, go, jumpTo, numPages, toggleBookmark]);
+  }, [compact, go, jumpTo, jumpBack, jumpForward, numPages, toggleBookmark, showMarkupBar]);
 
-  // Two-finger pinch-to-zoom on touch screens
+  // Two-finger pinch-to-zoom on touch devices
   function onTouchStart(e: React.TouchEvent) {
     if (e.touches.length === 2) {
       const dx = e.touches[0].clientX - e.touches[1].clientX;
@@ -753,7 +967,6 @@ export function PDFReader({
     if (e.touches.length < 2) pinchStartRef.current = null;
   }
 
-  // Fullscreen toggle
   const toggleFullscreen = useCallback(async () => {
     try {
       if (!document.fullscreenElement) {
@@ -772,7 +985,7 @@ export function PDFReader({
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
 
-  // Highlights & Ink Helpers (grouped per page for continuous scroll!)
+  // Highlights & Ink Helpers
   const highlightsByPage = useMemo(() => {
     const map = new Map<number, Note[]>();
     for (const n of notes) {
@@ -846,7 +1059,37 @@ export function PDFReader({
     [userId, bookId, chapterMap, isGuest],
   );
 
-  // Selection watcher across ANY rendered PDF page
+  async function saveInlineQuickNote(e: React.FormEvent) {
+    e.preventDefault();
+    if (isGuest || !quickNoteDraft.trim() || savingQuickNote) return;
+    setSavingQuickNote(true);
+    try {
+      const curPg = pageRef.current;
+      const ch = chapterForPageIndex(chapterMap, curPg);
+      await createNote(userId, bookId, {
+        type: quickNoteType,
+        quote: "",
+        body: quickNoteDraft.trim(),
+        done: quickNoteType === "action" || quickNoteType === "exercise" ? false : null,
+        anchor: {
+          ...emptyAnchor("pdf"),
+          chapter_index: ch.index,
+          chapter_title: ch.title,
+          page: curPg,
+        },
+      });
+      setQuickNoteDraft("");
+      setSavedToast(`Saved ${quickNoteType} for Page ${curPg}`);
+      setTimeout(() => setSavedToast(null), 1800);
+    } catch {
+      setSavedToast("Couldn’t save note — try again");
+      setTimeout(() => setSavedToast(null), 2000);
+    } finally {
+      setSavingQuickNote(false);
+    }
+  }
+
+  // Selection watcher
   useEffect(() => {
     function handleSelection() {
       const sel = window.getSelection();
@@ -872,7 +1115,7 @@ export function PDFReader({
         setSelection(null);
         return;
       }
-      const selPage = Number(pageHost.dataset.pageNum) || page;
+      const selPage = Number(pageHost.dataset.pageNum) || pageRef.current;
       const range = sel.getRangeAt(0);
       const rects = normalizeSelectionRects(range, pageEl.getBoundingClientRect());
       setSelection({
@@ -884,7 +1127,7 @@ export function PDFReader({
     }
     document.addEventListener("selectionchange", handleSelection);
     return () => document.removeEventListener("selectionchange", handleSelection);
-  }, [page]);
+  }, []);
 
   const handleMouseUpAutoMarkup = () => {
     if (
@@ -941,12 +1184,7 @@ export function PDFReader({
     onPlayFromPage(pg, snippet);
   }
 
-  // Clicking an existing highlight opens a small non-blocking action pill
-  function handleHighlightClick(
-    pg: number,
-    note: Note,
-    e: React.MouseEvent,
-  ) {
+  function handleHighlightClick(pg: number, note: Note, e: React.MouseEvent) {
     e.stopPropagation();
     setHighlightPopover({ x: e.clientX, y: e.clientY, page: pg, note });
   }
@@ -962,7 +1200,7 @@ export function PDFReader({
     setTimeout(() => setSavedToast(null), 1800);
   }
 
-  // Freehand Pen Ink & On-Page Callout per page
+  // Pen Ink & Callouts
   function getNormCoords(
     svgEl: SVGSVGElement,
     clientX: number,
@@ -1003,9 +1241,7 @@ export function PDFReader({
         }
         return true;
       });
-      if (remaining.length !== items.length) {
-        persistInkPage(pg, remaining);
-      }
+      if (remaining.length !== items.length) persistInkPage(pg, remaining);
     }
   }
 
@@ -1029,15 +1265,17 @@ export function PDFReader({
       liveStroke.points.length >= 2
     ) {
       const existing = inkAnnotations[String(pg)] ?? [];
-      const newItem: StudioPageAnnotation = {
-        id: `ink_${Date.now().toString(36)}`,
-        type: "ink",
-        color: activeColor,
-        points: liveStroke.points,
-        width: 2.6,
-        created_at_ms: Date.now(),
-      };
-      persistInkPage(pg, [...existing, newItem]);
+      persistInkPage(pg, [
+        ...existing,
+        {
+          id: `ink_${Date.now().toString(36)}`,
+          type: "ink",
+          color: activeColor,
+          points: liveStroke.points,
+          width: 2.6,
+          created_at_ms: Date.now(),
+        },
+      ]);
     }
     setLiveStroke(null);
   }
@@ -1090,7 +1328,7 @@ export function PDFReader({
 
   function commitPageInput() {
     const n = Number(pageInput);
-    if (Number.isFinite(n) && n >= 1) jumpTo(n);
+    if (Number.isFinite(n) && n >= 1) jumpTo(n, { recordHistory: true });
     else setPageInput(String(page));
   }
 
@@ -1099,7 +1337,7 @@ export function PDFReader({
   const swatchHexFor = (name: SwatchName) =>
     STUDIO_SWATCHES.find((s) => s.name === name)?.hex ?? "#E8C766";
 
-  // Virtualized page window in scroll mode: active +/- 2..3 pages + spoken page
+  // Virtualized page window in scroll mode
   const renderedPagesSet = useMemo(() => {
     const s = new Set<number>();
     if (!numPages) return s;
@@ -1110,11 +1348,11 @@ export function PDFReader({
     const low = Math.max(1, page - 2);
     const high = Math.min(numPages, page + 3);
     for (let p = low; p <= high; p++) s.add(p);
-    if (currentReadingPage && currentReadingPage >= 1 && currentReadingPage <= numPages) {
-      s.add(currentReadingPage);
+    if (activeSpokenPage && activeSpokenPage >= 1 && activeSpokenPage <= numPages) {
+      s.add(activeSpokenPage);
     }
     return s;
-  }, [numPages, page, viewMode, currentReadingPage]);
+  }, [numPages, page, viewMode, activeSpokenPage]);
 
   const pageNumbers = useMemo(() => {
     if (!numPages) return [page];
@@ -1142,7 +1380,7 @@ export function PDFReader({
           : undefined
       }
     >
-      {/* Persistent, Always-Reachable Document Toolbar (NEVER vanishes!) */}
+      {/* Persistent Document Toolbar (NEVER vanishes!) */}
       <div
         className={
           "z-20 border-b ml-hairline bg-surface/95 px-3 py-2 backdrop-blur-md " +
@@ -1153,19 +1391,53 @@ export function PDFReader({
               : "sticky top-14")
         }
       >
-        <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-2">
-          {/* Left: Contents, Page Jumper, Bookmark, Find */}
+        <div className="mx-auto flex max-w-[1520px] flex-wrap items-center justify-between gap-2">
+          {/* Left: Docked Study Sidebar Toggle, Jump History, Page Input, Bookmark, Notes, Find */}
           <div className="flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setShowToc(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-medium text-ink-700 hover:bg-parchment-100 hover:text-ink-900"
-              title="Table of Contents, Chapter Mastery & Bookmarks"
-            >
-              <List size={14} />
-              {!compact && <span className="hidden sm:inline">Contents</span>}
-            </button>
+            {!compact && (
+              <button
+                type="button"
+                onClick={() => openDockTab("toc")}
+                className={
+                  "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors " +
+                  (dockOpen && dockTab === "toc"
+                    ? "border-transparent bg-oxblood-600 text-white"
+                    : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100 hover:text-ink-900")
+                }
+                title="Toggle Side-by-Side Study Contents (Ctrl+B)"
+              >
+                <PanelLeft size={14} />
+                <span className="hidden sm:inline">Contents</span>
+              </button>
+            )}
 
+            {/* Jump History Back / Forward (Chapter Reader Studio Alt+← / Alt+→) */}
+            {!compact && (
+              <div className="hidden items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5 md:flex">
+                <button
+                  type="button"
+                  onClick={jumpBack}
+                  disabled={historyBack.length === 0}
+                  className="rounded-lg p-1 text-ink-700 hover:bg-surface disabled:opacity-30"
+                  title="Jump Back (Alt+←)"
+                  aria-label="Jump Back"
+                >
+                  <HistoryBackIcon size={13} />
+                </button>
+                <button
+                  type="button"
+                  onClick={jumpForward}
+                  disabled={historyFwd.length === 0}
+                  className="rounded-lg p-1 text-ink-700 hover:bg-surface disabled:opacity-30"
+                  title="Jump Forward (Alt+→)"
+                  aria-label="Jump Forward"
+                >
+                  <HistoryFwdIcon size={13} />
+                </button>
+              </div>
+            )}
+
+            {/* Page Navigation */}
             <div className="flex items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5">
               <button
                 type="button"
@@ -1224,15 +1496,41 @@ export function PDFReader({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => setShowSearch(true)}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100"
-              title="Find inside book (Ctrl+F)"
-              aria-label="Find inside book"
-            >
-              <Search size={14} />
-            </button>
+            {!compact && !isGuest && (
+              <button
+                type="button"
+                onClick={() => openDockTab("notes")}
+                className={
+                  "inline-flex h-8 items-center gap-1 rounded-xl border px-2 text-xs font-medium transition-colors " +
+                  (dockOpen && dockTab === "notes"
+                    ? "border-transparent bg-oxblood-600 text-white"
+                    : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                }
+                title="Inline Page Notes, Highlights & Bookmarks"
+              >
+                <NotebookPen size={13} />
+                {notes.length > 0 && (
+                  <span className="font-mono text-[0.65rem]">{notes.length}</span>
+                )}
+              </button>
+            )}
+
+            {!compact && (
+              <button
+                type="button"
+                onClick={() => openDockTab("search")}
+                className={
+                  "inline-flex h-8 w-8 items-center justify-center rounded-xl border transition-colors " +
+                  (dockOpen && dockTab === "search"
+                    ? "border-transparent bg-oxblood-600 text-white"
+                    : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                }
+                title="Find inside book (Ctrl+F)"
+                aria-label="Find inside book"
+              >
+                <Search size={14} />
+              </button>
+            )}
 
             {onVoiceTogglePlay && (
               <div className="ml-1 inline-flex items-center gap-0.5 rounded-full border border-oxblood-600/30 bg-parchment-50 px-1 py-0.5">
@@ -1272,9 +1570,8 @@ export function PDFReader({
             )}
           </div>
 
-          {/* Right: Scroll vs Single Toggle, Markup, Zoom, Fullscreen */}
+          {/* Right: Scroll/Page Mode, Markup, Zoom Dropdown, Shortcuts, Fullscreen */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {/* View Mode Toggle: Continuous Scroll (default) vs Single Page */}
             <div
               className="inline-flex items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5 text-xs"
               role="group"
@@ -1289,7 +1586,7 @@ export function PDFReader({
                     ? "bg-surface text-ink-900 shadow-sm"
                     : "text-ink-500 hover:text-ink-800")
                 }
-                title="Smooth continuous vertical scroll (Chapter Reader default)"
+                title="Smooth continuous vertical scroll"
               >
                 <ScrollText size={13} />
                 {!compact && <span className="hidden md:inline">Scroll</span>}
@@ -1332,7 +1629,7 @@ export function PDFReader({
               </button>
             )}
 
-            {/* Zoom Cluster */}
+            {/* Zoom Cluster with Preset Selector (matching Chapter Reader Studio) */}
             <div className="flex items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5">
               <button
                 type="button"
@@ -1346,14 +1643,30 @@ export function PDFReader({
               >
                 <ZoomOut size={14} />
               </button>
-              <button
-                type="button"
-                onClick={() => setScale(1)}
-                title="Reset zoom to Fit Width"
-                className="px-1.5 font-mono text-[0.7rem] font-medium text-ink-700 hover:text-ink-900"
+              <select
+                aria-label="Zoom level"
+                value={
+                  ZOOM_PRESETS.some((z) => Math.abs(z - scale) < 0.02)
+                    ? String(
+                        ZOOM_PRESETS.find((z) => Math.abs(z - scale) < 0.02),
+                      )
+                    : "custom"
+                }
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (Number.isFinite(v)) setScale(v);
+                }}
+                className="bg-transparent px-1 font-mono text-[0.7rem] font-semibold text-ink-800 focus:outline-none"
               >
-                {Math.round(scale * 100)}%
-              </button>
+                {!ZOOM_PRESETS.some((z) => Math.abs(z - scale) < 0.02) && (
+                  <option value="custom">{Math.round(scale * 100)}%</option>
+                )}
+                {ZOOM_PRESETS.map((z) => (
+                  <option key={z} value={String(z)}>
+                    {z === 1.0 ? "Fit 100%" : `${Math.round(z * 100)}%`}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 onClick={() =>
@@ -1371,6 +1684,18 @@ export function PDFReader({
             {!compact && (
               <button
                 type="button"
+                onClick={() => setShortcutsOpen(true)}
+                className="hidden h-8 w-8 items-center justify-center rounded-xl border ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100 md:inline-flex"
+                aria-label="Keyboard shortcuts"
+                title="Keyboard Shortcuts (?)"
+              >
+                <Keyboard size={14} />
+              </button>
+            )}
+
+            {!compact && (
+              <button
+                type="button"
                 onClick={toggleFullscreen}
                 className="hidden h-8 w-8 items-center justify-center rounded-xl border ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100 sm:inline-flex"
                 aria-label="Toggle fullscreen"
@@ -1382,18 +1707,18 @@ export function PDFReader({
           </div>
         </div>
 
-        {/* Sleek Collapsible Chapter Reader Studio Markup Strip */}
+        {/* Collapsible Markup Strip */}
         {showMarkupBar && !isGuest && (
-          <div className="mx-auto mt-2 flex max-w-[1200px] flex-wrap items-center justify-between gap-2 rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5">
+          <div className="mx-auto mt-2 flex max-w-[1520px] flex-wrap items-center justify-between gap-2 rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5">
             <div className="flex flex-wrap items-center gap-1">
               {(
                 [
-                  { id: "read", label: "Read", icon: MousePointer },
-                  { id: "highlight", label: "Highlight", icon: Highlighter },
-                  { id: "underline", label: "Underline", icon: UnderlineIcon },
-                  { id: "ink", label: "Pen", icon: Pencil },
-                  { id: "text", label: "Callout", icon: Type },
-                  { id: "eraser", label: "Erase", icon: Eraser },
+                  { id: "read", label: "Read (V)", icon: MousePointer },
+                  { id: "highlight", label: "Highlight (H)", icon: Highlighter },
+                  { id: "underline", label: "Underline (U)", icon: UnderlineIcon },
+                  { id: "ink", label: "Pen (P)", icon: Pencil },
+                  { id: "text", label: "Callout (T)", icon: Type },
+                  { id: "eraser", label: "Erase (E)", icon: Eraser },
                 ] as const
               ).map((tool) => {
                 const Icon = tool.icon;
@@ -1464,7 +1789,7 @@ export function PDFReader({
         )}
       </div>
 
-      {/* Slim top reading progress bar */}
+      {/* Slim reading progress bar */}
       {numPages && (
         <div className="h-[2px] w-full bg-parchment-200">
           <div
@@ -1476,255 +1801,542 @@ export function PDFReader({
         </div>
       )}
 
-      {/* Calm Recessed Reading Stage (Continuous Scroll OR Single Page) */}
-      <div
-        ref={stageRef}
-        className="relative min-h-[calc(100vh-180px)] w-full overflow-x-auto bg-parchment-100/75 px-3 py-6 sm:px-6"
-        style={{ touchAction: activeTool === "ink" ? "none" : "auto" }}
-      >
-        {/* Single-Page Mode Subtle Margin Arrows */}
-        {viewMode === "single" && numPages && !compact && (
-          <>
-            <button
-              type="button"
-              onClick={() => go(-1)}
-              disabled={page <= 1}
-              aria-label="Previous page"
-              className="fixed left-4 top-1/2 z-10 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border ml-hairline bg-surface/90 text-ink-700 shadow-paper transition-all hover:scale-105 hover:bg-surface hover:text-ink-900 disabled:pointer-events-none disabled:opacity-0 xl:flex"
-            >
-              <ChevronLeft size={20} />
-            </button>
-            <button
-              type="button"
-              onClick={() => go(1)}
-              disabled={page >= numPages}
-              aria-label="Next page"
-              className="fixed right-4 top-1/2 z-10 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border ml-hairline bg-surface/90 text-ink-700 shadow-paper transition-all hover:scale-105 hover:bg-surface hover:text-ink-900 disabled:pointer-events-none disabled:opacity-0 xl:flex"
-            >
-              <ChevronRight size={20} />
-            </button>
-          </>
-        )}
-
-        <div className="mx-auto flex flex-col items-center">
-          <Document
-            file={url}
-            onLoadSuccess={(info) => {
-              void handleLoadSuccess(
-                info as unknown as Parameters<typeof handleLoadSuccess>[0],
-              );
-            }}
-            onLoadError={(err) => {
-              const msg = err instanceof Error ? err.message : String(err);
-              console.error("[pdf] load error", err);
-              setLoadError(msg);
-            }}
-            loading={
-              <div className="flex flex-col items-center gap-3 py-24 text-ink-500">
-                <Loader2 size={24} className="animate-spin text-oxblood-600" />
-                <p className="text-xs font-medium">Opening document…</p>
-              </div>
-            }
-            error={
-              <div className="ml-card mx-auto my-12 max-w-md p-6 text-center">
-                <p className="text-base font-semibold text-oxblood-700">
-                  Could not load this PDF
-                </p>
-                <p className="mt-2 text-xs text-ink-600">
-                  {loadError ?? "Network or file error while fetching the document."}
-                </p>
-              </div>
-            }
-            className="flex flex-col items-center gap-5"
+      {/* =====================================================================
+          TRUE CHAPTER READER STUDIO SIDE-BY-SIDE FLEX WORKSPACE
+          ZERO BLUR! ZERO DIMMING BACKDROP! SIDEBAR SITS BESIDE THE SHARP BOOK!
+          ===================================================================== */}
+      <div className="relative flex w-full items-start">
+        {/* Docked Left Study Sidebar (Contents · Notes & Bookmarks · Find) */}
+        {!compact && dockOpen && (
+          <aside
+            aria-label="Study Sidebar"
+            className="fixed bottom-[106px] left-0 top-[104px] z-30 flex w-[310px] max-w-[88vw] shrink-0 flex-col border-r ml-hairline bg-surface shadow-paper-lg lg:sticky lg:top-[104px] lg:z-10 lg:h-[calc(100vh-212px)] lg:shadow-none"
           >
-            {pageNumbers.map((pg) => {
-              const shouldRender = renderedPagesSet.has(pg);
-              const pgHighlights = highlightsByPage.get(pg) ?? [];
-              const pgInk = inkAnnotations[String(pg)] ?? [];
-              const isSpokenPage =
-                voicePlaying && currentReadingPage === pg && studioVoiceBbox;
-
-              return (
-                <div
-                  key={pg}
-                  data-page-num={pg}
-                  ref={(el) => {
-                    if (el) pageSlotRefs.current.set(pg, el);
-                    else pageSlotRefs.current.delete(pg);
-                  }}
-                  onDoubleClick={(e) => handlePageDoubleClick(pg, e)}
-                  className="relative scroll-mt-32 overflow-hidden rounded-lg bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.05)] ring-1 ring-ink-900/5"
-                  style={{
-                    width: renderWidth,
-                    minHeight: shouldRender ? undefined : placeholderHeight,
-                  }}
-                >
-                  {shouldRender ? (
-                    <>
-                      <Page
-                        pageNumber={pg}
-                        width={renderWidth}
-                        renderTextLayer
-                        renderAnnotationLayer
-                      />
-
-                      {/* Studio Neural Voice Active Sentence Guide */}
-                      {isSpokenPage && studioVoiceBbox && (
-                        <div
-                          className="pointer-events-none absolute rounded-sm border-l-[3px] border-oxblood-600 bg-oxblood-600/10 transition-all duration-200"
-                          style={{
-                            left: `${Math.max(0, studioVoiceBbox[0] * 100 - 1)}%`,
-                            top: `${Math.max(0, studioVoiceBbox[1] * 100 - 0.35)}%`,
-                            width: `${Math.min(100, (studioVoiceBbox[2] - studioVoiceBbox[0]) * 100 + 2)}%`,
-                            height: `${Math.max(1.8, (studioVoiceBbox[3] - studioVoiceBbox[1]) * 100 + 0.7)}%`,
-                          }}
-                        />
-                      )}
-
-                      {/* Saved Highlights & Underlines */}
-                      {pgHighlights.length > 0 && (
-                        <div className="pointer-events-none absolute inset-0">
-                          {pgHighlights.map((n) =>
-                            (n.anchor.rects ?? []).map((r, i) => (
-                              <span
-                                key={`${n.id}-${i}`}
-                                onClick={(e) => handleHighlightClick(pg, n, e)}
-                                className="pointer-events-auto absolute cursor-pointer"
-                                style={
-                                  n.underline
-                                    ? {
-                                        left: `${r.x * 100}%`,
-                                        top: `${(r.y + r.h) * 100 - 0.3}%`,
-                                        width: `${r.w * 100}%`,
-                                        height: "3px",
-                                        backgroundColor: n.color ?? "#E8C766",
-                                        opacity: 0.92,
-                                      }
-                                    : {
-                                        left: `${r.x * 100}%`,
-                                        top: `${r.y * 100}%`,
-                                        width: `${r.w * 100}%`,
-                                        height: `${r.h * 100}%`,
-                                        backgroundColor: n.color ?? "#E8C766",
-                                        opacity: 0.36,
-                                        mixBlendMode: "multiply",
-                                      }
-                                }
-                              />
-                            )),
-                          )}
-                        </div>
-                      )}
-
-                      {/* Freehand Pen Ink & Eraser SVG Layer */}
-                      {(pgInk.length > 0 ||
-                        liveStroke?.page === pg ||
-                        activeTool === "ink" ||
-                        activeTool === "text" ||
-                        activeTool === "eraser") && (
-                        <svg
-                          viewBox="0 0 1000 1000"
-                          preserveAspectRatio="none"
-                          onPointerDown={(e) => handleOverlayPointerDown(pg, e)}
-                          onPointerMove={(e) => handleOverlayPointerMove(pg, e)}
-                          onPointerUp={() => handleOverlayPointerUp(pg)}
-                          className={
-                            "absolute inset-0 h-full w-full " +
-                            (activeTool === "ink" ||
-                            activeTool === "text" ||
-                            activeTool === "eraser"
-                              ? "pointer-events-auto cursor-crosshair"
-                              : "pointer-events-none")
-                          }
-                        >
-                          {pgInk.map((it) => {
-                            if (
-                              it.type === "ink" &&
-                              it.points &&
-                              it.points.length >= 2
-                            ) {
-                              return (
-                                <polyline
-                                  key={it.id}
-                                  points={it.points
-                                    .map(([px, py]) => `${px * 1000},${py * 1000}`)
-                                    .join(" ")}
-                                  fill="none"
-                                  stroke={swatchHexFor(it.color)}
-                                  strokeWidth={(it.width ?? 2.5) * 1.4}
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                  opacity={0.85}
-                                />
-                              );
-                            }
-                            return null;
-                          })}
-                          {liveStroke?.page === pg &&
-                            liveStroke.points.length >= 2 && (
-                              <polyline
-                                points={liveStroke.points
-                                  .map(([px, py]) => `${px * 1000},${py * 1000}`)
-                                  .join(" ")}
-                                fill="none"
-                                stroke={swatchHexFor(activeColor)}
-                                strokeWidth={3.5}
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                                opacity={0.9}
-                              />
-                            )}
-                        </svg>
-                      )}
-
-                      {/* Direct On-Page Callout Notes */}
-                      {pgInk
-                        .filter((it) => it.type === "text" && it.text)
-                        .map((it) => (
-                          <div
-                            key={it.id}
-                            style={{
-                              left: `${(it.x ?? 0.1) * 100}%`,
-                              top: `${(it.y ?? 0.1) * 100}%`,
-                              borderColor: swatchHexFor(it.color),
-                            }}
-                            className="absolute z-10 max-w-[200px] rounded-md border-l-4 bg-[#FFFBEB] px-2.5 py-1.5 text-[11px] leading-snug text-[#1A1410] shadow-md"
-                          >
-                            {it.text}
-                          </div>
-                        ))}
-                    </>
-                  ) : (
-                    <div
-                      className="flex items-center justify-center text-xs text-ink-400"
-                      style={{ height: placeholderHeight }}
-                    >
-                      Page {pg}
-                    </div>
-                  )}
-
-                  {/* Subtle Page Folio Badge */}
-                  {viewMode === "scroll" && (
-                    <span className="pointer-events-none absolute bottom-2 right-2.5 rounded-full bg-ink-900/55 px-2 py-0.5 font-mono text-[0.62rem] text-white backdrop-blur-sm">
-                      {pg}
+            {/* Sidebar Header + 3 Crisp Tabs */}
+            <div className="border-b ml-hairline px-3.5 py-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-bold text-ink-900">Study Dock</span>
+                  {isSmartToc && dockTab === "toc" && (
+                    <span className="rounded-full bg-oxblood-50 px-2 py-0.5 text-[0.62rem] font-semibold text-oxblood-700">
+                      Smart TOC
                     </span>
                   )}
                 </div>
-              );
-            })}
-          </Document>
+                <button
+                  type="button"
+                  onClick={() => setDockOpen(false)}
+                  className="rounded-lg p-1 text-ink-500 hover:bg-parchment-100 hover:text-ink-900"
+                  title="Collapse Study Dock (Ctrl+B)"
+                  aria-label="Close Study Dock"
+                >
+                  <XIcon size={15} />
+                </button>
+              </div>
+
+              <div className="mt-2.5 grid grid-cols-3 gap-1 rounded-xl bg-parchment-100 p-1 text-[0.72rem]">
+                <button
+                  type="button"
+                  onClick={() => setDockTab("toc")}
+                  className={
+                    "rounded-lg py-1 font-semibold transition-colors " +
+                    (dockTab === "toc"
+                      ? "bg-surface text-ink-900 shadow-sm"
+                      : "text-ink-600 hover:text-ink-900")
+                  }
+                >
+                  Contents
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDockTab("notes")}
+                  className={
+                    "rounded-lg py-1 font-semibold transition-colors " +
+                    (dockTab === "notes"
+                      ? "bg-surface text-ink-900 shadow-sm"
+                      : "text-ink-600 hover:text-ink-900")
+                  }
+                >
+                  Notes ({notes.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDockTab("search")}
+                  className={
+                    "rounded-lg py-1 font-semibold transition-colors " +
+                    (dockTab === "search"
+                      ? "bg-surface text-ink-900 shadow-sm"
+                      : "text-ink-600 hover:text-ink-900")
+                  }
+                >
+                  Find
+                </button>
+              </div>
+            </div>
+
+            {/* TAB 1: Contents & Chapter Mastery */}
+            {dockTab === "toc" && (
+              <TocDockPanel
+                outline={outline}
+                scanning={scanningSmartToc}
+                studiedChapters={studiedChapters}
+                onToggleStudied={toggleStudiedChapter}
+                onMarkPrior={markPriorChaptersCompleted}
+                onToggleCurrent={toggleCurrentChapterCompleted}
+                currentPage={page}
+                onJump={(p) => jumpTo(p, { recordHistory: true })}
+              />
+            )}
+
+            {/* TAB 2: Inline Page Notes, Bookmarks & Saved Highlights */}
+            {dockTab === "notes" && (
+              <div className="flex flex-1 flex-col overflow-hidden">
+                {!isGuest && (
+                  <form
+                    onSubmit={saveInlineQuickNote}
+                    className="border-b ml-hairline bg-parchment-50/70 p-3"
+                  >
+                    <div className="mb-1.5 flex items-center justify-between">
+                      <span className="text-[0.7rem] font-semibold text-oxblood-700">
+                        Quick Note · Page {page}
+                      </span>
+                      <select
+                        aria-label="Note category"
+                        value={quickNoteType}
+                        onChange={(e) =>
+                          setQuickNoteType(e.target.value as NoteType)
+                        }
+                        className="rounded-lg border ml-hairline bg-surface px-1.5 py-0.5 text-[0.68rem] font-medium text-ink-700"
+                      >
+                        <option value="reflection">Reflection</option>
+                        <option value="insight">Insight</option>
+                        <option value="action">Action Item</option>
+                        <option value="question">Question</option>
+                      </select>
+                    </div>
+                    <textarea
+                      rows={3}
+                      value={quickNoteDraft}
+                      onChange={(e) => setQuickNoteDraft(e.target.value)}
+                      placeholder="Jot key takeaways or actions for this page…"
+                      className="w-full rounded-xl border ml-hairline bg-surface px-2.5 py-2 text-xs text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600 focus:outline-none"
+                    />
+                    <div className="mt-2 flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={toggleBookmark}
+                        className="text-[0.7rem] font-medium text-ink-600 hover:text-oxblood-700"
+                      >
+                        {isPageBookmarked ? "★ Bookmarked" : "☆ Bookmark p." + page}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingQuickNote || !quickNoteDraft.trim()}
+                        className="rounded-lg bg-oxblood-600 px-3 py-1 text-xs font-semibold text-white hover:bg-oxblood-700 disabled:opacity-40"
+                      >
+                        {savingQuickNote ? "Saving…" : "Save Note"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                <div className="flex-1 space-y-3 overflow-y-auto p-3">
+                  {bookmarks.length > 0 && (
+                    <div>
+                      <p className="mb-1.5 text-[0.68rem] font-semibold uppercase tracking-[0.1em] text-ink-500">
+                        Bookmarks ({bookmarks.length})
+                      </p>
+                      <div className="space-y-1">
+                        {bookmarks.map((bm) => (
+                          <button
+                            key={bm.page}
+                            type="button"
+                            onClick={() => jumpTo(bm.page, { recordHistory: true })}
+                            className="flex w-full items-center justify-between rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-left text-xs text-ink-800 hover:bg-parchment-100"
+                          >
+                            <span className="truncate font-medium">
+                              ★ {bm.title}
+                            </span>
+                            <span className="ml-2 shrink-0 font-mono text-[0.68rem] font-semibold text-oxblood-700">
+                              p.{bm.page}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <p className="mb-1.5 text-[0.68rem] font-semibold uppercase tracking-[0.1em] text-ink-500">
+                      Highlights & Notes ({notes.length})
+                    </p>
+                    {notes.length === 0 ? (
+                      <p className="py-4 text-center text-xs text-ink-500">
+                        Select any passage on a page to highlight or save a note.
+                      </p>
+                    ) : (
+                      <div className="space-y-2">
+                        {notes.slice(0, 60).map((n) => (
+                          <button
+                            key={n.id}
+                            type="button"
+                            onClick={() =>
+                              n.anchor.page &&
+                              jumpTo(n.anchor.page, { recordHistory: true })
+                            }
+                            className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-2.5 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
+                          >
+                            <div className="flex items-center justify-between text-[0.65rem] font-semibold uppercase text-oxblood-700">
+                              <span>{n.type}</span>
+                              {n.anchor.page && <span>p.{n.anchor.page}</span>}
+                            </div>
+                            {n.quote && (
+                              <p className="mt-1 line-clamp-2 border-l-2 border-gold-400 pl-2 font-serif text-xs italic text-ink-700">
+                                “{n.quote}”
+                              </p>
+                            )}
+                            {n.body && (
+                              <p className="mt-1 line-clamp-3 text-xs text-ink-800">
+                                {n.body}
+                              </p>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* TAB 3: Full-Book Search */}
+            {dockTab === "search" && (
+              <div className="flex flex-1 flex-col overflow-hidden">
+                <form
+                  onSubmit={runBookSearch}
+                  className="border-b ml-hairline p-3"
+                >
+                  <div className="flex gap-1.5">
+                    <input
+                      autoFocus
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search words, quotes, concepts…"
+                      className="min-w-0 flex-1 rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5 text-xs text-ink-900 focus:border-oxblood-600 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={searching}
+                      className="rounded-xl bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
+                    >
+                      {searching ? "…" : "Find"}
+                    </button>
+                  </div>
+                </form>
+                <div className="flex-1 space-y-2 overflow-y-auto p-3">
+                  {searchResults.length === 0 ? (
+                    <p className="py-8 text-center text-xs text-ink-500">
+                      {searching
+                        ? "Scanning every page…"
+                        : "Enter any phrase to search across the entire book."}
+                    </p>
+                  ) : (
+                    searchResults.map((hit, idx) => (
+                      <button
+                        key={`${hit.page}-${idx}`}
+                        type="button"
+                        onClick={() => jumpTo(hit.page, { recordHistory: true })}
+                        className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-2.5 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
+                      >
+                        <div className="flex items-center justify-between text-[0.68rem] font-semibold text-oxblood-700">
+                          <span className="truncate">{hit.chapter}</span>
+                          <span>
+                            p.{hit.page} ({hit.count})
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs leading-snug text-ink-700">
+                          {hit.snippet}
+                        </p>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
+
+        {/* Calm Recessed Reading Stage — ALWAYS CRISP & UNBLURRED BESIDE THE STUDY DOCK! */}
+        <div
+          ref={stageRef}
+          className="relative min-h-[calc(100vh-180px)] min-w-0 flex-1 overflow-x-auto bg-parchment-100/75 px-3 py-6 sm:px-6"
+          style={{ touchAction: activeTool === "ink" ? "none" : "auto" }}
+        >
+          {/* Single-Page Mode Subtle Margin Arrows */}
+          {viewMode === "single" && numPages && !compact && (
+            <>
+              <button
+                type="button"
+                onClick={() => go(-1)}
+                disabled={page <= 1}
+                aria-label="Previous page"
+                className="fixed left-4 top-1/2 z-10 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border ml-hairline bg-surface/90 text-ink-700 shadow-paper transition-all hover:scale-105 hover:bg-surface hover:text-ink-900 disabled:pointer-events-none disabled:opacity-0 xl:flex"
+                style={{ left: dockOpen ? "328px" : "16px" }}
+              >
+                <ChevronLeft size={20} />
+              </button>
+              <button
+                type="button"
+                onClick={() => go(1)}
+                disabled={page >= numPages}
+                aria-label="Next page"
+                className="fixed right-4 top-1/2 z-10 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border ml-hairline bg-surface/90 text-ink-700 shadow-paper transition-all hover:scale-105 hover:bg-surface hover:text-ink-900 disabled:pointer-events-none disabled:opacity-0 xl:flex"
+              >
+                <ChevronRight size={20} />
+              </button>
+            </>
+          )}
+
+          <div className="mx-auto flex flex-col items-center">
+            <Document
+              file={url}
+              onLoadSuccess={(info) => {
+                void handleLoadSuccess(
+                  info as unknown as Parameters<typeof handleLoadSuccess>[0],
+                );
+              }}
+              onLoadError={(err) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                console.error("[pdf] load error", err);
+                setLoadError(msg);
+              }}
+              loading={
+                <div className="flex flex-col items-center gap-3 py-24 text-ink-500">
+                  <Loader2 size={24} className="animate-spin text-oxblood-600" />
+                  <p className="text-xs font-medium">Opening document…</p>
+                </div>
+              }
+              error={
+                <div className="ml-card mx-auto my-12 max-w-md p-6 text-center">
+                  <p className="text-base font-semibold text-oxblood-700">
+                    Could not load this PDF
+                  </p>
+                  <p className="mt-2 text-xs text-ink-600">
+                    {loadError ?? "Network or file error while fetching the document."}
+                  </p>
+                </div>
+              }
+              className="flex flex-col items-center gap-5"
+            >
+              {pageNumbers.map((pg) => {
+                const shouldRender = renderedPagesSet.has(pg);
+                const pgHighlights = highlightsByPage.get(pg) ?? [];
+                const pgInk = inkAnnotations[String(pg)] ?? [];
+                const isSpokenPage = voicePlaying && activeSpokenPage === pg;
+
+                return (
+                  <div
+                    key={pg}
+                    data-page-num={pg}
+                    ref={(el) => {
+                      if (el) pageSlotRefs.current.set(pg, el);
+                      else pageSlotRefs.current.delete(pg);
+                    }}
+                    onDoubleClick={(e) => handlePageDoubleClick(pg, e)}
+                    className="relative scroll-mt-32 overflow-hidden rounded-lg bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.05)] ring-1 ring-ink-900/5"
+                    style={{
+                      width: renderWidth,
+                      minHeight: shouldRender ? undefined : placeholderHeight,
+                    }}
+                  >
+                    {shouldRender ? (
+                      <>
+                        <Page
+                          pageNumber={pg}
+                          width={renderWidth}
+                          renderTextLayer
+                          renderAnnotationLayer
+                        />
+
+                        {/* =====================================================
+                            CHAPTER READER STUDIO EXACT WORD-BY-WORD KARAOKE LAYER
+                            Soft blue per-line .studio-sent-band + glowing amber .studio-word-pill!
+                            ===================================================== */}
+                        {isSpokenPage &&
+                          ((studioLineRects && studioLineRects.length > 0) ||
+                            studioWordRect) && (
+                            <div className="pointer-events-none absolute inset-0 z-[4]">
+                              {(studioLineRects ?? []).map((ln, idx) => (
+                                <div
+                                  key={`sent-${idx}`}
+                                  className="studio-sent-band"
+                                  style={{
+                                    left: `${Math.max(0, ln[0] * 100 - 0.35)}%`,
+                                    top: `${Math.max(0, ln[1] * 100 - 0.15)}%`,
+                                    width: `${Math.min(100, (ln[2] - ln[0]) * 100 + 0.7)}%`,
+                                    height: `${Math.max(1.2, (ln[3] - ln[1]) * 100 + 0.3)}%`,
+                                  }}
+                                />
+                              ))}
+                              {studioWordRect && (
+                                <div
+                                  className="studio-word-pill"
+                                  style={{
+                                    left: `${Math.max(0, studioWordRect[0] * 100 - 0.2)}%`,
+                                    top: `${Math.max(0, studioWordRect[1] * 100 - 0.12)}%`,
+                                    width: `${Math.max(1.2, (studioWordRect[2] - studioWordRect[0]) * 100 + 0.4)}%`,
+                                    height: `${Math.max(1.2, (studioWordRect[3] - studioWordRect[1]) * 100 + 0.24)}%`,
+                                  }}
+                                />
+                              )}
+                            </div>
+                          )}
+
+                        {/* Saved Highlights & Underlines */}
+                        {pgHighlights.length > 0 && (
+                          <div className="pointer-events-none absolute inset-0 z-[5]">
+                            {pgHighlights.map((n) =>
+                              (n.anchor.rects ?? []).map((r, i) => (
+                                <span
+                                  key={`${n.id}-${i}`}
+                                  onClick={(e) => handleHighlightClick(pg, n, e)}
+                                  className="pointer-events-auto absolute cursor-pointer"
+                                  style={
+                                    n.underline
+                                      ? {
+                                          left: `${r.x * 100}%`,
+                                          top: `${(r.y + r.h) * 100 - 0.3}%`,
+                                          width: `${r.w * 100}%`,
+                                          height: "3px",
+                                          backgroundColor: n.color ?? "#E8C766",
+                                          opacity: 0.92,
+                                        }
+                                      : {
+                                          left: `${r.x * 100}%`,
+                                          top: `${r.y * 100}%`,
+                                          width: `${r.w * 100}%`,
+                                          height: `${r.h * 100}%`,
+                                          backgroundColor: n.color ?? "#E8C766",
+                                          opacity: 0.36,
+                                          mixBlendMode: "multiply",
+                                        }
+                                  }
+                                />
+                              )),
+                            )}
+                          </div>
+                        )}
+
+                        {/* Pen Ink & Eraser SVG Layer */}
+                        {(pgInk.length > 0 ||
+                          liveStroke?.page === pg ||
+                          activeTool === "ink" ||
+                          activeTool === "text" ||
+                          activeTool === "eraser") && (
+                          <svg
+                            viewBox="0 0 1000 1000"
+                            preserveAspectRatio="none"
+                            onPointerDown={(e) => handleOverlayPointerDown(pg, e)}
+                            onPointerMove={(e) => handleOverlayPointerMove(pg, e)}
+                            onPointerUp={() => handleOverlayPointerUp(pg)}
+                            className={
+                              "absolute inset-0 z-[6] h-full w-full " +
+                              (activeTool === "ink" ||
+                              activeTool === "text" ||
+                              activeTool === "eraser"
+                                ? "pointer-events-auto cursor-crosshair"
+                                : "pointer-events-none")
+                            }
+                          >
+                            {pgInk.map((it) => {
+                              if (
+                                it.type === "ink" &&
+                                it.points &&
+                                it.points.length >= 2
+                              ) {
+                                return (
+                                  <polyline
+                                    key={it.id}
+                                    points={it.points
+                                      .map(([px, py]) => `${px * 1000},${py * 1000}`)
+                                      .join(" ")}
+                                    fill="none"
+                                    stroke={swatchHexFor(it.color)}
+                                    strokeWidth={(it.width ?? 2.5) * 1.4}
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    opacity={0.85}
+                                  />
+                                );
+                              }
+                              return null;
+                            })}
+                            {liveStroke?.page === pg &&
+                              liveStroke.points.length >= 2 && (
+                                <polyline
+                                  points={liveStroke.points
+                                    .map(([px, py]) => `${px * 1000},${py * 1000}`)
+                                    .join(" ")}
+                                  fill="none"
+                                  stroke={swatchHexFor(activeColor)}
+                                  strokeWidth={3.5}
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  opacity={0.9}
+                                />
+                              )}
+                          </svg>
+                        )}
+
+                        {/* Direct On-Page Callout Notes */}
+                        {pgInk
+                          .filter((it) => it.type === "text" && it.text)
+                          .map((it) => (
+                            <div
+                              key={it.id}
+                              style={{
+                                left: `${(it.x ?? 0.1) * 100}%`,
+                                top: `${(it.y ?? 0.1) * 100}%`,
+                                borderColor: swatchHexFor(it.color),
+                              }}
+                              className="absolute z-10 max-w-[200px] rounded-md border-l-4 bg-[#FFFBEB] px-2.5 py-1.5 text-[11px] leading-snug text-[#1A1410] shadow-md"
+                            >
+                              {it.text}
+                            </div>
+                          ))}
+                      </>
+                    ) : (
+                      <div
+                        className="flex items-center justify-center text-xs text-ink-400"
+                        style={{ height: placeholderHeight }}
+                      >
+                        Page {pg}
+                      </div>
+                    )}
+
+                    {viewMode === "scroll" && (
+                      <span className="pointer-events-none absolute bottom-2 right-2.5 rounded-full bg-ink-900/55 px-2 py-0.5 font-mono text-[0.62rem] text-white">
+                        {pg}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </Document>
+          </div>
         </div>
       </div>
 
-      {/* Floating Selection Action Pill (Highlight, Underline, Note, Action, Read Aloud, Ask) */}
+      {/* Floating Text Selection Action Pill (Highlight, Underline, Note, Action, Copy, Read, Ask) */}
       {selection && !isGuest && (
         <div
           className="fixed z-40"
           style={{
             top: Math.max(66, selection.rect.top - 52),
             left: Math.min(
-              (typeof window !== "undefined" ? window.innerWidth : 380) - 340,
-              Math.max(8, selection.rect.left + selection.rect.width / 2 - 165),
+              (typeof window !== "undefined" ? window.innerWidth : 380) - 380,
+              Math.max(8, selection.rect.left + selection.rect.width / 2 - 185),
             ),
           }}
           onMouseDown={(e) => e.preventDefault()}
@@ -1763,6 +2375,20 @@ export function PDFReader({
               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium text-forest-700 hover:bg-forest-50"
             >
               Action
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(selection.text);
+                clearSelection();
+                setSavedToast("Copied text");
+                setTimeout(() => setSavedToast(null), 1400);
+              }}
+              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium text-ink-700 hover:bg-parchment-100"
+              title="Copy selected text"
+            >
+              <Copy size={11} />
+              Copy
             </button>
             {onPlayFromPage && (
               <button
@@ -1859,7 +2485,7 @@ export function PDFReader({
       {/* Direct On-Page Callout Modal */}
       {textCalloutPrompt && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4"
           onClick={() => setTextCalloutPrompt(null)}
         >
           <form
@@ -1916,101 +2542,54 @@ export function PDFReader({
         </div>
       )}
 
-      {/* Contents, Smart Auto-TOC, Chapter Mastery & Bookmarks Sidebar */}
-      {showToc && (
-        <>
+      {/* Keyboard Shortcuts Reference Modal (?) */}
+      {shortcutsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-900/35 p-4"
+          onClick={() => setShortcutsOpen(false)}
+        >
           <div
-            className="fixed inset-0 z-40 bg-ink-900/35 backdrop-blur-[1px]"
-            onClick={() => setShowToc(false)}
-          />
-          <TocSidebar
-            outline={outline}
-            scanning={scanningSmartToc}
-            isSmartToc={isSmartToc}
-            studiedChapters={studiedChapters}
-            onToggleStudied={toggleStudiedChapter}
-            bookmarks={bookmarks}
-            currentPage={page}
-            onJump={(p) => {
-              jumpTo(p);
-              setShowToc(false);
-            }}
-            onClose={() => setShowToc(false)}
-          />
-        </>
-      )}
-
-      {/* Full-Book Search Drawer */}
-      {showSearch && (
-        <>
-          <div
-            className="fixed inset-0 z-40 bg-ink-900/35 backdrop-blur-[1px]"
-            onClick={() => setShowSearch(false)}
-          />
-          <aside className="fixed inset-y-0 right-0 z-50 flex w-80 max-w-[90vw] flex-col border-l ml-hairline bg-surface shadow-paper-lg">
-            <header className="flex items-center justify-between border-b ml-hairline px-4 py-3.5">
-              <p className="text-sm font-semibold text-ink-900">Find in Book</p>
+            onClick={(e) => e.stopPropagation()}
+            className="ml-card w-full max-w-lg p-5"
+          >
+            <div className="flex items-center justify-between border-b ml-hairline pb-3">
+              <h2 className="text-base font-bold text-ink-900">
+                Reader Keyboard Shortcuts
+              </h2>
               <button
                 type="button"
-                onClick={() => setShowSearch(false)}
+                onClick={() => setShortcutsOpen(false)}
                 className="rounded-lg p-1 text-ink-500 hover:bg-parchment-100"
-                aria-label="Close search"
               >
                 <XIcon size={15} />
               </button>
-            </header>
-            <form onSubmit={runBookSearch} className="border-b ml-hairline p-3">
-              <div className="flex gap-1.5">
-                <input
-                  autoFocus
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search words, quotes, concepts…"
-                  className="min-w-0 flex-1 rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5 text-xs text-ink-900 focus:border-oxblood-600 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={searching}
-                  className="rounded-xl bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
-                >
-                  {searching ? "…" : "Find"}
-                </button>
-              </div>
-            </form>
-            <div className="flex-1 space-y-2 overflow-y-auto p-3">
-              {searchResults.length === 0 ? (
-                <p className="py-8 text-center text-xs text-ink-500">
-                  {searching
-                    ? "Scanning book pages…"
-                    : "Enter any phrase to search across all pages."}
-                </p>
-              ) : (
-                searchResults.map((hit, idx) => (
-                  <button
-                    key={`${hit.page}-${idx}`}
-                    type="button"
-                    onClick={() => {
-                      jumpTo(hit.page);
-                      setShowSearch(false);
-                    }}
-                    className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-3 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
-                  >
-                    <div className="flex items-center justify-between text-[0.7rem] font-semibold text-oxblood-700">
-                      <span className="truncate">{hit.chapter}</span>
-                      <span>
-                        p.{hit.page} ({hit.count})
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs leading-snug text-ink-700">
-                      {hit.snippet}
-                    </p>
-                  </button>
-                ))
-              )}
             </div>
-          </aside>
-        </>
+            <div className="mt-4 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+              {[
+                ["Play / Pause Voice", "Space"],
+                ["Prev / Next Sentence", "[ / ]"],
+                ["Toggle Follow Speech", "F"],
+                ["Toggle Study Dock", "Ctrl + B"],
+                ["Find in Book", "Ctrl + F"],
+                ["Bookmark Current Page", "Ctrl + D"],
+                ["Jump History Back/Fwd", "Alt + ← / →"],
+                ["Toggle Split View", "Ctrl + \\"],
+                ["Zoom In / Out", "Ctrl + + / -"],
+                ["Markup Tools (when open)", "V · H · U · P · T · E"],
+              ].map(([label, keys]) => (
+                <div
+                  key={label}
+                  className="flex items-center justify-between rounded-xl border ml-hairline bg-parchment-50 px-3 py-2"
+                >
+                  <span className="text-ink-700">{label}</span>
+                  <kbd className="rounded-md border ml-hairline bg-surface px-1.5 py-0.5 font-mono text-[0.68rem] font-semibold text-ink-900">
+                    {keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -2042,7 +2621,7 @@ function QuickNoteSheet({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-ink-900/35 backdrop-blur-sm sm:items-center sm:p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-ink-900/35 sm:items-center sm:p-4"
       onClick={onCancel}
     >
       <div
@@ -2141,7 +2720,7 @@ function QuickNoteSheet({
 }
 
 // ----------------------------------------------------------------------------
-// Outline Resolution & Contents / Mastery / Bookmarks Sidebar
+// Outline Resolution & Docked Contents Panel (with ✓ Prior / ✓ Current Mastery)
 // ----------------------------------------------------------------------------
 
 async function resolveOutline(
@@ -2175,28 +2754,25 @@ async function resolveOutline(
   return out;
 }
 
-function TocSidebar({
+function TocDockPanel({
   outline,
   scanning,
-  isSmartToc,
   studiedChapters,
   onToggleStudied,
-  bookmarks,
+  onMarkPrior,
+  onToggleCurrent,
   currentPage,
   onJump,
-  onClose,
 }: {
   outline: TocNode[] | null;
   scanning: boolean;
-  isSmartToc: boolean;
   studiedChapters: string[];
   onToggleStudied: (id: string) => void;
-  bookmarks: StudioBookmark[];
+  onMarkPrior: () => void;
+  onToggleCurrent: () => void;
   currentPage: number;
   onJump: (page: number) => void;
-  onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"toc" | "bookmarks">("toc");
   const [filter, setFilter] = useState("");
 
   const totalTop = outline?.length ?? 0;
@@ -2218,137 +2794,81 @@ function TocSidebar({
   }, [outline, filter]);
 
   return (
-    <aside className="fixed inset-y-0 left-0 z-50 flex w-80 max-w-[90vw] flex-col border-r ml-hairline bg-surface shadow-paper-lg">
-      <header className="border-b ml-hairline px-4 py-3.5">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <p className="text-sm font-semibold text-ink-900">Study Contents</p>
-            {isSmartToc && (
-              <span className="rounded-full bg-oxblood-50 px-2 py-0.5 text-[0.65rem] font-semibold text-oxblood-700">
-                Smart Outline
-              </span>
-            )}
+    <div className="flex flex-1 flex-col overflow-hidden">
+      {totalTop > 0 && (
+        <div className="border-b ml-hairline px-3.5 py-2.5">
+          <div className="flex items-center justify-between text-[0.7rem] text-ink-500">
+            <span>
+              {completedTop} of {totalTop} mastered
+            </span>
+            <span className="font-semibold text-forest-700">{masteryPct}%</span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg p-1 text-ink-500 hover:bg-parchment-100"
-            aria-label="Close contents"
-          >
-            <XIcon size={15} />
-          </button>
-        </div>
-
-        {totalTop > 0 && (
-          <div className="mt-2.5">
-            <div className="flex items-center justify-between text-[0.7rem] text-ink-500">
-              <span>
-                {completedTop} of {totalTop} sections mastered
-              </span>
-              <span className="font-semibold text-forest-700">{masteryPct}%</span>
-            </div>
-            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-200">
-              <div
-                className="h-full bg-forest-600 transition-all"
-                style={{ width: `${masteryPct}%` }}
-              />
-            </div>
+          <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-200">
+            <div
+              className="h-full bg-forest-600 transition-all"
+              style={{ width: `${masteryPct}%` }}
+            />
           </div>
-        )}
-
-        <div className="mt-3 grid grid-cols-2 gap-1 rounded-xl bg-parchment-100 p-1 text-xs">
-          <button
-            type="button"
-            onClick={() => setTab("toc")}
-            className={
-              "rounded-lg py-1.5 font-medium transition-colors " +
-              (tab === "toc"
-                ? "bg-surface text-ink-900 shadow-sm"
-                : "text-ink-600 hover:text-ink-900")
-            }
-          >
-            Chapters ({totalTop})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("bookmarks")}
-            className={
-              "rounded-lg py-1.5 font-medium transition-colors " +
-              (tab === "bookmarks"
-                ? "bg-surface text-ink-900 shadow-sm"
-                : "text-ink-600 hover:text-ink-900")
-            }
-          >
-            Bookmarks ({bookmarks.length})
-          </button>
-        </div>
-      </header>
-
-      {tab === "toc" ? (
-        <>
-          {totalTop > 4 && (
-            <div className="border-b ml-hairline px-3 py-2">
-              <input
-                type="search"
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-                placeholder="Filter chapters or topics…"
-                className="w-full rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5 text-xs text-ink-900 focus:border-oxblood-600 focus:outline-none"
-              />
-            </div>
-          )}
-          <div className="flex-1 overflow-y-auto px-2 py-2.5">
-            {scanning ? (
-              <div className="flex flex-col items-center gap-2 py-10 text-xs text-ink-500">
-                <Loader2 size={18} className="animate-spin text-oxblood-600" />
-                Scanning chapter headings…
-              </div>
-            ) : !filteredOutline || filteredOutline.length === 0 ? (
-              <p className="px-3 py-8 text-center text-xs text-ink-500">
-                No chapters detected in this PDF. Use Bookmarks or Page Jump.
-              </p>
-            ) : (
-              <ul className="space-y-0.5">
-                {filteredOutline.map((node) => (
-                  <TocEntry
-                    key={node.id}
-                    node={node}
-                    depth={0}
-                    currentPage={currentPage}
-                    studiedChapters={studiedChapters}
-                    onToggleStudied={onToggleStudied}
-                    onJump={onJump}
-                  />
-                ))}
-              </ul>
-            )}
+          <div className="mt-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onMarkPrior}
+              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border ml-hairline bg-parchment-50 py-1 text-[0.68rem] font-medium text-ink-700 hover:bg-parchment-100"
+              title="Mark all sections before your current page as completed"
+            >
+              <CheckCheck size={11} /> ✓ Prior
+            </button>
+            <button
+              type="button"
+              onClick={onToggleCurrent}
+              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border ml-hairline bg-parchment-50 py-1 text-[0.68rem] font-medium text-ink-700 hover:bg-parchment-100"
+              title="Toggle completed status for current section"
+            >
+              <Check size={11} /> ✓ Current
+            </button>
           </div>
-        </>
-      ) : (
-        <div className="flex-1 space-y-1.5 overflow-y-auto p-3">
-          {bookmarks.length === 0 ? (
-            <p className="py-8 text-center text-xs text-ink-500">
-              No bookmarked pages yet. Tap the bookmark icon or press Ctrl+D on
-              any page.
-            </p>
-          ) : (
-            bookmarks.map((bm) => (
-              <button
-                key={bm.page}
-                type="button"
-                onClick={() => onJump(bm.page)}
-                className="flex w-full items-center justify-between rounded-xl border ml-hairline bg-parchment-50 px-3 py-2.5 text-left text-xs text-ink-800 hover:bg-parchment-100"
-              >
-                <span className="truncate font-medium">{bm.title}</span>
-                <span className="ml-2 shrink-0 font-mono text-[0.7rem] font-semibold text-oxblood-700">
-                  p.{bm.page}
-                </span>
-              </button>
-            ))
-          )}
         </div>
       )}
-    </aside>
+
+      {totalTop > 4 && (
+        <div className="border-b ml-hairline px-3 py-2">
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter chapters or topics…"
+            className="w-full rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5 text-xs text-ink-900 focus:border-oxblood-600 focus:outline-none"
+          />
+        </div>
+      )}
+
+      <div className="flex-1 overflow-y-auto px-2 py-2">
+        {scanning ? (
+          <div className="flex flex-col items-center gap-2 py-10 text-xs text-ink-500">
+            <Loader2 size={18} className="animate-spin text-oxblood-600" />
+            Scanning chapter headings…
+          </div>
+        ) : !filteredOutline || filteredOutline.length === 0 ? (
+          <p className="px-3 py-8 text-center text-xs text-ink-500">
+            No chapters detected in this PDF. Use Bookmarks or Page Jump.
+          </p>
+        ) : (
+          <ul className="space-y-0.5">
+            {filteredOutline.map((node) => (
+              <TocEntry
+                key={node.id}
+                node={node}
+                depth={0}
+                currentPage={currentPage}
+                studiedChapters={studiedChapters}
+                onToggleStudied={onToggleStudied}
+                onJump={onJump}
+              />
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -2389,7 +2909,7 @@ function TocEntry({
           "group flex items-center gap-1.5 rounded-xl px-2 py-1.5 transition-colors " +
           (isCurrent ? "bg-oxblood-50" : "hover:bg-parchment-100")
         }
-        style={{ paddingLeft: `${0.45 + depth * 0.75}rem` }}
+        style={{ paddingLeft: `${0.4 + depth * 0.7}rem` }}
       >
         {hasChildren ? (
           <button
@@ -2401,7 +2921,7 @@ function TocEntry({
             {open ? <ChevronDown size={12} /> : <ChevronRightSmall size={12} />}
           </button>
         ) : (
-          <span className="w-3.5 shrink-0" />
+          <span className="w-3 shrink-0" />
         )}
 
         <input

@@ -505,8 +505,15 @@ function ReadContent() {
               onPdfDocReady={audio.registerPdfDoc}
               onRegisterLocate={audio.registerLocateHandler}
               currentReadingPage={audio.narratingPage}
-              currentReadingParagraph={audio.narratingParagraph}
+              spokenPage={audio.studioState?.page ?? audio.narratingPage}
+              spokenSentenceIndex={audio.studioState?.sentenceIndex ?? null}
+              studioLineRects={audio.studioState?.lineRects ?? []}
+              studioWordRect={audio.studioState?.wordRect ?? null}
               studioVoiceBbox={audio.studioState?.bbox ?? null}
+              followSpeech={audio.studioState?.followSpeech ?? true}
+              userDetachedFollow={audio.userDetachedFollow}
+              onUserDetachFollow={audio.setUserDetachedFollow}
+              currentReadingParagraph={audio.narratingParagraph}
               voicePlaying={audio.playing}
               onPlayFromPage={hasVoice ? audio.playFromPage : undefined}
               onAskBookPassage={(txt) => {

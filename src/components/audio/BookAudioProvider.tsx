@@ -67,7 +67,11 @@ interface BookAudioValue {
   playFromPage: (page: number, snippet?: string) => void;
   setExternalPage: (page: number | null) => void;
   registerPdfDoc: (doc: PdfJsDocLike | null) => void;
-  registerLocateHandler: (fn: ((page: number) => void) | null) => void;
+  registerLocateHandler: (
+    fn: ((page: number, relY?: number) => void) | null,
+  ) => void;
+  userDetachedFollow: boolean;
+  setUserDetachedFollow: (v: boolean) => void;
   expanded: boolean;
   setExpanded: (v: boolean) => void;
   currentSeed: () => NoteSeed;
@@ -88,6 +92,8 @@ const inert: BookAudioValue = {
   setExternalPage: () => {},
   registerPdfDoc: () => {},
   registerLocateHandler: () => {},
+  userDetachedFollow: false,
+  setUserDetachedFollow: () => {},
   expanded: false,
   setExpanded: () => {},
   currentSeed: () => ({ type: "reflection" }),
@@ -130,6 +136,7 @@ export function BookAudioProvider({
   );
   const [page, setPage] = useState<number | null>(null);
   const [externalPage, setExternalPageState] = useState<number | null>(null);
+  const [userDetachedFollow, setUserDetachedFollow] = useState(false);
   const [sleepPopoverOpen, setSleepPopoverOpen] = useState(false);
   const [customSleepMin, setCustomSleepMin] = useState("");
   const [studioReady, setStudioReady] = useState(false);
@@ -145,7 +152,9 @@ export function BookAudioProvider({
     },
     [],
   );
-  const locateHandlerRef = useRef<((page: number) => void) | null>(null);
+  const locateHandlerRef = useRef<((page: number, relY?: number) => void) | null>(
+    null,
+  );
 
   useEffect(() => {
     if (!bookId) return;
@@ -220,6 +229,7 @@ export function BookAudioProvider({
   }, []);
 
   const toggle = useCallback(() => {
+    setUserDetachedFollow(false);
     if (activeEngine === "studio") {
       void studioRef.current?.togglePlay();
     } else {
@@ -241,6 +251,7 @@ export function BookAudioProvider({
 
   const stepParagraph = useCallback(
     (d: 1 | -1) => {
+      setUserDetachedFollow(false);
       if (activeEngine === "studio") {
         studioRef.current?.stepSentence(d);
       } else {
@@ -252,6 +263,7 @@ export function BookAudioProvider({
 
   const playFromPage = useCallback(
     (p: number, snippet?: string) => {
+      setUserDetachedFollow(false);
       if (activeEngine === "studio") {
         void studioRef.current?.playFromPage(p, snippet);
       } else {
@@ -271,7 +283,7 @@ export function BookAudioProvider({
   }, []);
 
   const registerLocateHandler = useCallback(
-    (fn: ((page: number) => void) | null) => {
+    (fn: ((page: number, relY?: number) => void) | null) => {
       locateHandlerRef.current = fn;
     },
     [],
@@ -356,6 +368,8 @@ export function BookAudioProvider({
       setExternalPage,
       registerPdfDoc,
       registerLocateHandler,
+      userDetachedFollow,
+      setUserDetachedFollow,
       expanded: sleepPopoverOpen,
       setExpanded: setSleepPopoverOpen,
       currentSeed,
@@ -375,6 +389,7 @@ export function BookAudioProvider({
       setExternalPage,
       registerPdfDoc,
       registerLocateHandler,
+      userDetachedFollow,
       sleepPopoverOpen,
       currentSeed,
     ],
@@ -382,12 +397,13 @@ export function BookAudioProvider({
 
   const canMount = Boolean(book && firebaseUser && resume && hasVoice);
   const chap = book ? chapterForPage(book.epub_chapter_map, page) : null;
-  const userScrolledAway =
+  const showLocateSpeech =
     playing &&
     activeEngine === "studio" &&
-    externalPage != null &&
     studioState?.page != null &&
-    externalPage !== studioState.page;
+    (!studioState.followSpeech ||
+      userDetachedFollow ||
+      (externalPage != null && externalPage !== studioState.page));
 
   return (
     <Ctx.Provider value={value}>
@@ -540,12 +556,18 @@ export function BookAudioProvider({
                         : studioState.sentenceText}
                     </p>
 
-                    {userScrolledAway && (
+                    {showLocateSpeech && (
                       <button
                         type="button"
                         onClick={() => {
+                          setUserDetachedFollow(false);
+                          studioRef.current?.setFollowSpeech(true);
                           if (studioState.page) {
-                            locateHandlerRef.current?.(studioState.page);
+                            const relY =
+                              studioState.wordRect?.[1] ??
+                              studioState.lineRects[0]?.[1] ??
+                              studioState.bbox?.[1];
+                            locateHandlerRef.current?.(studioState.page, relY);
                           }
                         }}
                         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-oxblood-600 px-2.5 py-0.5 text-[0.7rem] font-semibold text-white hover:bg-oxblood-700"
@@ -666,20 +688,40 @@ export function BookAudioProvider({
                     ))}
                   </select>
 
-                  {/* Follow Speech Toggle */}
+                  {/* Follow Speech Toggle — vivid Sapphire when active, immediately re-attaches & centers speech */}
                   <button
                     type="button"
-                    onClick={() =>
-                      studioRef.current?.setFollowSpeech(!studioState.followSpeech)
-                    }
-                    title="Auto-scroll page to follow speech (F)"
+                    onClick={() => {
+                      const next =
+                        userDetachedFollow ? true : !studioState.followSpeech;
+                      studioRef.current?.setFollowSpeech(next);
+                      if (next) {
+                        setUserDetachedFollow(false);
+                        if (studioState.page) {
+                          const relY =
+                            studioState.wordRect?.[1] ??
+                            studioState.lineRects[0]?.[1] ??
+                            studioState.bbox?.[1];
+                          locateHandlerRef.current?.(studioState.page, relY);
+                        }
+                      }
+                    }}
+                    title="Auto-scroll page to keep spoken word centered (F)"
                     className={
-                      "hidden h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-medium transition-colors md:inline-flex " +
-                      (studioState.followSpeech
-                        ? "border-oxblood-600/35 bg-oxblood-50 text-oxblood-700"
+                      "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-colors " +
+                      (studioState.followSpeech && !userDetachedFollow
+                        ? "border-transparent bg-oxblood-600 text-white shadow-sm hover:bg-oxblood-700"
                         : "ml-hairline bg-parchment-50 text-ink-600 hover:bg-parchment-100")
                     }
                   >
+                    <span
+                      className={
+                        "h-1.5 w-1.5 rounded-full " +
+                        (studioState.followSpeech && !userDetachedFollow
+                          ? "bg-white"
+                          : "bg-ink-400")
+                      }
+                    />
                     Follow
                   </button>
 

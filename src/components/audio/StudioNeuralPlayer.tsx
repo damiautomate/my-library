@@ -16,6 +16,7 @@ import {
 import { makeDebouncedSaver } from "@/lib/progress";
 import {
   StudioPdfModel,
+  type NormRect,
   type PdfJsDocLike,
   type StudioSentence,
 } from "@/lib/studio-pdf-model";
@@ -62,7 +63,11 @@ export interface StudioNarrationState {
   wordIndex: number | null;
   sentenceText: string;
   words: string[];
-  bbox: [number, number, number, number] | null;
+  /** Per-line normalized rects of the active sentence (drives Chapter Reader blue .sent-band). */
+  lineRects: NormRect[];
+  /** Exact normalized rect of the active spoken word (drives Chapter Reader amber .word-pill). */
+  wordRect: NormRect | null;
+  bbox: NormRect | null;
   voiceId: string;
   speed: number;
   sleepLabel: string | null;
@@ -303,6 +308,27 @@ export function StudioNeuralPlayer({
         ? activeWordsRef.current
         : (currentSentence?.words ?? []);
 
+    const lineRects = currentSentence?.lineRects ?? [];
+    const wordRects = currentSentence?.wordRects ?? [];
+    let wordRect: NormRect | null = null;
+    if (playing && curWordIdx !== null && wordRects.length > 0) {
+      // Map active word index safely even if cleaned displayWords differed by 1 token
+      const mappedIdx =
+        words.length === wordRects.length
+          ? Math.min(wordRects.length - 1, Math.max(0, curWordIdx))
+          : Math.min(
+              wordRects.length - 1,
+              Math.max(
+                0,
+                Math.round(
+                  (curWordIdx / Math.max(1, words.length - 1)) *
+                    (wordRects.length - 1),
+                ),
+              ),
+            );
+      wordRect = wordRects[mappedIdx] ?? null;
+    }
+
     onStateChange({
       playing,
       loading: loadingClip,
@@ -317,6 +343,8 @@ export function StudioNeuralPlayer({
           ? "Press Play (Space) or double-click any line on the page to listen."
           : "Opening document for Studio Neural voice…"),
       words,
+      lineRects: playing ? lineRects : [],
+      wordRect,
       bbox: playing ? (currentSentence?.bbox ?? null) : null,
       voiceId,
       speed,
@@ -519,6 +547,8 @@ export function StudioNeuralPlayer({
       setCurSentIdx(si);
       curSentIdxRef.current = si;
       setPageSentences(sents);
+      activeStartsRef.current = [];
+      activeWordsRef.current = [];
       setCurWordIdx(0);
 
       const pct = Math.round(((pg - 1) / Math.max(1, m.numPages - 1)) * 100);
