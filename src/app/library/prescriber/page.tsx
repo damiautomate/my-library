@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  ArrowUp,
   BookMarked,
   BookOpen,
   Briefcase,
@@ -18,7 +19,6 @@ import {
   History,
   KeyRound,
   Plus,
-  Send,
   Sparkles,
   Stethoscope,
   Target,
@@ -28,6 +28,11 @@ import {
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
+import {
+  AiChatMessage,
+  AiErrorBanner,
+  AiThinkingRow,
+} from "@/components/ui/AiChatMessage";
 import { Button } from "@/components/ui/Button";
 import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
@@ -155,6 +160,10 @@ function PrescriberWorkspace() {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastAttempt, setLastAttempt] = useState<{
+    text: string;
+    forcePrescribe: boolean;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
 
@@ -261,16 +270,24 @@ function PrescriberWorkspace() {
     if (!content && !forcePrescribe) return;
 
     setError(null);
+    setLastAttempt({ text: content, forcePrescribe });
     setSending(true);
     const mode: "prescriber" | "keeper" = tab === "keeper" ? "keeper" : "prescriber";
 
+    const userText =
+      content ||
+      "I'm ready — please deliver my full structured Book Prescription now based on everything we discussed.";
+    const prevLast = visibleMessages[visibleMessages.length - 1];
+    const baseMessages =
+      prevLast && prevLast.role === "user" && prevLast.content === userText
+        ? visibleMessages.slice(0, -1)
+        : visibleMessages;
+
     const nextMessages: PrescriberMessage[] = [
-      ...visibleMessages,
+      ...baseMessages,
       {
         role: "user",
-        content:
-          content ||
-          "I'm ready — please deliver my full structured Book Prescription now based on everything we discussed.",
+        content: userText,
         created_at_ms: Date.now(),
       },
     ];
@@ -348,6 +365,7 @@ function PrescriberWorkspace() {
         setActiveRxId(newId);
         setDraftMessages([]);
       }
+      setLastAttempt(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1081,67 +1099,70 @@ function PrescriberWorkspace() {
               </div>
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className="mx-auto max-w-3xl space-y-6 pb-4">
               {visibleMessages.map((m, idx) => (
-                <div
+                <AiChatMessage
                   key={idx}
-                  className={
-                    "flex gap-3 " +
-                    (m.role === "user" ? "justify-end" : "justify-start")
+                  role={m.role === "user" ? "user" : "assistant"}
+                  content={m.content}
+                  assistantName={
+                    tab === "keeper" ? "Library Keeper" : "The Book Prescriber"
                   }
-                >
-                  {m.role !== "user" && (
-                    <span className="mt-1 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-oxblood-50 text-oxblood-600">
-                      {tab === "keeper" ? (
-                        <Compass size={14} />
-                      ) : (
-                        <Stethoscope size={14} />
-                      )}
-                    </span>
-                  )}
-                  <div
-                    className={
-                      "max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed " +
-                      (m.role === "user"
-                        ? "bg-oxblood-600 text-white shadow-sm"
-                        : "ml-card text-ink-900")
-                    }
-                  >
-                    <SimpleMarkdown text={m.content} invert={m.role === "user"} />
-                  </div>
-                </div>
+                  assistantIcon={
+                    tab === "keeper" ? (
+                      <Compass size={14} />
+                    ) : (
+                      <Stethoscope size={14} />
+                    )
+                  }
+                />
               ))}
 
               {sending && (
-                <div className="flex items-center gap-3">
-                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-oxblood-50 text-oxblood-600">
-                    <Sparkles size={14} className="animate-pulse" />
-                  </span>
-                  <div className="ml-card px-4 py-2.5 text-xs font-medium text-ink-500">
-                    Reviewing your diagnosis &amp; shelves…
-                  </div>
-                </div>
+                <AiThinkingRow
+                  icon={
+                    tab === "keeper" ? (
+                      <Compass size={14} className="animate-pulse" />
+                    ) : (
+                      <Stethoscope size={14} className="animate-pulse" />
+                    )
+                  }
+                  label={
+                    tab === "keeper"
+                      ? "Reviewing your shelves & 11 Rooms…"
+                      : "Analyzing root cause & prescriptions…"
+                  }
+                />
               )}
 
               {error && (
-                <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600">
-                  {error}
-                </div>
+                <AiErrorBanner
+                  message={error}
+                  onRetry={
+                    lastAttempt
+                      ? () =>
+                          void sendMessage(
+                            lastAttempt.text,
+                            lastAttempt.forcePrescribe,
+                          )
+                      : undefined
+                  }
+                />
               )}
 
               <div ref={chatEndRef} />
             </div>
           )}
 
-          {/* Sleek Floating Composer */}
+          {/* ChatGPT / Claude-Style Pill Composer */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              sendMessage();
+              void sendMessage();
             }}
-            className="ml-card sticky bottom-20 z-20 p-2.5 shadow-paper-lg lg:bottom-6"
+            className="sticky bottom-20 z-20 mx-auto max-w-3xl lg:bottom-5"
           >
-            <div className="flex items-end gap-2">
+            <div className="rounded-3xl border ml-hairline bg-surface/95 px-4 py-2.5 shadow-paper-lg backdrop-blur-md focus-within:border-oxblood-600/45">
               <textarea
                 rows={2}
                 value={input}
@@ -1149,37 +1170,43 @@ function PrescriberWorkspace() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    sendMessage();
+                    void sendMessage();
                   }
                 }}
                 placeholder={
                   tab === "keeper"
-                    ? "Ask about your library (e.g. 'What pairs with Atomic Habits?')…"
-                    : "Describe what you're facing or answer the question above…"
+                    ? "Ask Library Keeper anything about your shelves…"
+                    : "Message The Book Prescriber…"
                 }
-                className="flex-1 resize-none rounded-xl bg-transparent px-3 py-2 text-sm text-ink-900 placeholder:text-ink-400 focus:outline-none"
+                className="w-full resize-none bg-transparent py-1 text-[0.9375rem] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:outline-none"
               />
 
-              <div className="flex items-center gap-1.5 pb-1 pr-1">
-                {visibleMessages.length >= 1 && !activeRx?.items?.length && (
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-ink-400">
+                  Enter to send · Shift+Enter for new line
+                </span>
+                <div className="flex items-center gap-2">
+                  {visibleMessages.length >= 1 && !activeRx?.items?.length && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void sendMessage("", true)}
+                      className="inline-flex items-center gap-1 rounded-full border border-oxblood-600/25 bg-oxblood-50 px-3 py-1.5 text-xs font-semibold text-oxblood-700 transition-colors hover:bg-oxblood-100 disabled:opacity-50"
+                      title="Deliver full prescription right now"
+                    >
+                      <Sparkles size={12} />
+                      Prescribe Now
+                    </button>
+                  )}
                   <button
-                    type="button"
-                    disabled={sending}
-                    onClick={() => sendMessage("", true)}
-                    className="rounded-xl bg-oxblood-50 px-3 py-2 text-xs font-semibold text-oxblood-700 transition-colors hover:bg-oxblood-100 disabled:opacity-50"
-                    title="Deliver full prescription right now"
+                    type="submit"
+                    disabled={sending || !input.trim()}
+                    aria-label="Send message"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white shadow-sm transition-colors hover:bg-oxblood-700 disabled:opacity-35"
                   >
-                    Get Rx Now
+                    <ArrowUp size={16} />
                   </button>
-                )}
-                <button
-                  type="submit"
-                  disabled={sending || !input.trim()}
-                  aria-label="Send message"
-                  className="flex h-9 w-9 items-center justify-center rounded-xl bg-oxblood-600 text-white shadow-sm transition-colors hover:bg-oxblood-700 disabled:opacity-40"
-                >
-                  <Send size={15} />
-                </button>
+                </div>
               </div>
             </div>
           </form>
@@ -1337,84 +1364,5 @@ function PrescriberWorkspace() {
         </form>
       </StudioDialog>
     </main>
-  );
-}
-
-function SimpleMarkdown({ text, invert }: { text: string; invert?: boolean }) {
-  const blocks = text.split(/\n{2,}/);
-  return (
-    <div className="space-y-2.5">
-      {blocks.map((block, i) => {
-        const lines = block.split("\n");
-        const isList = lines.every(
-          (l) => /^\s*[-*•]\s+/.test(l) || !l.trim(),
-        );
-        if (isList) {
-          return (
-            <ul key={i} className="list-disc space-y-1 pl-5">
-              {lines
-                .filter((l) => l.trim())
-                .map((l, j) => (
-                  <li key={j}>
-                    <InlineRich
-                      text={l.replace(/^\s*[-*•]\s+/, "")}
-                      invert={invert}
-                    />
-                  </li>
-                ))}
-            </ul>
-          );
-        }
-        if (/^#{1,3}\s+/.test(block)) {
-          return (
-            <p
-              key={i}
-              className={
-                "font-sans text-base font-bold " +
-                (invert ? "text-white" : "text-ink-900")
-              }
-            >
-              <InlineRich
-                text={block.replace(/^#{1,3}\s+/, "")}
-                invert={invert}
-              />
-            </p>
-          );
-        }
-        return (
-          <p key={i} className="whitespace-pre-line">
-            <InlineRich text={block} invert={invert} />
-          </p>
-        );
-      })}
-    </div>
-  );
-}
-
-function InlineRich({ text, invert }: { text: string; invert?: boolean }) {
-  const parts = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
-  return (
-    <>
-      {parts.map((part, idx) => {
-        if (part.startsWith("**") && part.endsWith("**")) {
-          return (
-            <strong
-              key={idx}
-              className={
-                invert
-                  ? "font-semibold text-white"
-                  : "font-semibold text-ink-900"
-              }
-            >
-              {part.slice(2, -2)}
-            </strong>
-          );
-        }
-        if (part.startsWith("*") && part.endsWith("*")) {
-          return <em key={idx}>{part.slice(1, -1)}</em>;
-        }
-        return <span key={idx}>{part}</span>;
-      })}
-    </>
   );
 }

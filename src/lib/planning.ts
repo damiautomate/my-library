@@ -256,21 +256,32 @@ export function generateSprintBlocks(opts: {
     total_pages: number;
   }>;
   startDate: string; // YYYY-MM-DD
-  daysCount: 1 | 2 | 3;
+  daysCount: number;
   hoursPerDay?: number;
 }): { blocks: SprintBlock[]; endDate: string } {
   const books = opts.books.length
     ? opts.books
     : [{ book_id: null, title: "Selected Book", total_pages: 200 }];
-  const days = opts.daysCount;
-  const hours = Math.max(2, Math.min(10, opts.hoursPerDay ?? 4.5));
+  const days = Math.max(1, Math.min(30, Math.round(opts.daysCount || 2)));
+  const hours = Math.max(0.5, Math.min(12, opts.hoursPerDay ?? 4.5));
 
-  // Divide each day into 3 crisp blocks: Morning First Pass, Afternoon Deep Block, Evening Synthesis
-  const slotDefs = [
-    { start: "07:00", ratio: 0.4, label: "Morning Immersion", pass: "first_pass" as const },
-    { start: "13:30", ratio: 0.35, label: "Afternoon Deep Block", pass: "deep_pass" as const },
-    { start: "19:30", ratio: 0.25, label: "Evening Consolidation", pass: "consolidation" as const },
-  ];
+  // Scale blocks per day thoughtfully: 3 immersion blocks for intense sprints (1-3d or >=3h/day),
+  // 2 blocks for medium multi-day sprints, 1 focused block for light multi-week sprints!
+  const slotDefs =
+    days <= 3 || hours >= 3.5
+      ? [
+          { start: "07:00", ratio: 0.4, label: "Morning Immersion", pass: "first_pass" as const },
+          { start: "13:30", ratio: 0.35, label: "Afternoon Deep Block", pass: "deep_pass" as const },
+          { start: "19:30", ratio: 0.25, label: "Evening Consolidation", pass: "consolidation" as const },
+        ]
+      : hours >= 1.75
+        ? [
+            { start: "07:00", ratio: 0.55, label: "Morning Deep Read", pass: "first_pass" as const },
+            { start: "19:30", ratio: 0.45, label: "Evening Synthesis", pass: "consolidation" as const },
+          ]
+        : [
+            { start: "19:30", ratio: 1.0, label: "Daily Sprint Block", pass: "deep_pass" as const },
+          ];
 
   const blocks: SprintBlock[] = [];
   const totalSlots = days * slotDefs.length;

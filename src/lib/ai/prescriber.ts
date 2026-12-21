@@ -1,5 +1,6 @@
 import "server-only";
 import { complete, stripFences } from "./provider";
+import { cleanAiMarkdown, extractReplyFromJsonText } from "./clean-reply";
 import { LIFE_DOMAINS, LIFE_STAGES, ROOMS, type LifeDomain, type Room } from "../taxonomy";
 import type { PrescribedBookItem } from "../types";
 
@@ -217,17 +218,34 @@ Respond strictly as the JSON object specified in the system contract.`;
   const raw = await complete({
     system,
     user: userPrompt,
-    maxTokens: 2400,
+    maxTokens: 4096,
     tier: "smart",
   });
 
   const cleaned = stripFences(raw);
+  let parsed: Partial<PrescriberTurnOutput> | null = null;
   try {
-    const parsed = JSON.parse(cleaned) as Partial<PrescriberTurnOutput>;
+    parsed = JSON.parse(cleaned) as Partial<PrescriberTurnOutput>;
+  } catch {
+    // Attempt extracting outermost JSON object if extra prose surrounded it
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        parsed = JSON.parse(
+          cleaned.slice(firstBrace, lastBrace + 1),
+        ) as Partial<PrescriberTurnOutput>;
+      } catch {
+        parsed = null;
+      }
+    }
+  }
+
+  if (parsed) {
     const reply =
       typeof parsed.reply === "string" && parsed.reply.trim()
-        ? parsed.reply.trim()
-        : raw.trim();
+        ? cleanAiMarkdown(parsed.reply.trim())
+        : cleanAiMarkdown(raw.trim());
 
     if (parsed.ready_to_prescribe && parsed.prescription?.items?.length) {
       const sanitizedItems: PrescribedBookItem[] = parsed.prescription.items.map(
@@ -313,11 +331,14 @@ Respond strictly as the JSON object specified in the system contract.`;
       ready_to_prescribe: false,
       prescription: null,
     };
-  } catch {
-    return {
-      reply: raw.trim(),
-      ready_to_prescribe: false,
-      prescription: null,
-    };
   }
+
+  // Fallback when JSON was truncated mid-stream: cleanly extract & unescape `"reply"`
+  // so raw JSON or ```json fences NEVER appear in the user's chat!
+  const recoveredReply = extractReplyFromJsonText(raw) ?? cleanAiMarkdown(raw);
+  return {
+    reply: recoveredReply,
+    ready_to_prescribe: false,
+    prescription: null,
+  };
 }

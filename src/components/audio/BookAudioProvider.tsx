@@ -13,6 +13,8 @@ import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import {
   AlertCircle,
+  ChevronDown,
+  ChevronUp,
   CloudDownload,
   Crosshair,
   Headphones,
@@ -31,7 +33,7 @@ import { getBook } from "@/lib/books";
 import { getProgress } from "@/lib/progress";
 import { chapterForPage } from "@/lib/chapters";
 import { chapterForPageIndex, emptyAnchor, type NoteSeed } from "@/lib/notes";
-import type { PdfJsDocLike } from "@/lib/studio-pdf-model";
+import type { NormRect, PdfJsDocLike } from "@/lib/studio-pdf-model";
 import { STUDIO_SPEEDS, STUDIO_VOICES } from "@/lib/studio-voices";
 import type { Book } from "@/lib/types";
 import type {
@@ -53,13 +55,53 @@ const StudioNeuralPlayer = dynamic(
   { ssr: false },
 );
 
+/**
+ * High-frequency word/line karaoke state isolated into its own context so
+ * ReadPage and PDFReader's full page list NEVER re-render on every spoken word!
+ */
+export interface BookKaraokeValue {
+  playing: boolean;
+  spokenPage: number | null;
+  sentenceIndex: number | null;
+  wordIndex: number | null;
+  sentenceText: string;
+  words: string[];
+  lineRects: NormRect[];
+  wordRect: NormRect | null;
+  bbox: NormRect | null;
+  followSpeech: boolean;
+}
+
+const inertKaraoke: BookKaraokeValue = {
+  playing: false,
+  spokenPage: null,
+  sentenceIndex: null,
+  wordIndex: null,
+  sentenceText: "",
+  words: [],
+  lineRects: [],
+  wordRect: null,
+  bbox: null,
+  followSpeech: true,
+};
+
+const KaraokeCtx = createContext<BookKaraokeValue>(inertKaraoke);
+
+export function useBookKaraoke(): BookKaraokeValue {
+  return useContext(KaraokeCtx);
+}
+
+/**
+ * Low-frequency stable controls & session context — only changes on play/pause,
+ * page changes, or UI toggles (never on per-word ticks!).
+ */
 interface BookAudioValue {
   hasVoice: boolean;
   ready: boolean;
   playing: boolean;
   narratingPage: number | null;
   narratingParagraph: NarratingParagraph | null;
-  studioState: StudioNarrationState | null;
+  followSpeech: boolean;
   page: number | null;
   toggle: () => void;
   nudge: (seconds: number) => void;
@@ -72,6 +114,8 @@ interface BookAudioValue {
   ) => void;
   userDetachedFollow: boolean;
   setUserDetachedFollow: (v: boolean) => void;
+  dockMinimized: boolean;
+  setDockMinimized: (v: boolean) => void;
   expanded: boolean;
   setExpanded: (v: boolean) => void;
   currentSeed: () => NoteSeed;
@@ -83,7 +127,7 @@ const inert: BookAudioValue = {
   playing: false,
   narratingPage: null,
   narratingParagraph: null,
-  studioState: null,
+  followSpeech: true,
   page: null,
   toggle: () => {},
   nudge: () => {},
@@ -94,6 +138,8 @@ const inert: BookAudioValue = {
   registerLocateHandler: () => {},
   userDetachedFollow: false,
   setUserDetachedFollow: () => {},
+  dockMinimized: false,
+  setDockMinimized: () => {},
   expanded: false,
   setExpanded: () => {},
   currentSeed: () => ({ type: "reflection" }),
@@ -131,12 +177,15 @@ export function BookAudioProvider({
   const [narratingPage, setNarratingPage] = useState<number | null>(null);
   const [narratingParagraph, setNarratingParagraph] =
     useState<NarratingParagraph | null>(null);
+  const [followSpeech, setFollowSpeech] = useState<boolean>(true);
   const [studioState, setStudioState] = useState<StudioNarrationState | null>(
     null,
   );
   const [page, setPage] = useState<number | null>(null);
   const [externalPage, setExternalPageState] = useState<number | null>(null);
   const [userDetachedFollow, setUserDetachedFollow] = useState(false);
+  const [dockMinimized, setDockMinimized] = useState(false);
+  const [showTeleprompter, setShowTeleprompter] = useState(true);
   const [sleepPopoverOpen, setSleepPopoverOpen] = useState(false);
   const [customSleepMin, setCustomSleepMin] = useState("");
   const [studioReady, setStudioReady] = useState(false);
@@ -144,6 +193,8 @@ export function BookAudioProvider({
 
   const legacyRef = useRef<VoiceReaderHandle | null>(null);
   const studioRef = useRef<StudioNeuralHandle | null>(null);
+  const studioStateRef = useRef<StudioNarrationState | null>(null);
+  studioStateRef.current = studioState;
 
   const handleStudioControlsReady = useCallback(
     (h: StudioNeuralHandle | null) => {
@@ -152,9 +203,9 @@ export function BookAudioProvider({
     },
     [],
   );
-  const locateHandlerRef = useRef<((page: number, relY?: number) => void) | null>(
-    null,
-  );
+  const locateHandlerRef = useRef<
+    ((page: number, relY?: number) => void) | null
+  >(null);
 
   useEffect(() => {
     if (!bookId) return;
@@ -164,7 +215,12 @@ export function BookAudioProvider({
       .then((b) => {
         if (!cancelled) {
           setBook(b);
-          if (b && !b.pdf_url && b.voice_segments && b.voice_segments.length > 0) {
+          if (
+            b &&
+            !b.pdf_url &&
+            b.voice_segments &&
+            b.voice_segments.length > 0
+          ) {
             setEngineMode("recorded");
           } else {
             setEngineMode("studio");
@@ -223,9 +279,13 @@ export function BookAudioProvider({
 
   const handleStudioStateChange = useCallback((s: StudioNarrationState) => {
     setStudioState(s);
-    setPlaying(s.playing);
-    setPage(s.page);
-    setNarratingPage(s.playing && s.followSpeech ? s.page : null);
+    setPlaying((prev) => (prev === s.playing ? prev : s.playing));
+    setPage((prev) => (prev === s.page ? prev : s.page));
+    setFollowSpeech((prev) =>
+      prev === s.followSpeech ? prev : s.followSpeech,
+    );
+    const nextNarr = s.playing && s.followSpeech ? s.page : null;
+    setNarratingPage((prev) => (prev === nextNarr ? prev : nextNarr));
   }, []);
 
   const toggle = useCallback(() => {
@@ -289,11 +349,13 @@ export function BookAudioProvider({
     [],
   );
 
+  // Read live studioState from ref so currentSeed identity stays 100% stable!
   const currentSeed = useCallback((): NoteSeed => {
+    const ss = studioStateRef.current;
     const ch = chapterForPageIndex(book?.epub_chapter_map, page ?? undefined);
     const quoteText =
       activeEngine === "studio"
-        ? (studioState?.sentenceText ?? "")
+        ? (ss?.sentenceText ?? "")
         : (narratingParagraph?.text ?? "");
     return {
       type: "reflection",
@@ -305,13 +367,13 @@ export function BookAudioProvider({
         page,
         paragraph_index:
           activeEngine === "studio"
-            ? (studioState?.sentenceIndex ?? null)
+            ? (ss?.sentenceIndex ?? null)
             : (narratingParagraph?.paragraphIndex ?? null),
       },
     };
-  }, [book, page, activeEngine, studioState, narratingParagraph]);
+  }, [book, page, activeEngine, narratingParagraph]);
 
-  // Chapter Reader Studio global keyboard shortcuts on /read:
+  // Global keyboard shortcuts on /read:
   // Space = Play/Pause, [ = Prev Sentence, ] = Next Sentence, F = Toggle Follow
   useEffect(() => {
     if (!isReadRoute || !hasVoice) return;
@@ -336,22 +398,17 @@ export function BookAudioProvider({
         stepParagraph(1);
       } else if (e.key.toLowerCase() === "f" && activeEngine === "studio") {
         e.preventDefault();
-        studioRef.current?.setFollowSpeech(!(studioState?.followSpeech ?? true));
+        const curFollow = studioStateRef.current?.followSpeech ?? true;
+        studioRef.current?.setFollowSpeech(!curFollow);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    isReadRoute,
-    hasVoice,
-    toggle,
-    stepParagraph,
-    activeEngine,
-    studioState?.followSpeech,
-  ]);
+  }, [isReadRoute, hasVoice, toggle, stepParagraph, activeEngine]);
 
   const ready = activeEngine === "studio" ? studioReady : legacyReady;
 
+  // Stable low-frequency context value (never invalidated by word ticks!)
   const value = useMemo<BookAudioValue>(
     () => ({
       hasVoice,
@@ -359,7 +416,7 @@ export function BookAudioProvider({
       playing,
       narratingPage,
       narratingParagraph,
-      studioState,
+      followSpeech,
       page,
       toggle,
       nudge,
@@ -370,6 +427,8 @@ export function BookAudioProvider({
       registerLocateHandler,
       userDetachedFollow,
       setUserDetachedFollow,
+      dockMinimized,
+      setDockMinimized,
       expanded: sleepPopoverOpen,
       setExpanded: setSleepPopoverOpen,
       currentSeed,
@@ -380,7 +439,7 @@ export function BookAudioProvider({
       playing,
       narratingPage,
       narratingParagraph,
-      studioState,
+      followSpeech,
       page,
       toggle,
       nudge,
@@ -390,9 +449,27 @@ export function BookAudioProvider({
       registerPdfDoc,
       registerLocateHandler,
       userDetachedFollow,
+      dockMinimized,
       sleepPopoverOpen,
       currentSeed,
     ],
+  );
+
+  // High-frequency karaoke context value (consumed ONLY by active page overlay & follow controller)
+  const karaokeValue = useMemo<BookKaraokeValue>(
+    () => ({
+      playing,
+      spokenPage: studioState?.page ?? narratingPage ?? null,
+      sentenceIndex: studioState?.sentenceIndex ?? null,
+      wordIndex: studioState?.wordIndex ?? null,
+      sentenceText: studioState?.sentenceText ?? "",
+      words: studioState?.words ?? [],
+      lineRects: studioState?.lineRects ?? [],
+      wordRect: studioState?.wordRect ?? null,
+      bbox: studioState?.bbox ?? null,
+      followSpeech: studioState?.followSpeech ?? followSpeech,
+    }),
+    [playing, studioState, narratingPage, followSpeech],
   );
 
   const canMount = Boolean(book && firebaseUser && resume && hasVoice);
@@ -407,156 +484,316 @@ export function BookAudioProvider({
 
   return (
     <Ctx.Provider value={value}>
-      {children}
+      <KaraokeCtx.Provider value={karaokeValue}>
+        {children}
 
-      {/* Always-mounted headless Studio Neural engine while inside /book/[bookId]/* */}
-      {canMount && hasStudio && (
-        <StudioNeuralPlayer
-          key={`studio-${book!.id}`}
-          book={book!}
-          userId={firebaseUser!.uid}
-          idTokenGetter={idTokenGetter}
-          sharedPdfDoc={sharedPdfDoc}
-          initialPage={resume!.initialPage}
-          initialSentence={resume!.initialSentence}
-          initialVoice={resume!.initialVoice}
-          externalPage={playing ? null : externalPage}
-          chapterMap={book!.epub_chapter_map}
-          onStateChange={handleStudioStateChange}
-          onParagraphSync={setNarratingParagraph}
-          onControlsReady={handleStudioControlsReady}
-        />
-      )}
+        {/* Always-mounted headless Studio Neural engine while inside /book/[bookId]/* */}
+        {canMount && hasStudio && (
+          <StudioNeuralPlayer
+            key={`studio-${book!.id}`}
+            book={book!}
+            userId={firebaseUser!.uid}
+            idTokenGetter={idTokenGetter}
+            sharedPdfDoc={sharedPdfDoc}
+            initialPage={resume!.initialPage}
+            initialSentence={resume!.initialSentence}
+            initialVoice={resume!.initialVoice}
+            externalPage={playing ? null : externalPage}
+            chapterMap={book!.epub_chapter_map}
+            onStateChange={handleStudioStateChange}
+            onParagraphSync={setNarratingParagraph}
+            onControlsReady={handleStudioControlsReady}
+          />
+        )}
 
-      {/* Legacy Pre-Recorded Voice Engine (hidden when using Studio Neural) */}
-      {canMount && hasRecorded && (
-        <div
-          style={{
-            display:
-              isReadRoute && activeEngine === "recorded" && sleepPopoverOpen
-                ? "block"
-                : "none",
-          }}
-          className="fixed inset-x-0 bottom-24 z-40 mx-auto max-w-2xl px-4"
-        >
-          <div className="ml-card p-4 shadow-paper-lg">
-            <VoiceReader
-              key={`rec-${book!.id}`}
-              segments={book!.voice_segments!}
-              userId={firebaseUser!.uid}
-              bookId={book!.id}
-              initialPage={resume!.initialPage}
-              initialSegmentIndex={resume!.initialSegmentIndex}
-              initialSeconds={resume!.initialSeconds}
-              externalPage={playing ? null : externalPage}
-              totalPages={book!.page_count ?? undefined}
-              chapterMap={book!.epub_chapter_map}
-              bookTitle={book!.title}
-              bookAuthors={book!.authors}
-              coverUrl={book!.cover_url}
-              onPageChange={setPage}
-              onNarratingPage={(p) => {
-                if (activeEngine === "recorded") {
-                  setNarratingPage(p);
-                  if (p != null) setPage(p);
-                }
-              }}
-              onNarratingParagraph={(info) => {
-                if (activeEngine === "recorded") {
-                  setNarratingParagraph(info);
-                  if (info) setPage(info.page);
-                }
-              }}
-              onPlayingChange={(pl) => {
-                if (activeEngine === "recorded") setPlaying(pl);
-              }}
-              onControlsReady={(h) => {
-                legacyRef.current = h;
-                setLegacyReady(!!h);
-              }}
-            />
+        {/* Legacy Pre-Recorded Voice Engine (hidden when using Studio Neural) */}
+        {canMount && hasRecorded && (
+          <div
+            style={{
+              display:
+                isReadRoute && activeEngine === "recorded" && sleepPopoverOpen
+                  ? "block"
+                  : "none",
+            }}
+            className="fixed inset-x-0 bottom-20 z-40 mx-auto max-w-2xl px-4"
+          >
+            <div className="ml-card p-4 shadow-paper-lg">
+              <VoiceReader
+                key={`rec-${book!.id}`}
+                segments={book!.voice_segments!}
+                userId={firebaseUser!.uid}
+                bookId={book!.id}
+                initialPage={resume!.initialPage}
+                initialSegmentIndex={resume!.initialSegmentIndex}
+                initialSeconds={resume!.initialSeconds}
+                externalPage={playing ? null : externalPage}
+                totalPages={book!.page_count ?? undefined}
+                chapterMap={book!.epub_chapter_map}
+                bookTitle={book!.title}
+                bookAuthors={book!.authors}
+                coverUrl={book!.cover_url}
+                onPageChange={setPage}
+                onNarratingPage={(p) => {
+                  if (activeEngine === "recorded") {
+                    setNarratingPage(p);
+                    if (p != null) setPage(p);
+                  }
+                }}
+                onNarratingParagraph={(info) => {
+                  if (activeEngine === "recorded") {
+                    setNarratingParagraph(info);
+                    if (info) setPage(info.page);
+                  }
+                }}
+                onPlayingChange={(pl) => {
+                  if (activeEngine === "recorded") setPlaying(pl);
+                }}
+                onControlsReady={(h) => {
+                  legacyRef.current = h;
+                  setLegacyReady(!!h);
+                }}
+              />
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {/* ================================================================
-          FULL CHAPTER-READER-STUDIO VOICE DOCK (Shown on /book/[id]/read)
-          ================================================================ */}
-      {canMount && isReadRoute && (
-        <footer
-          aria-label="Studio Neural Voice Controls"
-          className="fixed inset-x-0 bottom-0 z-40 border-t ml-hairline bg-surface/95 shadow-[0_-6px_28px_rgba(15,23,42,0.08)] backdrop-blur-md"
-        >
-          <div className="mx-auto max-w-[1600px]">
-            {/* Row 1: Live Teleprompter Strip (Karaoke Word Highlight + Clear Status/Errors) */}
-            {activeEngine === "studio" && studioState && (
-              <div className="flex items-center gap-3 border-b ml-hairline bg-parchment-50/80 px-3 py-1.5 sm:px-5">
-                {studioState.errorMessage ? (
-                  <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
-                    <div className="flex min-w-0 items-center gap-2 text-xs text-oxblood-700">
-                      <AlertCircle size={14} className="shrink-0" />
-                      <span className="truncate font-medium">
-                        {studioState.errorMessage}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void studioRef.current?.retry()}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-oxblood-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-oxblood-700"
-                    >
-                      <RotateCcw size={11} /> Retry
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <span
-                      className={
-                        "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[0.68rem] font-semibold " +
-                        (studioState.loading
-                          ? "bg-gold-50 text-gold-600"
-                          : playing
-                            ? "bg-oxblood-50 text-oxblood-700"
-                            : "bg-parchment-200/80 text-ink-600")
-                      }
-                    >
-                      <span
-                        className={
-                          "h-1.5 w-1.5 rounded-full " +
-                          (studioState.loading
-                            ? "animate-pulse bg-gold-500"
+        {/* ================================================================
+            COMPACT FLOATING PILL WHEN VOICE DOCK IS MINIMIZED (ZEN READING!)
+            ================================================================ */}
+        {canMount && isReadRoute && dockMinimized && (
+          <div className="fixed bottom-4 right-4 z-40 flex items-center gap-1.5 rounded-full border ml-hairline bg-surface/95 px-2.5 py-1.5 shadow-paper-lg backdrop-blur-md">
+            <button
+              type="button"
+              onClick={toggle}
+              aria-label={playing ? "Pause narration" : "Read aloud"}
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white shadow-sm hover:bg-oxblood-700"
+            >
+              {studioState?.loading ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : playing ? (
+                <Pause size={14} fill="currentColor" />
+              ) : (
+                <Play size={14} fill="currentColor" className="ml-0.5" />
+              )}
+            </button>
+            {showLocateSpeech && studioState?.page && (
+              <button
+                type="button"
+                onClick={() => {
+                  setUserDetachedFollow(false);
+                  studioRef.current?.setFollowSpeech(true);
+                  const relY =
+                    studioState.wordRect?.[1] ??
+                    studioState.lineRects[0]?.[1] ??
+                    studioState.bbox?.[1];
+                  locateHandlerRef.current?.(studioState.page, relY);
+                }}
+                className="inline-flex items-center gap-1 rounded-full bg-oxblood-50 px-2 py-1 text-[11px] font-semibold text-oxblood-700 hover:bg-oxblood-100"
+              >
+                <Crosshair size={11} />
+                p.{studioState.page}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDockMinimized(false)}
+              title="Expand Voice Dock"
+              aria-label="Expand Voice Dock"
+              className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-xs font-medium text-ink-700 hover:bg-parchment-100"
+            >
+              <Volume2 size={13} className="text-oxblood-600" />
+              <ChevronUp size={13} />
+            </button>
+          </div>
+        )}
+
+        {/* ================================================================
+            SLEEK CHAPTER-READER-STUDIO VOICE DOCK (Shown on /book/[id]/read)
+            ================================================================ */}
+        {canMount && isReadRoute && !dockMinimized && (
+          <footer
+            aria-label="Studio Neural Voice Controls"
+            className="fixed inset-x-0 bottom-0 z-40 border-t ml-hairline bg-surface/95 shadow-[0_-6px_28px_rgba(15,23,42,0.08)] backdrop-blur-md"
+          >
+            <div className="mx-auto max-w-[1600px]">
+              {/* Collapsible Live Teleprompter Strip (shown while playing, erroring, or toggled on) */}
+              {activeEngine === "studio" &&
+                studioState &&
+                (showTeleprompter || Boolean(studioState.errorMessage)) && (
+                  <div className="flex items-center gap-2.5 border-b ml-hairline bg-parchment-50/80 px-3 py-1 sm:px-5">
+                    {studioState.errorMessage ? (
+                      <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-center gap-2 text-xs text-oxblood-700">
+                          <AlertCircle size={13} className="shrink-0" />
+                          <span className="truncate font-medium">
+                            {studioState.errorMessage}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void studioRef.current?.retry()}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-oxblood-600 px-2.5 py-0.5 text-xs font-semibold text-white hover:bg-oxblood-700"
+                        >
+                          <RotateCcw size={11} /> Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <span
+                          className={
+                            "inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[0.65rem] font-semibold " +
+                            (studioState.loading
+                              ? "bg-gold-50 text-gold-600"
+                              : playing
+                                ? "bg-oxblood-50 text-oxblood-700"
+                                : "bg-parchment-200/80 text-ink-600")
+                          }
+                        >
+                          <span
+                            className={
+                              "h-1.5 w-1.5 rounded-full " +
+                              (studioState.loading
+                                ? "animate-pulse bg-gold-500"
+                                : playing
+                                  ? "animate-pulse bg-oxblood-600"
+                                  : "bg-forest-600")
+                            }
+                          />
+                          {studioState.loading
+                            ? "Synthesizing…"
                             : playing
-                              ? "animate-pulse bg-oxblood-600"
-                              : "bg-forest-600")
-                        }
-                      />
-                      {studioState.loading
-                        ? "Synthesizing…"
-                        : playing
-                          ? `Page ${studioState.page}`
-                          : "Ready"}
-                    </span>
+                              ? `Page ${studioState.page}`
+                              : "Ready"}
+                        </span>
 
-                    <p
-                      className="min-w-0 flex-1 truncate font-serif text-xs text-ink-700 sm:text-[0.84rem]"
-                      title={studioState.sentenceText}
-                    >
-                      {studioState.words.length > 0
-                        ? studioState.words.map((w, i) => (
-                            <span
-                              key={i}
-                              className={
-                                playing && studioState.wordIndex === i
-                                  ? "rounded bg-oxblood-600/15 px-1 font-semibold text-oxblood-700"
-                                  : ""
+                        <p
+                          className="min-w-0 flex-1 truncate font-serif text-xs text-ink-700 sm:text-[0.8rem]"
+                          title={studioState.sentenceText}
+                        >
+                          {studioState.words.length > 0
+                            ? studioState.words.map((w, i) => (
+                                <span
+                                  key={i}
+                                  className={
+                                    playing && studioState.wordIndex === i
+                                      ? "rounded bg-oxblood-600/15 px-1 font-semibold text-oxblood-700"
+                                      : ""
+                                  }
+                                >
+                                  {w}{" "}
+                                </span>
+                              ))
+                            : studioState.sentenceText}
+                        </p>
+
+                        {showLocateSpeech && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUserDetachedFollow(false);
+                              studioRef.current?.setFollowSpeech(true);
+                              if (studioState.page) {
+                                const relY =
+                                  studioState.wordRect?.[1] ??
+                                  studioState.lineRects[0]?.[1] ??
+                                  studioState.bbox?.[1];
+                                locateHandlerRef.current?.(
+                                  studioState.page,
+                                  relY,
+                                );
                               }
-                            >
-                              {w}{" "}
-                            </span>
-                          ))
-                        : studioState.sentenceText}
-                    </p>
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-oxblood-600 px-2.5 py-0.5 text-[0.68rem] font-semibold text-white hover:bg-oxblood-700"
+                          >
+                            <Crosshair size={11} />
+                            Locate p.{studioState.page}
+                          </button>
+                        )}
 
-                    {showLocateSpeech && (
+                        {studioState.sleepLabel && (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-oxblood-50 px-2 py-0.5 text-[0.66rem] font-semibold text-oxblood-700">
+                            <Moon size={10} />
+                            {studioState.sleepLabel}
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => setShowTeleprompter(false)}
+                          title="Hide caption strip for extra book space"
+                          aria-label="Hide caption strip"
+                          className="rounded p-0.5 text-ink-400 hover:bg-parchment-200/70 hover:text-ink-800"
+                        >
+                          <XIcon size={12} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+              {/* Compact Main Transport & Direct Voice/Speed Pickers */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 sm:px-5">
+                {/* Left: Prev / Play / Next */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => stepParagraph(-1)}
+                    title="Previous sentence ([)"
+                    aria-label="Previous sentence"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border ml-hairline bg-parchment-50 text-ink-700 transition-colors hover:bg-parchment-100 hover:text-ink-900"
+                  >
+                    <SkipBack size={13} />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={toggle}
+                    title={
+                      playing ? "Pause narration (Space)" : "Read aloud (Space)"
+                    }
+                    aria-label={playing ? "Pause narration" : "Read aloud"}
+                    className="flex h-9 w-9 items-center justify-center rounded-full bg-oxblood-600 text-white shadow-sm transition-transform hover:bg-oxblood-700 active:scale-95"
+                  >
+                    {studioState?.loading ? (
+                      <Loader2 size={15} className="animate-spin" />
+                    ) : playing ? (
+                      <Pause size={15} fill="currentColor" />
+                    ) : (
+                      <Play size={15} fill="currentColor" className="ml-0.5" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => stepParagraph(1)}
+                    title="Next sentence (])"
+                    aria-label="Next sentence"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border ml-hairline bg-parchment-50 text-ink-700 transition-colors hover:bg-parchment-100 hover:text-ink-900"
+                  >
+                    <SkipForward size={13} />
+                  </button>
+
+                  <div className="ml-1 hidden items-center gap-2 xl:flex">
+                    <span className="max-w-[180px] truncate text-xs font-semibold text-ink-800">
+                      {chap?.title ??
+                        (page ? `Page ${page}` : "Studio Neural Voice")}
+                    </span>
+                    {!showTeleprompter && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTeleprompter(true)}
+                        className="rounded-md border ml-hairline bg-parchment-50 px-1.5 py-0.5 text-[10px] font-medium text-ink-500 hover:text-ink-900"
+                      >
+                        Captions
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Right: Voice Dropdown, Sample, Speed, Follow, Sleep, Minimize */}
+                {activeEngine === "studio" && studioState ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {showLocateSpeech && !showTeleprompter && (
                       <button
                         type="button"
                         onClick={() => {
@@ -570,394 +807,356 @@ export function BookAudioProvider({
                             locateHandlerRef.current?.(studioState.page, relY);
                           }
                         }}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-oxblood-600 px-2.5 py-0.5 text-[0.7rem] font-semibold text-white hover:bg-oxblood-700"
+                        className="inline-flex h-7 items-center gap-1 rounded-lg bg-oxblood-600 px-2 text-[11px] font-semibold text-white hover:bg-oxblood-700"
                       >
                         <Crosshair size={11} />
-                        Locate p.{studioState.page}
+                        p.{studioState.page}
                       </button>
                     )}
 
-                    {studioState.sleepLabel && (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-oxblood-50 px-2 py-0.5 text-[0.68rem] font-semibold text-oxblood-700">
-                        <Moon size={10} />
-                        {studioState.sleepLabel}
-                      </span>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
+                    <div className="flex items-center gap-1">
+                      <select
+                        aria-label="Studio Neural Narrator"
+                        value={studioState.voiceId}
+                        onChange={(e) =>
+                          studioRef.current?.setVoice(e.target.value)
+                        }
+                        className="h-7 max-w-[155px] rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-800 focus:border-oxblood-600 focus:outline-none sm:max-w-[205px]"
+                      >
+                        {STUDIO_VOICES.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.short} — {v.accent}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => void studioRef.current?.sampleVoice()}
+                        disabled={studioState.samplingVoice}
+                        title="Preview selected narrator"
+                        aria-label="Sample voice"
+                        className="hidden h-7 items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-700 hover:bg-parchment-100 sm:inline-flex"
+                      >
+                        {studioState.samplingVoice ? (
+                          <Loader2 size={11} className="animate-spin" />
+                        ) : (
+                          <Volume2 size={11} />
+                        )}
+                        <span className="hidden md:inline">Sample</span>
+                      </button>
+                    </div>
 
-            {/* Row 2: Chapter Reader Studio Main Transport & Direct Voice/Speed Pickers */}
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-5">
-              {/* Left: Prev / Play / Next */}
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => stepParagraph(-1)}
-                  title="Previous sentence ([)"
-                  aria-label="Previous sentence"
-                  className="flex h-8 w-8 items-center justify-center rounded-xl border ml-hairline bg-parchment-50 text-ink-700 transition-colors hover:bg-parchment-100 hover:text-ink-900"
-                >
-                  <SkipBack size={14} />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={toggle}
-                  title={playing ? "Pause narration (Space)" : "Read aloud (Space)"}
-                  aria-label={playing ? "Pause narration" : "Read aloud"}
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-oxblood-600 text-white shadow-sm transition-transform hover:bg-oxblood-700 active:scale-95"
-                >
-                  {studioState?.loading ? (
-                    <Loader2 size={17} className="animate-spin" />
-                  ) : playing ? (
-                    <Pause size={17} fill="currentColor" />
-                  ) : (
-                    <Play size={17} fill="currentColor" className="ml-0.5" />
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => stepParagraph(1)}
-                  title="Next sentence (])"
-                  aria-label="Next sentence"
-                  className="flex h-8 w-8 items-center justify-center rounded-xl border ml-hairline bg-parchment-50 text-ink-700 transition-colors hover:bg-parchment-100 hover:text-ink-900"
-                >
-                  <SkipForward size={14} />
-                </button>
-
-                <div className="ml-1.5 hidden flex-col xl:flex">
-                  <span className="max-w-[200px] truncate text-xs font-semibold text-ink-800">
-                    {chap?.title ?? (page ? `Page ${page}` : "Studio Neural Voice")}
-                  </span>
-                  <span className="text-[0.68rem] text-ink-500">
-                    Space: Play · [ / ]: Skip · Double-click text to read
-                  </span>
-                </div>
-              </div>
-
-              {/* Right: Voice Dropdown, Sample, Speed Dropdown, Follow, Sleep Popover */}
-              {activeEngine === "studio" && studioState ? (
-                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                  {/* Direct Voice Selector (13 Free Neural Voices) */}
-                  <div className="flex items-center gap-1">
                     <select
-                      aria-label="Studio Neural Narrator"
-                      value={studioState.voiceId}
-                      onChange={(e) => studioRef.current?.setVoice(e.target.value)}
-                      className="h-8 max-w-[168px] rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-medium text-ink-800 focus:border-oxblood-600 focus:outline-none sm:max-w-[220px]"
+                      aria-label="Playback speed"
+                      value={studioState.speed}
+                      onChange={(e) =>
+                        studioRef.current?.setSpeed(Number(e.target.value))
+                      }
+                      className="h-7 rounded-lg border ml-hairline bg-parchment-50 px-1.5 font-mono text-xs font-medium text-ink-800 focus:border-oxblood-600 focus:outline-none"
                     >
-                      {STUDIO_VOICES.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.short} — {v.accent}
+                      {STUDIO_SPEEDS.map((s) => (
+                        <option key={s} value={s}>
+                          {s}×
                         </option>
                       ))}
                     </select>
+
+                    {/* Follow Speech Toggle */}
                     <button
                       type="button"
-                      onClick={() => void studioRef.current?.sampleVoice()}
-                      disabled={studioState.samplingVoice}
-                      title="Preview selected narrator"
-                      aria-label="Sample voice"
-                      className="hidden h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-700 hover:bg-parchment-100 sm:inline-flex"
-                    >
-                      {studioState.samplingVoice ? (
-                        <Loader2 size={12} className="animate-spin" />
-                      ) : (
-                        <Volume2 size={12} />
-                      )}
-                      <span className="hidden md:inline">Sample</span>
-                    </button>
-                  </div>
-
-                  {/* Direct Speed Selector */}
-                  <select
-                    aria-label="Playback speed"
-                    value={studioState.speed}
-                    onChange={(e) =>
-                      studioRef.current?.setSpeed(Number(e.target.value))
-                    }
-                    className="h-8 rounded-xl border ml-hairline bg-parchment-50 px-2 font-mono text-xs font-medium text-ink-800 focus:border-oxblood-600 focus:outline-none"
-                  >
-                    {STUDIO_SPEEDS.map((s) => (
-                      <option key={s} value={s}>
-                        {s}×
-                      </option>
-                    ))}
-                  </select>
-
-                  {/* Follow Speech Toggle — vivid Sapphire when active, immediately re-attaches & centers speech */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next =
-                        userDetachedFollow ? true : !studioState.followSpeech;
-                      studioRef.current?.setFollowSpeech(next);
-                      if (next) {
-                        setUserDetachedFollow(false);
-                        if (studioState.page) {
-                          const relY =
-                            studioState.wordRect?.[1] ??
-                            studioState.lineRects[0]?.[1] ??
-                            studioState.bbox?.[1];
-                          locateHandlerRef.current?.(studioState.page, relY);
+                      onClick={() => {
+                        const next = userDetachedFollow
+                          ? true
+                          : !studioState.followSpeech;
+                        studioRef.current?.setFollowSpeech(next);
+                        if (next) {
+                          setUserDetachedFollow(false);
+                          if (studioState.page) {
+                            const relY =
+                              studioState.wordRect?.[1] ??
+                              studioState.lineRects[0]?.[1] ??
+                              studioState.bbox?.[1];
+                            locateHandlerRef.current?.(studioState.page, relY);
+                          }
                         }
-                      }
-                    }}
-                    title="Auto-scroll page to keep spoken word centered (F)"
-                    className={
-                      "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-colors " +
-                      (studioState.followSpeech && !userDetachedFollow
-                        ? "border-transparent bg-oxblood-600 text-white shadow-sm hover:bg-oxblood-700"
-                        : "ml-hairline bg-parchment-50 text-ink-600 hover:bg-parchment-100")
-                    }
-                  >
-                    <span
+                      }}
+                      title="Auto-scroll page to keep spoken word centered (F)"
                       className={
-                        "h-1.5 w-1.5 rounded-full " +
+                        "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors " +
                         (studioState.followSpeech && !userDetachedFollow
-                          ? "bg-white"
-                          : "bg-ink-400")
+                          ? "border-transparent bg-oxblood-600 text-white shadow-sm hover:bg-oxblood-700"
+                          : "ml-hairline bg-parchment-50 text-ink-600 hover:bg-parchment-100")
                       }
-                    />
-                    Follow
-                  </button>
-
-                  {/* Sleep Timer & Offline Cache Popover Trigger */}
-                  <div className="relative">
-                    <button
-                      type="button"
-                      onClick={() => setSleepPopoverOpen((v) => !v)}
-                      aria-expanded={sleepPopoverOpen}
-                      className={
-                        "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-medium transition-colors " +
-                        (sleepPopoverOpen || studioState.sleepLabel
-                          ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
-                          : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
-                      }
-                      title="Sleep Timer, Auto-Next Chapter & Offline Audio Cache"
                     >
-                      <Moon size={13} />
-                      <span className="hidden sm:inline">
-                        {studioState.sleepLabel ?? "Sleep"}
-                      </span>
+                      <span
+                        className={
+                          "h-1.5 w-1.5 rounded-full " +
+                          (studioState.followSpeech && !userDetachedFollow
+                            ? "bg-white"
+                            : "bg-ink-400")
+                        }
+                      />
+                      Follow
                     </button>
 
-                    {/* Floating Chapter-Reader-Style Sleep & Audio Options Popover */}
-                    {sleepPopoverOpen && (
-                      <div className="absolute bottom-11 right-0 z-50 w-80 max-w-[92vw] rounded-2xl border ml-hairline bg-surface p-4 shadow-paper-lg">
-                        <div className="flex items-center justify-between">
-                          <span className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
-                            <Moon size={14} className="text-oxblood-600" />
-                            Sleep Timer & Audio
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setSleepPopoverOpen(false)}
-                            className="rounded-lg p-1 text-ink-500 hover:bg-parchment-100"
-                            aria-label="Close sleep menu"
-                          >
-                            <XIcon size={14} />
-                          </button>
-                        </div>
+                    {/* Sleep Timer & Offline Cache Popover Trigger */}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setSleepPopoverOpen((v) => !v)}
+                        aria-expanded={sleepPopoverOpen}
+                        className={
+                          "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors " +
+                          (sleepPopoverOpen || studioState.sleepLabel
+                            ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
+                            : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                        }
+                        title="Sleep Timer, Auto-Next Chapter & Offline Audio Cache"
+                      >
+                        <Moon size={12} />
+                        <span className="hidden sm:inline">
+                          {studioState.sleepLabel ?? "Sleep"}
+                        </span>
+                      </button>
 
-                        {studioState.sleepLabel && (
-                          <div className="mt-3 flex items-center justify-between rounded-xl bg-oxblood-50 px-3 py-2 text-xs">
-                            <span className="font-semibold text-oxblood-700">
-                              Active: {studioState.sleepLabel}
+                      {sleepPopoverOpen && (
+                        <div className="absolute bottom-10 right-0 z-50 w-80 max-w-[92vw] rounded-2xl border ml-hairline bg-surface p-4 shadow-paper-lg">
+                          <div className="flex items-center justify-between">
+                            <span className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
+                              <Moon size={14} className="text-oxblood-600" />
+                              Sleep Timer &amp; Audio
                             </span>
-                            <div className="flex items-center gap-1">
-                              {studioState.sleepHasDeadline && (
+                            <button
+                              type="button"
+                              onClick={() => setSleepPopoverOpen(false)}
+                              className="rounded-lg p-1 text-ink-500 hover:bg-parchment-100"
+                              aria-label="Close sleep menu"
+                            >
+                              <XIcon size={14} />
+                            </button>
+                          </div>
+
+                          {studioState.sleepLabel && (
+                            <div className="mt-3 flex items-center justify-between rounded-xl bg-oxblood-50 px-3 py-2 text-xs">
+                              <span className="font-semibold text-oxblood-700">
+                                Active: {studioState.sleepLabel}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                {studioState.sleepHasDeadline && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      studioRef.current?.extendSleepMinutes(5)
+                                    }
+                                    className="rounded-lg bg-surface px-2 py-0.5 font-medium text-ink-700 hover:bg-parchment-100"
+                                  >
+                                    +5m
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    studioRef.current?.extendSleepMinutes(5)
+                                    studioRef.current?.clearSleep()
                                   }
-                                  className="rounded-lg bg-surface px-2 py-0.5 font-medium text-ink-700 hover:bg-parchment-100"
+                                  className="rounded-lg bg-oxblood-600 px-2 py-0.5 font-medium text-white hover:bg-oxblood-700"
                                 >
-                                  +5m
+                                  Off
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => studioRef.current?.clearSleep()}
-                                className="rounded-lg bg-oxblood-600 px-2 py-0.5 font-medium text-white hover:bg-oxblood-700"
-                              >
-                                Off
-                              </button>
+                              </div>
                             </div>
+                          )}
+
+                          <div className="mt-3 grid grid-cols-3 gap-1.5">
+                            {[5, 10, 15, 30, 45, 60].map((m) => (
+                              <button
+                                key={m}
+                                type="button"
+                                onClick={() =>
+                                  studioRef.current?.setSleepMinutes(m)
+                                }
+                                className="rounded-xl border ml-hairline bg-parchment-50 py-1.5 text-xs font-medium text-ink-800 hover:bg-parchment-100"
+                              >
+                                {m} min
+                              </button>
+                            ))}
                           </div>
-                        )}
-
-                        <div className="mt-3 grid grid-cols-3 gap-1.5">
-                          {[5, 10, 15, 30, 45, 60].map((m) => (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => studioRef.current?.setSleepMinutes(m)}
-                              className="rounded-xl border ml-hairline bg-parchment-50 py-1.5 text-xs font-medium text-ink-800 hover:bg-parchment-100"
-                            >
-                              {m} min
-                            </button>
-                          ))}
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() =>
-                            studioRef.current?.toggleSleepEndChapter()
-                          }
-                          className={
-                            "mt-2 w-full rounded-xl border py-2 text-xs font-semibold transition-colors " +
-                            (studioState.sleepEndChapter
-                              ? "border-transparent bg-oxblood-600 text-white"
-                              : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
-                          }
-                        >
-                          Stop at End of Current Chapter
-                        </button>
-
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            const mins = Number(customSleepMin);
-                            if (mins >= 1 && mins <= 360) {
-                              studioRef.current?.setSleepMinutes(mins);
-                              setCustomSleepMin("");
-                            }
-                          }}
-                          className="mt-2 flex gap-1.5"
-                        >
-                          <input
-                            type="number"
-                            min={1}
-                            max={360}
-                            value={customSleepMin}
-                            onChange={(e) => setCustomSleepMin(e.target.value)}
-                            placeholder="Custom minutes…"
-                            className="flex-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs text-ink-900"
-                          />
-                          <button
-                            type="submit"
-                            className="rounded-xl bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
-                          >
-                            Set
-                          </button>
-                        </form>
-
-                        <div className="mt-3 space-y-2 border-t ml-hairline pt-3 text-xs text-ink-700">
-                          <label className="flex cursor-pointer items-center justify-between">
-                            <span>Follow speech (auto-scroll)</span>
-                            <input
-                              type="checkbox"
-                              checked={studioState.followSpeech}
-                              onChange={(e) =>
-                                studioRef.current?.setFollowSpeech(
-                                  e.target.checked,
-                                )
-                              }
-                            />
-                          </label>
-                          <label className="flex cursor-pointer items-center justify-between">
-                            <span>Auto-continue next chapter</span>
-                            <input
-                              type="checkbox"
-                              checked={studioState.continuousChapter}
-                              onChange={(e) =>
-                                studioRef.current?.setContinuousChapter(
-                                  e.target.checked,
-                                )
-                              }
-                            />
-                          </label>
 
                           <button
                             type="button"
                             onClick={() =>
-                              void studioRef.current?.precacheOfflinePages()
+                              studioRef.current?.toggleSleepEndChapter()
                             }
-                            disabled={studioState.precaching}
-                            className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl border border-forest-600/30 bg-forest-50 py-2 text-xs font-semibold text-forest-700 hover:bg-forest-100/60 disabled:opacity-50"
+                            className={
+                              "mt-2 w-full rounded-xl border py-2 text-xs font-semibold transition-colors " +
+                              (studioState.sleepEndChapter
+                                ? "border-transparent bg-oxblood-600 text-white"
+                                : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                            }
                           >
-                            {studioState.precaching ? (
-                              <Loader2 size={12} className="animate-spin" />
-                            ) : (
-                              <CloudDownload size={13} />
-                            )}
-                            Cache Next 8 Pages Offline
+                            Stop at End of Current Chapter
                           </button>
-                          {studioState.precacheMsg && (
-                            <p className="text-[0.7rem] text-forest-700">
-                              {studioState.precacheMsg}
-                            </p>
-                          )}
 
-                          {hasRecorded && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const mins = Number(customSleepMin);
+                              if (mins >= 1 && mins <= 360) {
+                                studioRef.current?.setSleepMinutes(mins);
+                                setCustomSleepMin("");
+                              }
+                            }}
+                            className="mt-2 flex gap-1.5"
+                          >
+                            <input
+                              type="number"
+                              min={1}
+                              max={360}
+                              value={customSleepMin}
+                              onChange={(e) =>
+                                setCustomSleepMin(e.target.value)
+                              }
+                              placeholder="Custom minutes…"
+                              className="flex-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs text-ink-900"
+                            />
+                            <button
+                              type="submit"
+                              className="rounded-xl bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
+                            >
+                              Set
+                            </button>
+                          </form>
+
+                          <div className="mt-3 space-y-2 border-t ml-hairline pt-3 text-xs text-ink-700">
+                            <label className="flex cursor-pointer items-center justify-between">
+                              <span>Follow speech (auto-scroll)</span>
+                              <input
+                                type="checkbox"
+                                checked={studioState.followSpeech}
+                                onChange={(e) =>
+                                  studioRef.current?.setFollowSpeech(
+                                    e.target.checked,
+                                  )
+                                }
+                              />
+                            </label>
+                            <label className="flex cursor-pointer items-center justify-between">
+                              <span>Auto-continue next chapter</span>
+                              <input
+                                type="checkbox"
+                                checked={studioState.continuousChapter}
+                                onChange={(e) =>
+                                  studioRef.current?.setContinuousChapter(
+                                    e.target.checked,
+                                  )
+                                }
+                              />
+                            </label>
+
                             <button
                               type="button"
-                              onClick={() => setEngineMode("recorded")}
-                              className="w-full rounded-xl border ml-hairline py-1.5 text-center text-[0.7rem] font-medium text-ink-600 hover:bg-parchment-100"
+                              onClick={() =>
+                                void studioRef.current?.precacheOfflinePages()
+                              }
+                              disabled={studioState.precaching}
+                              className="mt-1 flex w-full items-center justify-center gap-1.5 rounded-xl border border-forest-600/30 bg-forest-50 py-2 text-xs font-semibold text-forest-700 hover:bg-forest-100/60 disabled:opacity-50"
                             >
-                              Switch to Pre-Recorded Segments
+                              {studioState.precaching ? (
+                                <Loader2 size={12} className="animate-spin" />
+                              ) : (
+                                <CloudDownload size={13} />
+                              )}
+                              Cache Next 8 Pages Offline
                             </button>
-                          )}
+                            {studioState.precacheMsg && (
+                              <p className="text-[0.7rem] text-forest-700">
+                                {studioState.precacheMsg}
+                              </p>
+                            )}
+
+                            {hasRecorded && (
+                              <button
+                                type="button"
+                                onClick={() => setEngineMode("recorded")}
+                                className="w-full rounded-xl border ml-hairline py-1.5 text-center text-[0.7rem] font-medium text-ink-600 hover:bg-parchment-100"
+                              >
+                                Switch to Pre-Recorded Segments
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2">
-                  <span className="flex items-center gap-1.5 text-xs text-ink-600">
-                    <Headphones size={13} />
-                    Pre-Recorded Voice
-                  </span>
-                  {hasStudio && (
+                      )}
+                    </div>
+
+                    {/* Minimize Voice Dock for Maximum Book Space */}
                     <button
                       type="button"
-                      onClick={() => setEngineMode("studio")}
-                      className="rounded-xl bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
+                      onClick={() => setDockMinimized(true)}
+                      title="Minimize Voice Dock for more book space"
+                      aria-label="Minimize Voice Dock"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border ml-hairline bg-parchment-50 text-ink-600 hover:bg-parchment-100 hover:text-ink-900"
                     >
-                      Use Studio Neural (Free)
+                      <ChevronDown size={14} />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setSleepPopoverOpen((v) => !v)}
-                    className="rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5 text-xs font-medium text-ink-700"
-                  >
-                    Controls
-                  </button>
-                </div>
-              )}
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="flex items-center gap-1.5 text-xs text-ink-600">
+                      <Headphones size={13} />
+                      Pre-Recorded Voice
+                    </span>
+                    {hasStudio && (
+                      <button
+                        type="button"
+                        onClick={() => setEngineMode("studio")}
+                        className="rounded-lg bg-oxblood-600 px-3 py-1 text-xs font-semibold text-white hover:bg-oxblood-700"
+                      >
+                        Use Studio Neural (Free)
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSleepPopoverOpen((v) => !v)}
+                      className="rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-xs font-medium text-ink-700"
+                    >
+                      Controls
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDockMinimized(true)}
+                      aria-label="Minimize Voice Dock"
+                      className="inline-flex h-7 w-7 items-center justify-center rounded-lg border ml-hairline bg-parchment-50 text-ink-600 hover:bg-parchment-100"
+                    >
+                      <ChevronDown size={14} />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </footer>
+        )}
+
+        {/* Compact Floating Mini-Player on /book/[id] & /book/[id]/notes ONLY while actively playing */}
+        {canMount && !isReadRoute && playing && (
+          <div className="fixed bottom-20 right-4 z-40 flex items-center gap-2 rounded-full border ml-hairline bg-surface/95 px-3 py-2 shadow-paper-lg backdrop-blur lg:bottom-5">
+            <button
+              type="button"
+              onClick={toggle}
+              aria-label="Pause narration"
+              className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white hover:bg-oxblood-700"
+            >
+              <Pause size={14} fill="currentColor" />
+            </button>
+            <div className="max-w-[180px] pr-1">
+              <p className="truncate text-xs font-semibold text-ink-900">
+                {book?.title}
+              </p>
+              <p className="truncate text-[0.68rem] text-ink-500">
+                Page {page ?? 1} · {studioState?.voiceId ?? "Voice"}
+              </p>
             </div>
           </div>
-        </footer>
-      )}
-
-      {/* Compact Floating Mini-Player on /book/[id] & /book/[id]/notes ONLY while actively playing */}
-      {canMount && !isReadRoute && playing && (
-        <div className="fixed bottom-20 right-4 z-40 flex items-center gap-2 rounded-full border ml-hairline bg-surface/95 px-3 py-2 shadow-paper-lg backdrop-blur lg:bottom-5">
-          <button
-            type="button"
-            onClick={toggle}
-            aria-label="Pause narration"
-            className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white hover:bg-oxblood-700"
-          >
-            <Pause size={14} fill="currentColor" />
-          </button>
-          <div className="max-w-[180px] pr-1">
-            <p className="truncate text-xs font-semibold text-ink-900">
-              {book?.title}
-            </p>
-            <p className="truncate text-[0.68rem] text-ink-500">
-              Page {page ?? 1} · {studioState?.voiceId ?? "Voice"}
-            </p>
-          </div>
-        </div>
-      )}
+        )}
+      </KaraokeCtx.Provider>
     </Ctx.Provider>
   );
 }

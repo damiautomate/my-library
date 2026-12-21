@@ -3,18 +3,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  ArrowUp,
   BookOpen,
   Brain,
   Calendar,
   Check,
   CheckCircle2,
   CheckSquare,
+  EyeOff,
   Flame,
   HeartHandshake,
   MessageCircle,
   Plus,
   RefreshCw,
-  Send,
+  RotateCcw,
+  Shuffle,
   SlidersHorizontal,
   Sparkles,
   Star,
@@ -25,6 +28,11 @@ import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
+import {
+  AiChatMessage,
+  AiErrorBanner,
+  AiThinkingRow,
+} from "@/components/ui/AiChatMessage";
 import { Button } from "@/components/ui/Button";
 import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
@@ -35,7 +43,10 @@ import {
   createNote,
   deleteNote,
   emptyAnchor,
+  isRecallDismissed,
   noteTypeMeta,
+  RECALL_DISMISSED_MS,
+  recallSortHash,
   toggleNoteDone,
   updateNote,
   watchAllUserNotes,
@@ -132,6 +143,7 @@ function CoachHubWorkspace() {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [coachError, setCoachError] = useState<string | null>(null);
+  const [lastCoachPrompt, setLastCoachPrompt] = useState<string | null>(null);
   const [commitmentModalOpen, setCommitmentModalOpen] = useState(false);
   const [checkoutsModalOpen, setCheckoutsModalOpen] = useState(false);
   const [commitmentDraft, setCommitmentDraft] = useState("");
@@ -139,6 +151,18 @@ function CoachHubWorkspace() {
   const [commitmentInit, setCommitmentInit] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  // Recall rotation, hidden items, and editable Turn-Into-Action modal
+  const [recallShuffleSeed, setRecallShuffleSeed] = useState<number>(() => {
+    const d = new Date();
+    return d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+  });
+  const [showHiddenRecall, setShowHiddenRecall] = useState(false);
+  const [promoteNote, setPromoteNote] = useState<Note | null>(null);
+  const [promoteActionText, setPromoteActionText] = useState("");
+  const [promoteDueDate, setPromoteDueDate] = useState("");
+  const [promoteDomain, setPromoteDomain] = useState<LifeDomain | "">("");
+  const [savingPromote, setSavingPromote] = useState(false);
 
   // Things-3-style Quick Action Bar + filters
   const [actionFilter, setActionFilter] = useState<"open" | "done" | "all">(
@@ -229,7 +253,7 @@ function CoachHubWorkspace() {
     });
   }, [actionNotes, actionFilter, domainFilter, bookMap]);
 
-  const recallDeck = useMemo(() => {
+  const { recallDeck, hiddenRecallNotes } = useMemo(() => {
     const recallTypes = new Set([
       "insight",
       "highlight",
@@ -237,18 +261,28 @@ function CoachHubWorkspace() {
       "reflection",
       "summary",
     ]);
-    const candidates = allNotes.filter(
+    const eligible = allNotes.filter(
       (n) => recallTypes.has(n.type) && (n.body?.trim() || n.quote?.trim()),
     );
-    return candidates
-      .sort((a, b) => {
-        const aRec = a.last_recalled_ms ?? 0;
-        const bRec = b.last_recalled_ms ?? 0;
-        if (aRec !== bRec) return aRec - bRec;
-        return Number(Boolean(b.starred)) - Number(Boolean(a.starred));
-      })
-      .slice(0, 8);
-  }, [allNotes]);
+    const hidden = eligible.filter((n) => isRecallDismissed(n));
+    const active = eligible.filter((n) => !isRecallDismissed(n));
+
+    // Bucket by spaced-repetition tier (due >12h ago vs reviewed recently), then rotate by daily+shuffle seed!
+    const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000;
+    const sorted = [...active].sort((a, b) => {
+      const aRecent = (a.last_recalled_ms ?? 0) > twelveHoursAgo ? 1 : 0;
+      const bRecent = (b.last_recalled_ms ?? 0) > twelveHoursAgo ? 1 : 0;
+      if (aRecent !== bRecent) return aRecent - bRecent;
+      return (
+        recallSortHash(a.id, recallShuffleSeed) -
+        recallSortHash(b.id, recallShuffleSeed)
+      );
+    });
+    return {
+      recallDeck: sorted.slice(0, 12),
+      hiddenRecallNotes: hidden,
+    };
+  }, [allNotes, recallShuffleSeed]);
 
   const sessionCheckouts = useMemo(
     () => logs.filter((l) => l.kind === "session_checkout"),
@@ -272,6 +306,7 @@ function CoachHubWorkspace() {
     if (!text) return;
 
     setCoachError(null);
+    setLastCoachPrompt(text);
     setSending(true);
     setInput("");
 
@@ -357,6 +392,7 @@ function CoachHubWorkspace() {
         mood_or_obstacle: text.slice(0, 600),
         coach_reply: replyText.slice(0, 1200),
       });
+      setLastCoachPrompt(null);
     } catch (err) {
       setCoachError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -390,23 +426,65 @@ function CoachHubWorkspace() {
       last_recalled_ms: Date.now(),
       recall_count: (note.recall_count ?? 0) + 1,
     });
-    flash("Scheduled for your next spaced review.");
+    flash("Reviewed — rotated to your next spaced review.");
   }
 
-  async function handlePromoteToAction(note: Note) {
-    if (!firebaseUser) return;
-    const text = note.body?.trim() || note.quote?.trim();
-    if (!text) return;
-    await createNote(firebaseUser.uid, note.book_id, {
-      type: "action",
-      quote: note.quote,
-      body: `Apply: ${text.slice(0, 260)}`,
-      done: false,
-      life_domain:
-        note.life_domain ?? bookMap.get(note.book_id)?.life_domains?.[0] ?? null,
-      anchor: note.anchor,
+  async function handleHideFromRecall(note: Note) {
+    await updateNote(note.id, {
+      last_recalled_ms: RECALL_DISMISSED_MS,
     });
-    flash("Turned insight into an Action item!");
+    flash("Removed from Daily Recall (note stays safe in your book notebook).");
+  }
+
+  async function handleRestoreToRecall(note: Note) {
+    await updateNote(note.id, {
+      last_recalled_ms: 0,
+    });
+    flash("Restored card to Daily Recall.");
+  }
+
+  async function handleDeleteRecallNote(note: Note) {
+    await deleteNote(note.id);
+    flash("Deleted note permanently.");
+  }
+
+  function openPromoteToAction(note: Note) {
+    setPromoteNote(note);
+    setPromoteActionText("");
+    setPromoteDueDate("");
+    setPromoteDomain(
+      (note.life_domain ??
+        bookMap.get(note.book_id)?.life_domains?.[0] ??
+        "") as LifeDomain | "",
+    );
+  }
+
+  async function handleConfirmPromoteToAction(e: React.FormEvent) {
+    e.preventDefault();
+    if (!firebaseUser || !promoteNote || !promoteActionText.trim() || savingPromote) {
+      return;
+    }
+    setSavingPromote(true);
+    try {
+      await createNote(firebaseUser.uid, promoteNote.book_id, {
+        type: "action",
+        quote: (promoteNote.quote || promoteNote.body || "").slice(0, 600),
+        body: promoteActionText.trim(),
+        done: false,
+        due_date: promoteDueDate || null,
+        life_domain: (promoteDomain ||
+          promoteNote.life_domain ||
+          bookMap.get(promoteNote.book_id)?.life_domains?.[0] ||
+          null) as LifeDomain | null,
+        anchor: promoteNote.anchor,
+      });
+      setPromoteNote(null);
+      setPromoteActionText("");
+      setPromoteDueDate("");
+      flash("Saved your action item to the Action Board!");
+    } finally {
+      setSavingPromote(false);
+    }
   }
 
   function buildWhatsAppCheckInReport(): string {
@@ -612,31 +690,15 @@ function CoachHubWorkspace() {
               </div>
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className="mx-auto max-w-3xl space-y-6 pb-4">
               {messages.map((m, idx) => (
-                <div
+                <AiChatMessage
                   key={idx}
-                  className={
-                    "flex gap-3 " +
-                    (m.role === "user" ? "justify-end" : "justify-start")
-                  }
-                >
-                  {m.role !== "user" && (
-                    <span className="mt-1 flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-oxblood-50 text-oxblood-600">
-                      <HeartHandshake size={14} />
-                    </span>
-                  )}
-                  <div
-                    className={
-                      "max-w-[85%] whitespace-pre-line rounded-2xl px-4 py-3 text-sm leading-relaxed " +
-                      (m.role === "user"
-                        ? "bg-oxblood-600 text-white shadow-sm"
-                        : "ml-card text-ink-900")
-                    }
-                  >
-                    {m.content}
-                  </div>
-                </div>
+                  role={m.role === "user" ? "user" : "assistant"}
+                  content={m.content}
+                  assistantName="Accountability Coach"
+                  assistantIcon={<HeartHandshake size={14} />}
+                />
               ))}
 
               <div className="flex flex-wrap gap-1.5 pl-10">
@@ -645,10 +707,10 @@ function CoachHubWorkspace() {
                     key={q.label}
                     type="button"
                     onClick={() => {
-                      if (q.sendImmediate) handleSendCoach(q.prompt);
+                      if (q.sendImmediate) void handleSendCoach(q.prompt);
                       else setInput(q.prompt + " ");
                     }}
-                    className="rounded-full bg-surface px-3 py-1 text-xs font-medium text-ink-600 ring-1 ring-black/[0.06] hover:bg-parchment-100 hover:text-ink-900"
+                    className="rounded-full border ml-hairline bg-surface px-3 py-1 text-xs font-medium text-ink-600 transition-colors hover:bg-parchment-100 hover:text-ink-900"
                   >
                     {q.label}
                   </button>
@@ -658,33 +720,38 @@ function CoachHubWorkspace() {
           )}
 
           {sending && (
-            <div className="flex items-center gap-3">
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-oxblood-50 text-oxblood-600">
-                <Sparkles size={14} className="animate-pulse" />
-              </span>
-              <div className="ml-card px-4 py-2.5 text-xs font-medium text-ink-500">
-                Thinking with you…
-              </div>
+            <div className="mx-auto max-w-3xl">
+              <AiThinkingRow
+                icon={<HeartHandshake size={14} className="animate-pulse" />}
+                label="Thinking with you…"
+              />
             </div>
           )}
 
           {coachError && (
-            <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-600">
-              {coachError}
+            <div className="mx-auto max-w-3xl">
+              <AiErrorBanner
+                message={coachError}
+                onRetry={
+                  lastCoachPrompt
+                    ? () => void handleSendCoach(lastCoachPrompt)
+                    : undefined
+                }
+              />
             </div>
           )}
 
           <div ref={chatEndRef} />
 
-          {/* Floating Composer */}
+          {/* ChatGPT / Claude-Style Pill Composer */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleSendCoach();
+              void handleSendCoach();
             }}
-            className="ml-card sticky bottom-20 z-20 p-2.5 shadow-paper-lg lg:bottom-6"
+            className="sticky bottom-20 z-20 mx-auto max-w-3xl lg:bottom-5"
           >
-            <div className="flex items-end gap-2">
+            <div className="rounded-3xl border ml-hairline bg-surface/95 px-4 py-2.5 shadow-paper-lg backdrop-blur-md focus-within:border-oxblood-600/45">
               <textarea
                 rows={2}
                 value={input}
@@ -692,20 +759,25 @@ function CoachHubWorkspace() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    handleSendCoach();
+                    void handleSendCoach();
                   }
                 }}
-                placeholder="Check in about today's session, a win, or where you got stuck…"
-                className="flex-1 resize-none rounded-xl bg-transparent px-3 py-2 text-sm text-ink-900 placeholder:text-ink-400 focus:outline-none"
+                placeholder="Check in with your coach — a win, a lesson, or where you got stuck…"
+                className="w-full resize-none bg-transparent py-1 text-[0.9375rem] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:outline-none"
               />
-              <button
-                type="submit"
-                disabled={sending || !input.trim()}
-                aria-label="Send check-in"
-                className="mb-1 mr-1 flex h-9 w-9 items-center justify-center rounded-xl bg-oxblood-600 text-white shadow-sm transition-colors hover:bg-oxblood-700 disabled:opacity-40"
-              >
-                <Send size={15} />
-              </button>
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-ink-400">
+                  Enter to send · Shift+Enter for new line
+                </span>
+                <button
+                  type="submit"
+                  disabled={sending || !input.trim()}
+                  aria-label="Send check-in"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white shadow-sm transition-colors hover:bg-oxblood-700 disabled:opacity-35"
+                >
+                  <ArrowUp size={16} />
+                </button>
+              </div>
             </div>
           </form>
         </section>
@@ -948,13 +1020,75 @@ function CoachHubWorkspace() {
                 Daily Recall Flashcards
               </h1>
               <p className="text-xs text-ink-500">
-                Revisit your sharpest highlights and reflections so what you
-                read stays in you.
+                Rotates fresh highlights &amp; reflections from My Library and Chapter Reader Studio.
               </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {hiddenRecallNotes.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setShowHiddenRecall((v) => !v)}
+                >
+                  {showHiddenRecall
+                    ? "Back to Active Deck"
+                    : `Hidden (${hiddenRecallNotes.length})`}
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setRecallShuffleSeed((s) => s + 137)}
+              >
+                <Shuffle size={13} />
+                Shuffle Deck
+              </Button>
             </div>
           </div>
 
-          {recallDeck.length === 0 ? (
+          {showHiddenRecall ? (
+            <div className="space-y-3">
+              {hiddenRecallNotes.map((note) => {
+                const book = bookMap.get(note.book_id);
+                return (
+                  <div
+                    key={note.id}
+                    className="ml-card flex items-start justify-between gap-3 p-4 opacity-80"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <p className="line-clamp-2 font-display text-sm italic text-ink-800">
+                        &ldquo;{note.quote || note.body}&rdquo;
+                      </p>
+                      {book && (
+                        <p className="text-xs text-ink-500">{book.title}</p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void handleRestoreToRecall(note)}
+                      >
+                        <RotateCcw size={12} />
+                        Restore
+                      </Button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteRecallNote(note)}
+                        aria-label="Delete note permanently"
+                        className="rounded-lg p-1.5 text-ink-400 hover:bg-red-500/10 hover:text-red-600"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : recallDeck.length === 0 ? (
             <div className="ml-card py-14 px-6 text-center space-y-3">
               <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-oxblood-50 text-oxblood-600">
                 <Brain size={20} />
@@ -988,9 +1122,29 @@ function CoachHubWorkspace() {
                             />
                           )}
                         </div>
-                        <span className="text-[11px] text-ink-400">
-                          Reviewed {note.recall_count ?? 0}×
-                        </span>
+                        <div className="flex items-center gap-1">
+                          <span className="mr-1 text-[11px] text-ink-400">
+                            {note.recall_count ?? 0}×
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleHideFromRecall(note)}
+                            title="Remove from Daily Recall (keeps note in book)"
+                            aria-label="Hide from Daily Recall"
+                            className="rounded-lg p-1 text-ink-400 transition-colors hover:bg-parchment-100 hover:text-ink-800"
+                          >
+                            <EyeOff size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteRecallNote(note)}
+                            title="Delete note permanently"
+                            aria-label="Delete note"
+                            className="rounded-lg p-1 text-ink-400 transition-colors hover:bg-red-500/10 hover:text-red-600"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       </div>
 
                       {note.quote && (
@@ -1038,7 +1192,7 @@ function CoachHubWorkspace() {
                         type="button"
                         size="sm"
                         variant="primary"
-                        onClick={() => handleMarkRecalled(note)}
+                        onClick={() => void handleMarkRecalled(note)}
                       >
                         <CheckCircle2 size={13} />
                         Got It
@@ -1047,7 +1201,7 @@ function CoachHubWorkspace() {
                         type="button"
                         size="sm"
                         variant="outline"
-                        onClick={() => handlePromoteToAction(note)}
+                        onClick={() => openPromoteToAction(note)}
                       >
                         <Sparkles size={13} />
                         Turn Into Action
@@ -1147,6 +1301,96 @@ function CoachHubWorkspace() {
             </li>
           ))}
         </ul>
+      </StudioDialog>
+      {/* ================================================================= */}
+      {/* MODAL 3: TURN INSIGHT INTO CONCRETE ACTION                        */}
+      {/* ================================================================= */}
+      <StudioDialog
+        open={promoteNote !== null}
+        onClose={() => setPromoteNote(null)}
+        title="Turn Highlight Into Action"
+        subtitle="Write the concrete real-life step you will actually take from this insight"
+        maxWidthClass="max-w-lg"
+      >
+        {promoteNote && (
+          <form onSubmit={handleConfirmPromoteToAction} className="space-y-4">
+            <div className="rounded-xl border ml-hairline bg-parchment-50 p-3.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                Inspired by {bookMap.get(promoteNote.book_id)?.title ?? "Your Note"}
+                {promoteNote.anchor?.page ? ` · p.${promoteNote.anchor.page}` : ""}
+              </p>
+              <blockquote className="mt-1.5 line-clamp-4 border-l-2 border-oxblood-600/40 pl-3 font-display text-sm italic leading-relaxed text-ink-800">
+                &ldquo;{promoteNote.quote || promoteNote.body}&rdquo;
+              </blockquote>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-ink-800">
+                What concrete action will you take?
+              </label>
+              <textarea
+                autoFocus
+                required
+                rows={3}
+                value={promoteActionText}
+                onChange={(e) => setPromoteActionText(e.target.value)}
+                placeholder="e.g. Rewrite my offer headline before Friday using a clear guarantee, or spend 15 min praying over this passage tomorrow morning…"
+                className="ml-input mt-1.5"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-medium text-ink-700">
+                  Target Due Date (optional)
+                </label>
+                <input
+                  type="date"
+                  value={promoteDueDate}
+                  onChange={(e) => setPromoteDueDate(e.target.value)}
+                  className="ml-input mt-1"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-ink-700">
+                  Life Domain
+                </label>
+                <select
+                  value={promoteDomain}
+                  onChange={(e) =>
+                    setPromoteDomain(e.target.value as LifeDomain | "")
+                  }
+                  className="ml-input mt-1"
+                >
+                  <option value="">Auto from Book</option>
+                  {Object.entries(LIFE_DOMAINS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setPromoteNote(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={savingPromote || !promoteActionText.trim()}
+              >
+                <CheckSquare size={14} />
+                {savingPromote ? "Saving…" : "Save Action Item"}
+              </Button>
+            </div>
+          </form>
+        )}
       </StudioDialog>
     </main>
   );

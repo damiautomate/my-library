@@ -2,6 +2,7 @@ import {
   arrayRemove,
   arrayUnion,
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -200,6 +201,14 @@ export async function setStatus(
     }
   }
   await setDoc(ref, patch, { merge: true });
+}
+
+/** Remove a book completely from the user's personal shelf (deletes their reading_progress doc). */
+export async function removeFromShelf(
+  userId: string,
+  bookId: string,
+): Promise<void> {
+  await deleteDoc(doc(db, COL, progressId(userId, bookId)));
 }
 
 export async function setRatingAndNotes(

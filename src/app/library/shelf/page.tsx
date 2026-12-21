@@ -2,13 +2,23 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { BookOpen, Bookmark, Check, Pause, X as XIcon } from "lucide-react";
+import {
+  BookOpen,
+  Bookmark,
+  Check,
+  CheckCircle2,
+  MoreHorizontal,
+  Pause,
+  Trash2,
+  X as XIcon,
+} from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
-import { BookGrid } from "@/components/library/BookGrid";
+import { BookCover } from "@/components/library/BookCover";
 import { useAuth } from "@/contexts/AuthContext";
-import { getBook, listBooks } from "@/lib/books";
-import { watchUserProgress } from "@/lib/progress";
+import { listBooks } from "@/lib/books";
+import { removeFromShelf, setStatus, watchUserProgress } from "@/lib/progress";
+import { roomLabel } from "@/lib/taxonomy";
 import type { Book, ReadingProgressDoc, ReadingStatus } from "@/lib/types";
 
 const TABS: {
@@ -38,6 +48,13 @@ function ShelfContent() {
   const [books, setBooks] = useState<Map<string, Book>>(new Map());
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<ReadingStatus>("currently_reading");
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  function flash(msg: string) {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
+  }
 
   // Live progress updates for this user
   useEffect(() => {
@@ -45,14 +62,19 @@ function ShelfContent() {
     setLoading(true);
     return watchUserProgress(firebaseUser.uid, async (docs) => {
       setProgressDocs(docs);
-      // Resolve books referenced by progress docs. For Phase 3 we fetch the
-      // catalogue once and use a local map; for App 2 we'll switch to chunked
-      // documentId() IN queries.
       const all = await listBooks({ status: "published" });
       setBooks(new Map(all.map((b) => [b.id, b])));
       setLoading(false);
     });
   }, [firebaseUser]);
+
+  // Close action menu on outside click
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onClick = () => setOpenMenuId(null);
+    window.addEventListener("click", onClick);
+    return () => window.removeEventListener("click", onClick);
+  }, [openMenuId]);
 
   // Group progress docs by status
   const byStatus = useMemo(() => {
@@ -61,28 +83,38 @@ function ShelfContent() {
       if (!m.has(p.status)) m.set(p.status, []);
       m.get(p.status)!.push(p);
     }
-    // Most-recently-touched first within each group
     for (const arr of m.values()) {
       arr.sort((a, b) => {
-        const at = (a.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-        const bt = (b.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+        const at =
+          (a.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ??
+          0;
+        const bt =
+          (b.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ??
+          0;
         return bt - at;
       });
     }
     return m;
   }, [progressDocs]);
 
-  const tabBooks: Book[] = (byStatus.get(tab) ?? [])
-    .map((p) => books.get(p.book_id))
-    .filter((b): b is Book => !!b);
+  const tabItems = (byStatus.get(tab) ?? [])
+    .map((p) => {
+      const b = books.get(p.book_id);
+      return b ? { book: b, progress: p } : null;
+    })
+    .filter(
+      (x): x is { book: Book; progress: ReadingProgressDoc } => x !== null,
+    );
 
-  // Stats — Finished this year + total finished + currently reading count
+  // Stats
   const stats = useMemo(() => {
     const now = new Date();
     const thisYearStart = new Date(now.getFullYear(), 0, 1).getTime();
     const finished = progressDocs.filter((p) => p.status === "finished");
     const finishedThisYear = finished.filter((p) => {
-      const t = (p.finished_at as { toMillis?: () => number } | undefined)?.toMillis?.();
+      const t = (
+        p.finished_at as { toMillis?: () => number } | undefined
+      )?.toMillis?.();
       return t !== undefined && t >= thisYearStart;
     });
     return {
@@ -93,6 +125,29 @@ function ShelfContent() {
     };
   }, [progressDocs, byStatus]);
 
+  async function handleMoveStatus(book: Book, nextStatus: ReadingStatus) {
+    if (!firebaseUser) return;
+    setOpenMenuId(null);
+    try {
+      await setStatus(firebaseUser.uid, book.id, nextStatus);
+      const label = TABS.find((t) => t.key === nextStatus)?.label ?? nextStatus;
+      flash(`Moved "${book.title}" to ${label}.`);
+    } catch {
+      flash("Could not update shelf status — try again.");
+    }
+  }
+
+  async function handleRemove(book: Book) {
+    if (!firebaseUser) return;
+    setOpenMenuId(null);
+    try {
+      await removeFromShelf(firebaseUser.uid, book.id);
+      flash(`Removed "${book.title}" from your shelf.`);
+    } catch {
+      flash("Could not remove book — try again.");
+    }
+  }
+
   return (
     <main className="mx-auto max-w-6xl px-4 pb-20 pt-6 sm:px-6 lg:pt-8">
       <header className="mb-6">
@@ -101,8 +156,16 @@ function ShelfContent() {
         </h1>
         <p className="mt-0.5 text-sm text-ink-500">
           Track books you are actively reading, saving for next, or have completed.
+          Remove or move any book anytime.
         </p>
       </header>
+
+      {toast && (
+        <div className="mb-6 flex items-center gap-2 rounded-xl border border-forest-600/25 bg-forest-50 px-4 py-2.5 text-xs font-medium text-forest-700">
+          <CheckCircle2 size={14} />
+          {toast}
+        </div>
+      )}
 
       {/* Stats row */}
       <section className="mb-8 grid grid-cols-2 gap-3.5 md:grid-cols-4">
@@ -116,7 +179,7 @@ function ShelfContent() {
       </section>
 
       {/* Segmented Tabs */}
-      <nav className="mb-6 flex flex-wrap items-center gap-1 rounded-xl bg-parchment-100 p-1 w-fit">
+      <nav className="mb-6 flex w-fit flex-wrap items-center gap-1 rounded-xl bg-parchment-100 p-1">
         {TABS.map(({ key, label, Icon }) => {
           const count = byStatus.get(key)?.length ?? 0;
           const active = tab === key;
@@ -146,10 +209,111 @@ function ShelfContent() {
         <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
           Walking the aisles…
         </p>
-      ) : tabBooks.length === 0 ? (
+      ) : tabItems.length === 0 ? (
         <EmptyState tab={tab} />
       ) : (
-        <BookGrid books={tabBooks} />
+        <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
+          {tabItems.map(({ book, progress }, i) => {
+            const room = book.rooms?.[0];
+            const pct = progress.current_percent ?? 0;
+            const menuOpen = openMenuId === book.id;
+            return (
+              <div
+                key={book.id}
+                className="group relative flex flex-col gap-2 rounded-xl p-1.5 transition-colors hover:bg-parchment-100/50"
+              >
+                {/* Cover + Floating Quick Actions */}
+                <div className="relative aspect-[2/3] w-full overflow-hidden rounded-xl bg-parchment-100 shadow-book-cover ring-1 ring-black/[0.07] transition-all duration-200 group-hover:-translate-y-0.5 group-hover:shadow-paper-lg">
+                  <Link href={`/book/${book.id}/read`} className="block h-full w-full">
+                    <BookCover
+                      url={book.cover_url}
+                      alt={book.title}
+                      title={book.title}
+                      authors={book.authors}
+                      room={room}
+                      priority={i < 6}
+                    />
+                  </Link>
+
+                  {/* Progress pill at bottom-left */}
+                  {(pct > 0 || progress.current_page) && (
+                    <span className="pointer-events-none absolute bottom-2 left-2 rounded-full bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-xs">
+                      {pct > 0 ? `${pct}%` : `p.${progress.current_page}`}
+                    </span>
+                  )}
+
+                  {/* Quick Remove & Shelf Status Menu Trigger */}
+                  <div
+                    className="absolute right-1.5 top-1.5 flex items-center gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setOpenMenuId(menuOpen ? null : book.id)}
+                      title="Move or remove from shelf"
+                      aria-label={`Manage ${book.title} on shelf`}
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-950/70 text-white shadow-sm backdrop-blur-xs transition-colors hover:bg-slate-950"
+                    >
+                      <MoreHorizontal size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Dropdown Shelf Actions Menu */}
+                {menuOpen && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-2 top-10 z-30 w-44 rounded-xl border ml-hairline bg-surface p-1.5 text-xs shadow-paper-lg"
+                  >
+                    <p className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-ink-400">
+                      Move shelf
+                    </p>
+                    {TABS.filter((t) => t.key !== tab).map((t) => (
+                      <button
+                        key={t.key}
+                        type="button"
+                        onClick={() => void handleMoveStatus(book, t.key)}
+                        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-ink-700 hover:bg-parchment-100 hover:text-ink-900"
+                      >
+                        <t.Icon size={12} className="text-ink-500" />
+                        {t.label}
+                      </button>
+                    ))}
+                    <div className="my-1 border-t ml-hairline" />
+                    <button
+                      type="button"
+                      onClick={() => void handleRemove(book)}
+                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-semibold text-red-600 hover:bg-red-500/10"
+                    >
+                      <Trash2 size={12} />
+                      Remove from Shelf
+                    </button>
+                  </div>
+                )}
+
+                {/* Clean Metadata */}
+                <Link
+                  href={`/book/${book.id}`}
+                  className="flex flex-col gap-0.5 px-0.5"
+                >
+                  <h3 className="line-clamp-2 font-sans text-[13.5px] font-semibold leading-snug text-ink-900 transition-colors group-hover:text-oxblood-700">
+                    {book.title}
+                  </h3>
+                  {book.authors && book.authors.length > 0 && (
+                    <p className="line-clamp-1 text-xs text-ink-500">
+                      {book.authors.join(", ")}
+                    </p>
+                  )}
+                  {room && (
+                    <p className="mt-0.5 text-[11px] font-medium text-ink-400">
+                      {roomLabel(room).replace(/^The /, "")}
+                    </p>
+                  )}
+                </Link>
+              </div>
+            );
+          })}
+        </div>
       )}
     </main>
   );
@@ -187,8 +351,8 @@ function EmptyState({ tab }: { tab: ReadingStatus }) {
       title: "No bookmarks yet.",
       body: (
         <>
-          Marking a book as "Want to read" on its detail page adds it here for
-          later.
+          Marking a book as &ldquo;Want to read&rdquo; on its detail page adds
+          it here for later.
         </>
       ),
     },

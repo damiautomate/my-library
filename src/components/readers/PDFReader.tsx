@@ -38,6 +38,7 @@ import {
   Pencil,
   PenLine,
   Play,
+  RefreshCw,
   Rewind,
   ScrollText,
   Search,
@@ -51,6 +52,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import { useBookKaraoke } from "@/components/audio/BookAudioProvider";
 import { exportAnnotatedPdf } from "@/lib/annotated-pdf-export";
 import {
   GUEST_USER_ID,
@@ -133,8 +135,11 @@ export interface PDFReaderProps {
   onVoiceNudgeForward?: () => void;
   onPlayFromPage?: (page: number, snippet?: string) => void;
   onAskBookPassage?: (passage: string, page: number) => void;
+  onRetryLoad?: () => void;
   chapterMap?: EpubChapterMapping[];
   compact?: boolean;
+  zenMode?: boolean;
+  dockMinimized?: boolean;
 }
 
 interface TocNode {
@@ -244,8 +249,11 @@ export function PDFReader({
   onVoiceNudgeForward,
   onPlayFromPage,
   onAskBookPassage,
+  onRetryLoad,
   chapterMap,
   compact = false,
+  zenMode = false,
+  dockMinimized = false,
 }: PDFReaderProps) {
   const isGuest = userId === GUEST_USER_ID;
 
@@ -341,8 +349,27 @@ export function PDFReader({
   const programmaticScrollUntilRef = useRef<number>(0);
   const initialScrolledRef = useRef(false);
   const pinchStartRef = useRef<{ dist: number; baseScale: number } | null>(null);
+  const isPointerSelectingRef = useRef(false);
+  const pendingSingleScrollRef = useRef<{
+    page: number;
+    relY?: number;
+    forceCenter: boolean;
+  } | null>(null);
   const pageRef = useRef<number>(page);
   pageRef.current = page;
+
+  // Track pointer drags inside the reading stage so Follow NEVER yanks the scroll while selecting text!
+  useEffect(() => {
+    const onPointerUp = () => {
+      isPointerSelectingRef.current = false;
+    };
+    window.addEventListener("pointerup", onPointerUp, { passive: true });
+    window.addEventListener("pointercancel", onPointerUp, { passive: true });
+    return () => {
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, []);
 
   const saver = useMemo(
     () => makeDebouncedSaver(userId, bookId, 1200),
@@ -379,7 +406,7 @@ export function PDFReader({
     function measure() {
       if (!stageRef.current) return;
       const w = stageRef.current.clientWidth;
-      const maxReadable = compact ? w - 16 : Math.min(860, w - 36);
+      const maxReadable = compact ? w - 12 : Math.min(980, w - 24);
       setContainerWidth(Math.max(280, maxReadable));
     }
     measure();
@@ -393,7 +420,7 @@ export function PDFReader({
       ro?.disconnect();
       window.removeEventListener("resize", measure);
     };
-  }, [compact, dockOpen]);
+  }, [compact, dockOpen, zenMode]);
 
   const switchViewMode = useCallback((next: ViewMode) => {
     setViewMode(next);
@@ -477,55 +504,53 @@ export function PDFReader({
 
   // =========================================================================
   // EXACT CHAPTER READER STUDIO `scrollSpokenIntoView(pg, relY, forceCenter)`
-  // Keeps the active spoken word centered smoothly BOTH within a page AND across pages!
+  // Works reliably in BOTH Scroll mode AND Single-Page ('Page') mode,
+  // and NEVER hijacks the viewport while the user is selecting text!
   // =========================================================================
-  const scrollSpokenIntoView = useCallback(
-    (targetPage: number, relY?: number, forceCenter = false) => {
-      if (!numPages) return;
-      const clamped = Math.max(1, Math.min(numPages, targetPage));
-
-      if (clamped !== pageRef.current) {
-        setPage(clamped);
-        persistProgressRef.current(clamped);
-      }
-
-      if (viewMode === "single") {
-        // In single-page mode, scroll window if page is taller than viewport
-        const slot = pageSlotRefs.current.get(clamped);
-        if (!slot) return;
-        const slotRect = slot.getBoundingClientRect();
-        const yFrac = typeof relY === "number" ? relY : 0.15;
-        const targetClientY = slotRect.top + slotRect.height * yFrac;
-        const vpTop = isFullscreen ? 58 : 116;
-        const vpBottom = window.innerHeight - 134;
-        if (
-          forceCenter ||
-          targetClientY < vpTop + 44 ||
-          targetClientY > vpBottom - 76
-        ) {
-          const desiredY = vpTop + (vpBottom - vpTop) * 0.34;
-          const delta = targetClientY - desiredY;
-          programmaticScrollUntilRef.current = Date.now() + 700;
-          window.scrollBy({ top: delta, behavior: "smooth" });
-        }
-        return;
-      }
-
-      // Continuous vertical scroll mode
+  const scrollSlotToRelY = useCallback(
+    (
+      clamped: number,
+      relY: number | undefined,
+      forceCenter: boolean,
+      immediateTopIfSingleTurn = false,
+    ) => {
       const slot = pageSlotRefs.current.get(clamped);
-      if (!slot) return;
+      if (!slot) return false;
       const slotRect = slot.getBoundingClientRect();
-      const yFrac = typeof relY === "number" ? relY : 0.12;
+      if (slotRect.height < 40) return false;
+
+      const vpTop = isFullscreen || zenMode ? 20 : 96;
+      const vpBottom = window.innerHeight - (dockMinimized ? 28 : 96);
+
+      // On a single-page turn near the top of the new page, snap cleanly to the top of the page
+      if (
+        viewMode === "single" &&
+        (immediateTopIfSingleTurn || (typeof relY === "number" && relY < 0.22))
+      ) {
+        const yFrac = typeof relY === "number" ? Math.max(0, relY - 0.04) : 0;
+        const targetClientY = slotRect.top + slotRect.height * yFrac;
+        const desiredY = vpTop + 14;
+        const delta = targetClientY - desiredY;
+        if (Math.abs(delta) > 6) {
+          programmaticScrollUntilRef.current = Date.now() + 750;
+          if (isFullscreen && containerRef.current) {
+            containerRef.current.scrollBy({ top: delta, behavior: "smooth" });
+          } else {
+            window.scrollBy({ top: delta, behavior: "smooth" });
+          }
+        }
+        return true;
+      }
+
+      const yFrac = typeof relY === "number" ? relY : 0.14;
       const targetClientY = slotRect.top + slotRect.height * yFrac;
-      const vpTop = isFullscreen ? 58 : 116;
-      const vpBottom = window.innerHeight - 134;
 
       if (
         forceCenter ||
-        targetClientY < vpTop + 48 ||
-        targetClientY > vpBottom - 84
+        targetClientY < vpTop + 36 ||
+        targetClientY > vpBottom - 68
       ) {
-        const desiredY = vpTop + (vpBottom - vpTop) * 0.34;
+        const desiredY = vpTop + (vpBottom - vpTop) * 0.3;
         const delta = targetClientY - desiredY;
         programmaticScrollUntilRef.current = Date.now() + 750;
         if (isFullscreen && containerRef.current) {
@@ -534,8 +559,51 @@ export function PDFReader({
           window.scrollBy({ top: delta, behavior: "smooth" });
         }
       }
+      return true;
     },
-    [numPages, viewMode, isFullscreen],
+    [viewMode, isFullscreen, zenMode, dockMinimized],
+  );
+
+  const scrollSpokenIntoView = useCallback(
+    (targetPage: number, relY?: number, forceCenter = false) => {
+      if (!numPages) return;
+      // Never hijack viewport while user is dragging/holding a text selection!
+      if (!forceCenter) {
+        const sel = window.getSelection();
+        if (
+          isPointerSelectingRef.current ||
+          (sel && !sel.isCollapsed && sel.toString().trim().length > 0)
+        ) {
+          return;
+        }
+      }
+
+      const clamped = Math.max(1, Math.min(numPages, targetPage));
+      const turningPage = clamped !== pageRef.current;
+
+      if (turningPage) {
+        setPage(clamped);
+        persistProgressRef.current(clamped);
+      }
+
+      if (viewMode === "single" && turningPage) {
+        // Defer scroll until the new page renders in React & PDF.js!
+        pendingSingleScrollRef.current = {
+          page: clamped,
+          relY,
+          forceCenter: true,
+        };
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            scrollSlotToRelY(clamped, relY, true, true);
+          });
+        });
+        return;
+      }
+
+      scrollSlotToRelY(clamped, relY, forceCenter, false);
+    },
+    [numPages, viewMode, scrollSlotToRelY],
   );
 
   // Register Locate Speech handler with BookAudioProvider (used by Locate p.X & Follow toggle!)
@@ -546,41 +614,7 @@ export function PDFReader({
     return () => onRegisterLocate?.(null);
   }, [onRegisterLocate, scrollSpokenIntoView]);
 
-  // Trigger continuous Follow auto-scroll whenever spoken page OR sentence OR word line advances!
   const activeSpokenPage = spokenPage ?? currentReadingPage ?? null;
-  const activeRelY =
-    studioWordRect?.[1] ??
-    studioLineRects?.[0]?.[1] ??
-    studioVoiceBbox?.[1] ??
-    undefined;
-
-  const lastFollowedSentenceKeyRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!voicePlaying || !followSpeech || userDetachedFollow || !activeSpokenPage) {
-      return;
-    }
-    const lineBucket =
-      typeof activeRelY === "number" ? Math.round(activeRelY * 28) : 0;
-    const key = `${activeSpokenPage}:${spokenSentenceIndex ?? 0}:${lineBucket}`;
-    if (lastFollowedSentenceKeyRef.current === key) return;
-    lastFollowedSentenceKeyRef.current = key;
-    scrollSpokenIntoView(activeSpokenPage, activeRelY, false);
-  }, [
-    voicePlaying,
-    followSpeech,
-    userDetachedFollow,
-    activeSpokenPage,
-    spokenSentenceIndex,
-    activeRelY,
-    scrollSpokenIntoView,
-  ]);
-
-  // Reset followed key when paused or when Follow is re-attached
-  useEffect(() => {
-    if (!voicePlaying || !userDetachedFollow) {
-      lastFollowedSentenceKeyRef.current = null;
-    }
-  }, [voicePlaying, userDetachedFollow]);
 
   // Detect deliberate user scroll (wheel/touchmove) while listening -> detach Follow politely
   useEffect(() => {
@@ -1118,6 +1152,8 @@ export function PDFReader({
       const selPage = Number(pageHost.dataset.pageNum) || pageRef.current;
       const range = sel.getRangeAt(0);
       const rects = normalizeSelectionRects(range, pageEl.getBoundingClientRect());
+      // Politely pause Follow while the user holds a text selection so it NEVER jumps away!
+      onUserDetachFollow?.(true);
       setSelection({
         text,
         rect: range.getBoundingClientRect(),
@@ -1127,7 +1163,7 @@ export function PDFReader({
     }
     document.addEventListener("selectionchange", handleSelection);
     return () => document.removeEventListener("selectionchange", handleSelection);
-  }, []);
+  }, [onUserDetachFollow]);
 
   const handleMouseUpAutoMarkup = () => {
     if (
@@ -1380,15 +1416,24 @@ export function PDFReader({
           : undefined
       }
     >
-      {/* Persistent Document Toolbar (NEVER vanishes!) */}
+      {/* Isolated high-frequency Follow controller (prevents full PDFReader re-renders on every word tick!) */}
+      {!compact && (
+        <StudioFollowWatcher
+          userDetachedFollow={userDetachedFollow}
+          onScrollTo={scrollSpokenIntoView}
+        />
+      )}
+
+      {/* Persistent Document Toolbar (hidden cleanly in Zen Focus Mode for maximum book space!) */}
+      {!zenMode && (
       <div
         className={
-          "z-20 border-b ml-hairline bg-surface/95 px-3 py-2 backdrop-blur-md " +
+          "z-20 border-b ml-hairline bg-surface/95 px-3 py-1.5 backdrop-blur-md " +
           (compact
             ? "relative"
             : isFullscreen
               ? "sticky top-0"
-              : "sticky top-14")
+              : "sticky top-12")
         }
       >
         <div className="mx-auto flex max-w-[1520px] flex-wrap items-center justify-between gap-2">
@@ -1788,6 +1833,7 @@ export function PDFReader({
           </div>
         )}
       </div>
+      )}
 
       {/* Slim reading progress bar */}
       {numPages && (
@@ -1810,68 +1856,73 @@ export function PDFReader({
         {!compact && dockOpen && (
           <aside
             aria-label="Study Sidebar"
-            className="fixed bottom-[106px] left-0 top-[104px] z-30 flex w-[310px] max-w-[88vw] shrink-0 flex-col border-r ml-hairline bg-surface shadow-paper-lg lg:sticky lg:top-[104px] lg:z-10 lg:h-[calc(100vh-212px)] lg:shadow-none"
+            className={
+              "fixed left-0 z-30 flex w-[336px] max-w-[90vw] shrink-0 flex-col border-r ml-hairline bg-surface shadow-paper-lg lg:sticky lg:z-10 lg:shadow-none " +
+              (zenMode || isFullscreen
+                ? dockMinimized
+                  ? "bottom-0 top-0 lg:top-0 lg:h-screen"
+                  : "bottom-[80px] top-0 lg:top-0 lg:h-[calc(100vh-80px)]"
+                : dockMinimized
+                  ? "bottom-0 top-[90px] lg:top-[90px] lg:h-[calc(100vh-90px)]"
+                  : "bottom-[82px] top-[90px] lg:top-[90px] lg:h-[calc(100vh-172px)]")
+            }
           >
-            {/* Sidebar Header + 3 Crisp Tabs */}
-            <div className="border-b ml-hairline px-3.5 py-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <span className="text-sm font-bold text-ink-900">Study Dock</span>
-                  {isSmartToc && dockTab === "toc" && (
-                    <span className="rounded-full bg-oxblood-50 px-2 py-0.5 text-[0.62rem] font-semibold text-oxblood-700">
-                      Smart TOC
-                    </span>
-                  )}
+            {/* Compact Sidebar Header + 3 Crisp Tabs */}
+            <div className="border-b ml-hairline px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="grid flex-1 grid-cols-3 gap-1 rounded-xl bg-parchment-100 p-0.5 text-[0.72rem]">
+                  <button
+                    type="button"
+                    onClick={() => setDockTab("toc")}
+                    className={
+                      "rounded-lg py-1 font-semibold transition-colors " +
+                      (dockTab === "toc"
+                        ? "bg-surface text-ink-900 shadow-sm"
+                        : "text-ink-600 hover:text-ink-900")
+                    }
+                  >
+                    Contents
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDockTab("notes")}
+                    className={
+                      "rounded-lg py-1 font-semibold transition-colors " +
+                      (dockTab === "notes"
+                        ? "bg-surface text-ink-900 shadow-sm"
+                        : "text-ink-600 hover:text-ink-900")
+                    }
+                  >
+                    Notes ({notes.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDockTab("search")}
+                    className={
+                      "rounded-lg py-1 font-semibold transition-colors " +
+                      (dockTab === "search"
+                        ? "bg-surface text-ink-900 shadow-sm"
+                        : "text-ink-600 hover:text-ink-900")
+                    }
+                  >
+                    Find
+                  </button>
                 </div>
                 <button
                   type="button"
                   onClick={() => setDockOpen(false)}
-                  className="rounded-lg p-1 text-ink-500 hover:bg-parchment-100 hover:text-ink-900"
+                  className="shrink-0 rounded-lg p-1 text-ink-500 hover:bg-parchment-100 hover:text-ink-900"
                   title="Collapse Study Dock (Ctrl+B)"
                   aria-label="Close Study Dock"
                 >
                   <XIcon size={15} />
                 </button>
               </div>
-
-              <div className="mt-2.5 grid grid-cols-3 gap-1 rounded-xl bg-parchment-100 p-1 text-[0.72rem]">
-                <button
-                  type="button"
-                  onClick={() => setDockTab("toc")}
-                  className={
-                    "rounded-lg py-1 font-semibold transition-colors " +
-                    (dockTab === "toc"
-                      ? "bg-surface text-ink-900 shadow-sm"
-                      : "text-ink-600 hover:text-ink-900")
-                  }
-                >
-                  Contents
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDockTab("notes")}
-                  className={
-                    "rounded-lg py-1 font-semibold transition-colors " +
-                    (dockTab === "notes"
-                      ? "bg-surface text-ink-900 shadow-sm"
-                      : "text-ink-600 hover:text-ink-900")
-                  }
-                >
-                  Notes ({notes.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDockTab("search")}
-                  className={
-                    "rounded-lg py-1 font-semibold transition-colors " +
-                    (dockTab === "search"
-                      ? "bg-surface text-ink-900 shadow-sm"
-                      : "text-ink-600 hover:text-ink-900")
-                  }
-                >
-                  Find
-                </button>
-              </div>
+              {isSmartToc && dockTab === "toc" && (
+                <p className="mt-1 text-[0.62rem] font-medium text-oxblood-700">
+                  Smart Auto-Detected Chapters
+                </p>
+              )}
             </div>
 
             {/* TAB 1: Contents & Chapter Mastery */}
@@ -2070,7 +2121,10 @@ export function PDFReader({
         {/* Calm Recessed Reading Stage — ALWAYS CRISP & UNBLURRED BESIDE THE STUDY DOCK! */}
         <div
           ref={stageRef}
-          className="relative min-h-[calc(100vh-180px)] min-w-0 flex-1 overflow-x-auto bg-parchment-100/75 px-3 py-6 sm:px-6"
+          onPointerDown={() => {
+            isPointerSelectingRef.current = true;
+          }}
+          className="relative min-h-[calc(100vh-140px)] min-w-0 flex-1 overflow-x-auto bg-parchment-100/75 px-2.5 py-4 sm:px-5"
           style={{ touchAction: activeTool === "ink" ? "none" : "auto" }}
         >
           {/* Single-Page Mode Subtle Margin Arrows */}
@@ -2082,7 +2136,7 @@ export function PDFReader({
                 disabled={page <= 1}
                 aria-label="Previous page"
                 className="fixed left-4 top-1/2 z-10 hidden h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border ml-hairline bg-surface/90 text-ink-700 shadow-paper transition-all hover:scale-105 hover:bg-surface hover:text-ink-900 disabled:pointer-events-none disabled:opacity-0 xl:flex"
-                style={{ left: dockOpen ? "328px" : "16px" }}
+                style={{ left: dockOpen ? "352px" : "16px" }}
               >
                 <ChevronLeft size={20} />
               </button>
@@ -2100,6 +2154,7 @@ export function PDFReader({
 
           <div className="mx-auto flex flex-col items-center">
             <Document
+              key={url}
               file={url}
               onLoadSuccess={(info) => {
                 void handleLoadSuccess(
@@ -2118,13 +2173,28 @@ export function PDFReader({
                 </div>
               }
               error={
-                <div className="ml-card mx-auto my-12 max-w-md p-6 text-center">
+                <div className="ml-card mx-auto my-12 max-w-md space-y-3 p-6 text-center">
                   <p className="text-base font-semibold text-oxblood-700">
                     Could not load this PDF
                   </p>
-                  <p className="mt-2 text-xs text-ink-600">
-                    {loadError ?? "Network or file error while fetching the document."}
+                  <p className="text-xs text-ink-600">
+                    {loadError ?? "Network hiccup or expired session while fetching the document."}
                   </p>
+                  {onRetryLoad && (
+                    <div className="pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoadError(null);
+                          onRetryLoad();
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-oxblood-600 px-4 py-2 text-xs font-semibold text-white hover:bg-oxblood-700"
+                      >
+                        <RefreshCw size={13} />
+                        Retry Loading PDF
+                      </button>
+                    </div>
+                  )}
                 </div>
               }
               className="flex flex-col items-center gap-5"
@@ -2133,7 +2203,6 @@ export function PDFReader({
                 const shouldRender = renderedPagesSet.has(pg);
                 const pgHighlights = highlightsByPage.get(pg) ?? [];
                 const pgInk = inkAnnotations[String(pg)] ?? [];
-                const isSpokenPage = voicePlaying && activeSpokenPage === pg;
 
                 return (
                   <div
@@ -2144,7 +2213,7 @@ export function PDFReader({
                       else pageSlotRefs.current.delete(pg);
                     }}
                     onDoubleClick={(e) => handlePageDoubleClick(pg, e)}
-                    className="relative scroll-mt-32 overflow-hidden rounded-lg bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.05)] ring-1 ring-ink-900/5"
+                    className="relative scroll-mt-28 overflow-hidden rounded-lg bg-white shadow-[0_2px_12px_rgba(15,23,42,0.08),0_1px_3px_rgba(15,23,42,0.05)] ring-1 ring-ink-900/5"
                     style={{
                       width: renderWidth,
                       minHeight: shouldRender ? undefined : placeholderHeight,
@@ -2157,41 +2226,24 @@ export function PDFReader({
                           width={renderWidth}
                           renderTextLayer
                           renderAnnotationLayer
+                          onRenderSuccess={() => {
+                            const pending = pendingSingleScrollRef.current;
+                            if (pending && pending.page === pg) {
+                              pendingSingleScrollRef.current = null;
+                              requestAnimationFrame(() => {
+                                scrollSlotToRelY(
+                                  pg,
+                                  pending.relY,
+                                  pending.forceCenter,
+                                  true,
+                                );
+                              });
+                            }
+                          }}
                         />
 
-                        {/* =====================================================
-                            CHAPTER READER STUDIO EXACT WORD-BY-WORD KARAOKE LAYER
-                            Soft blue per-line .studio-sent-band + glowing amber .studio-word-pill!
-                            ===================================================== */}
-                        {isSpokenPage &&
-                          ((studioLineRects && studioLineRects.length > 0) ||
-                            studioWordRect) && (
-                            <div className="pointer-events-none absolute inset-0 z-[4]">
-                              {(studioLineRects ?? []).map((ln, idx) => (
-                                <div
-                                  key={`sent-${idx}`}
-                                  className="studio-sent-band"
-                                  style={{
-                                    left: `${Math.max(0, ln[0] * 100 - 0.35)}%`,
-                                    top: `${Math.max(0, ln[1] * 100 - 0.15)}%`,
-                                    width: `${Math.min(100, (ln[2] - ln[0]) * 100 + 0.7)}%`,
-                                    height: `${Math.max(1.2, (ln[3] - ln[1]) * 100 + 0.3)}%`,
-                                  }}
-                                />
-                              ))}
-                              {studioWordRect && (
-                                <div
-                                  className="studio-word-pill"
-                                  style={{
-                                    left: `${Math.max(0, studioWordRect[0] * 100 - 0.2)}%`,
-                                    top: `${Math.max(0, studioWordRect[1] * 100 - 0.12)}%`,
-                                    width: `${Math.max(1.2, (studioWordRect[2] - studioWordRect[0]) * 100 + 0.4)}%`,
-                                    height: `${Math.max(1.2, (studioWordRect[3] - studioWordRect[1]) * 100 + 0.24)}%`,
-                                  }}
-                                />
-                              )}
-                            </div>
-                          )}
+                        {/* Isolated Per-Page Word-by-Word Karaoke Overlay (only THIS page re-renders on word tick!) */}
+                        {!compact && <PageKaraokeOverlay page={pg} />}
 
                         {/* Saved Highlights & Underlines */}
                         {pgHighlights.length > 0 && (
@@ -2796,48 +2848,47 @@ function TocDockPanel({
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       {totalTop > 0 && (
-        <div className="border-b ml-hairline px-3.5 py-2.5">
-          <div className="flex items-center justify-between text-[0.7rem] text-ink-500">
-            <span>
-              {completedTop} of {totalTop} mastered
+        <div className="border-b ml-hairline px-3 py-1.5">
+          <div className="flex items-center justify-between gap-2 text-[0.68rem]">
+            <span className="font-medium text-ink-500">
+              {completedTop}/{totalTop} mastered ({masteryPct}%)
             </span>
-            <span className="font-semibold text-forest-700">{masteryPct}%</span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onMarkPrior}
+                className="inline-flex items-center gap-0.5 rounded-md border ml-hairline bg-parchment-50 px-1.5 py-0.5 text-[0.64rem] font-medium text-ink-700 hover:bg-parchment-100"
+                title="Mark all sections before your current page as completed"
+              >
+                <CheckCheck size={10} /> Prior
+              </button>
+              <button
+                type="button"
+                onClick={onToggleCurrent}
+                className="inline-flex items-center gap-0.5 rounded-md border ml-hairline bg-parchment-50 px-1.5 py-0.5 text-[0.64rem] font-medium text-ink-700 hover:bg-parchment-100"
+                title="Toggle completed status for current section"
+              >
+                <Check size={10} /> Current
+              </button>
+            </div>
           </div>
-          <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-200">
+          <div className="mt-1 h-1 overflow-hidden rounded-full bg-parchment-200">
             <div
               className="h-full bg-forest-600 transition-all"
               style={{ width: `${masteryPct}%` }}
             />
           </div>
-          <div className="mt-2 flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onMarkPrior}
-              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border ml-hairline bg-parchment-50 py-1 text-[0.68rem] font-medium text-ink-700 hover:bg-parchment-100"
-              title="Mark all sections before your current page as completed"
-            >
-              <CheckCheck size={11} /> ✓ Prior
-            </button>
-            <button
-              type="button"
-              onClick={onToggleCurrent}
-              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border ml-hairline bg-parchment-50 py-1 text-[0.68rem] font-medium text-ink-700 hover:bg-parchment-100"
-              title="Toggle completed status for current section"
-            >
-              <Check size={11} /> ✓ Current
-            </button>
-          </div>
         </div>
       )}
 
       {totalTop > 4 && (
-        <div className="border-b ml-hairline px-3 py-2">
+        <div className="border-b ml-hairline px-2.5 py-1.5">
           <input
             type="search"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter chapters or topics…"
-            className="w-full rounded-xl border ml-hairline bg-parchment-50 px-3 py-1.5 text-xs text-ink-900 focus:border-oxblood-600 focus:outline-none"
+            placeholder="Filter chapters…"
+            className="w-full rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-xs text-ink-900 focus:border-oxblood-600 focus:outline-none"
           />
         </div>
       )}
@@ -2971,4 +3022,85 @@ function TocEntry({
       )}
     </li>
   );
+}
+
+/**
+ * Isolated Karaoke Overlay — subscribes to high-frequency `BookKaraokeCtx`
+ * so ONLY the spoken page paints word-by-word highlights (zero lag across the rest of the UI!).
+ */
+function PageKaraokeOverlay({ page }: { page: number }) {
+  const k = useBookKaraoke();
+  if (!k.playing || k.spokenPage !== page) return null;
+  if (k.lineRects.length === 0 && !k.wordRect) return null;
+
+  return (
+    <div className="pointer-events-none absolute inset-0 z-[4]">
+      {k.lineRects.map((ln, idx) => (
+        <div
+          key={`sent-${idx}`}
+          className="studio-sent-band"
+          style={{
+            left: `${Math.max(0, ln[0] * 100 - 0.35)}%`,
+            top: `${Math.max(0, ln[1] * 100 - 0.15)}%`,
+            width: `${Math.min(100, (ln[2] - ln[0]) * 100 + 0.7)}%`,
+            height: `${Math.max(1.2, (ln[3] - ln[1]) * 100 + 0.3)}%`,
+          }}
+        />
+      ))}
+      {k.wordRect && (
+        <div
+          className="studio-word-pill"
+          style={{
+            left: `${Math.max(0, k.wordRect[0] * 100 - 0.2)}%`,
+            top: `${Math.max(0, k.wordRect[1] * 100 - 0.12)}%`,
+            width: `${Math.max(1.2, (k.wordRect[2] - k.wordRect[0]) * 100 + 0.4)}%`,
+            height: `${Math.max(1.2, (k.wordRect[3] - k.wordRect[1]) * 100 + 0.24)}%`,
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Isolated Follow Watcher — subscribes to high-frequency `BookKaraokeCtx` and calls
+ * `onScrollTo` only when the spoken page, sentence, or visual line bucket actually changes.
+ */
+function StudioFollowWatcher({
+  userDetachedFollow,
+  onScrollTo,
+}: {
+  userDetachedFollow: boolean;
+  onScrollTo: (page: number, relY?: number, forceCenter?: boolean) => void;
+}) {
+  const k = useBookKaraoke();
+  const lastKeyRef = useRef<string | null>(null);
+  const relY = k.wordRect?.[1] ?? k.lineRects[0]?.[1] ?? k.bbox?.[1];
+
+  useEffect(() => {
+    if (!k.playing || !userDetachedFollow) {
+      if (!k.playing) lastKeyRef.current = null;
+    }
+  }, [k.playing, userDetachedFollow]);
+
+  useEffect(() => {
+    if (!k.playing || !k.followSpeech || userDetachedFollow || !k.spokenPage) {
+      return;
+    }
+    const lineBucket = typeof relY === "number" ? Math.round(relY * 28) : 0;
+    const key = `${k.spokenPage}:${k.sentenceIndex ?? 0}:${lineBucket}`;
+    if (lastKeyRef.current === key) return;
+    lastKeyRef.current = key;
+    onScrollTo(k.spokenPage, relY, false);
+  }, [
+    k.playing,
+    k.followSpeech,
+    userDetachedFollow,
+    k.spokenPage,
+    k.sentenceIndex,
+    relY,
+    onScrollTo,
+  ]);
+
+  return null;
 }

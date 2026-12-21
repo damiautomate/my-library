@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { FieldValue } from "firebase-admin/firestore";
+import { FieldValue, Timestamp } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
-import type { StudioBookmark, StudioPageAnnotation } from "@/lib/types";
+import type { NoteRect, StudioBookmark, StudioPageAnnotation } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -16,6 +16,7 @@ interface DesktopBookPayload {
   sizeMB?: number;
   fileSig?: string;
   pageCount?: number;
+  isOnline?: boolean;
   place?: {
     page?: number; // 0-indexed on Desktop Chapter Reader
     sentence?: number;
@@ -34,12 +35,95 @@ interface DesktopBookPayload {
   annotationsUpdatedAt?: number;
 }
 
+const SWATCH_TO_HEX: Record<string, string> = {
+  yellow: "#E8C766",
+  gold: "#E8C766",
+  blue: "#6E97B8",
+  green: "#6FA07A",
+  pink: "#C98BA0",
+  rose: "#C98BA0",
+  violet: "#9B83B0",
+  plum: "#9B83B0",
+};
+
+function hexToSwatch(hex?: string | null): StudioPageAnnotation["color"] {
+  const h = (hex || "").toLowerCase();
+  if (h.includes("6e97") || h.includes("3b82")) return "blue";
+  if (h.includes("6fa0") || h.includes("10b9")) return "green";
+  if (h.includes("c98b") || h.includes("f43f")) return "pink";
+  if (h.includes("9b83") || h.includes("8b5c")) return "violet";
+  return "yellow";
+}
+
 function normTitle(s: string): string {
   return s
-    .toLowerCase()
+    .replace(/^_?oceanofpdf\.com[_-]?/i, "")
+    .replace(/\b(z-lib\.org|libgen|pdfdrive)\b/gi, "")
     .replace(/\.[a-z0-9]{2,4}$/i, "")
+    .replace(/[_]+/g, " ")
+    .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
+}
+
+function candidateTitleKeys(rawTitle?: string, rawFileName?: string): string[] {
+  const keys = new Set<string>();
+  const add = (s?: string) => {
+    if (!s) return;
+    const cleaned = s.replace(/\.[a-z0-9]{2,4}$/i, "");
+    const full = normTitle(cleaned);
+    if (full) keys.add(full);
+    // Split on " - " or " by " to separate "Book Title - Author Name"
+    const beforeDash = cleaned.split(/\s+[-–—]\s+/)[0];
+    if (beforeDash && beforeDash !== cleaned) {
+      const k = normTitle(beforeDash);
+      if (k.length >= 4) keys.add(k);
+    }
+    const beforeBy = cleaned.split(/\s+by\s+/i)[0];
+    if (beforeBy && beforeBy !== cleaned) {
+      const k = normTitle(beforeBy);
+      if (k.length >= 4) keys.add(k);
+    }
+  };
+  add(rawTitle);
+  add(rawFileName);
+  return Array.from(keys);
+}
+
+function safeDocIdPart(s: string): string {
+  return s.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+}
+
+function desktopRectsToNoteRects(
+  rects?: Array<[number, number, number, number]>,
+): NoteRect[] | null {
+  if (!Array.isArray(rects) || rects.length === 0) return null;
+  const out: NoteRect[] = [];
+  for (const r of rects) {
+    if (!Array.isArray(r) || r.length < 4) continue;
+    const x0 = Math.max(0, Math.min(1, Number(r[0]) || 0));
+    const y0 = Math.max(0, Math.min(1, Number(r[1]) || 0));
+    const x1 = Math.max(x0, Math.min(1, Number(r[2]) || x0));
+    const y1 = Math.max(y0, Math.min(1, Number(r[3]) || y0));
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w > 0.002 && h > 0.002) {
+      out.push({ x: x0, y: y0, w, h });
+    }
+  }
+  return out.length > 0 ? out.slice(0, 80) : null;
+}
+
+function noteRectsToDesktopRects(
+  rects?: NoteRect[] | null,
+): Array<[number, number, number, number]> | undefined {
+  if (!Array.isArray(rects) || rects.length === 0) return undefined;
+  return rects.map((r) => [
+    Number(r.x.toFixed(4)),
+    Number(r.y.toFixed(4)),
+    Number(Math.min(1, r.x + r.w).toFixed(4)),
+    Number(Math.min(1, r.y + r.h).toFixed(4)),
+  ]);
 }
 
 export async function POST(req: NextRequest) {
@@ -63,47 +147,86 @@ export async function POST(req: NextRequest) {
   }
 
   const onlineIds = Array.isArray(body.onlineDocIds) ? body.onlineDocIds : [];
-  const desktopBooks = body.books && typeof body.books === "object" ? body.books : {};
+  const onlineIdSet = new Set(onlineIds);
+  const desktopBooks =
+    body.books && typeof body.books === "object" ? body.books : {};
 
-  // Load existing books so we can deduplicate by desktop_doc_id or normalized title
+  // Load existing books so we can match by desktop_doc_id, exact normalized title, or smart title match
   const booksSnap = await adminDb.collection("books").get();
-  const byDesktopId = new Map<string, { id: string; data: Record<string, unknown> }>();
-  const byNormTitle = new Map<string, { id: string; data: Record<string, unknown> }>();
+  type CatalogRow = { id: string; norm: string; data: Record<string, unknown> };
+  const allRows: CatalogRow[] = [];
+  const byDesktopId = new Map<string, CatalogRow>();
+  const byNormTitle = new Map<string, CatalogRow>();
 
   for (const d of booksSnap.docs) {
     const data = d.data() as Record<string, unknown>;
+    const norm = typeof data.title === "string" ? normTitle(data.title) : "";
+    const row: CatalogRow = { id: d.id, norm, data };
+    allRows.push(row);
     if (typeof data.desktop_doc_id === "string" && data.desktop_doc_id) {
-      byDesktopId.set(data.desktop_doc_id, { id: d.id, data });
+      byDesktopId.set(data.desktop_doc_id, row);
     }
-    if (typeof data.title === "string" && data.title) {
-      byNormTitle.set(normTitle(data.title), { id: d.id, data });
+    if (norm) {
+      byNormTitle.set(norm, row);
     }
+  }
+
+  function findMatch(did: string, dBook: DesktopBookPayload): CatalogRow | undefined {
+    const direct = byDesktopId.get(did);
+    if (direct) return direct;
+    const keys = candidateTitleKeys(dBook.title, dBook.fileName);
+    for (const k of keys) {
+      const exact = byNormTitle.get(k);
+      if (exact) return exact;
+    }
+    // Containment fallback for titles >= 8 chars (e.g. "the force of freedom" vs "the force of freedom david oyedepo")
+    for (const k of keys) {
+      if (k.length < 8) continue;
+      for (const row of allRows) {
+        if (!row.norm || row.norm.length < 8) continue;
+        if (k.includes(row.norm) || row.norm.includes(k)) {
+          return row;
+        }
+      }
+    }
+    return undefined;
   }
 
   const needUpload: string[] = [];
   const needCover: Array<{ docId: string; bookId: string }> = [];
   const mergedBooks: Record<string, Record<string, unknown>> = {};
-  const matchedBooksSummary: Array<{ desktopDocId: string; libraryBookId: string; title: string }> =
-    [];
+  const matchedBooksSummary: Array<{
+    desktopDocId: string;
+    libraryBookId: string;
+    title: string;
+  }> = [];
 
-  for (const did of onlineIds) {
+  let syncedNotesCount = 0;
+  let syncedHighlightsCount = 0;
+
+  // Iterate ALL books in body.books (plus any onlineIds not yet present)
+  const allDocIds = Array.from(
+    new Set([...onlineIds, ...Object.keys(desktopBooks)]),
+  );
+
+  for (const did of allDocIds) {
     const dBook = desktopBooks[did];
     if (!dBook) continue;
+    const isOnlineBook = onlineIdSet.has(did) || Boolean(dBook.isOnline);
 
     // 1. Find matching My Library book
-    let match = byDesktopId.get(did);
-    if (!match && dBook.title) {
-      match = byNormTitle.get(normTitle(dBook.title));
-    }
+    const match = findMatch(did, dBook);
 
     if (!match || !match.data.pdf_url) {
-      needUpload.push(did);
+      if (isOnlineBook) {
+        needUpload.push(did);
+      }
       continue;
     }
 
     const bookId = match.id;
     const bookData = match.data;
-    if (!bookData.cover_url) {
+    if (isOnlineBook && !bookData.cover_url) {
       needCover.push({ docId: did, bookId });
     }
     matchedBooksSummary.push({
@@ -117,18 +240,27 @@ export async function POST(req: NextRequest) {
       await adminDb.collection("books").doc(bookId).update({
         desktop_doc_id: did,
         ...(dBook.fileSig ? { desktop_file_sig: dBook.fileSig } : {}),
-        ...(dBook.course && !bookData.course_tag ? { course_tag: dBook.course } : {}),
+        ...(dBook.course && !bookData.course_tag
+          ? { course_tag: dBook.course }
+          : {}),
         updated_at: FieldValue.serverTimestamp(),
       });
     }
 
     // 2. Two-way merge reading_progress/{ownerUid}_{bookId}
-    const progRef = adminDb.collection("reading_progress").doc(`${ownerUid}_${bookId}`);
+    const progRef = adminDb
+      .collection("reading_progress")
+      .doc(`${ownerUid}_${bookId}`);
     const progSnap = await progRef.get();
-    const prog = (progSnap.exists ? progSnap.data() : {}) as Record<string, unknown>;
+    const prog = (progSnap.exists ? progSnap.data() : {}) as Record<
+      string,
+      unknown
+    >;
 
     const cloudUpdatedMs =
-      (prog.last_read_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
+      (
+        prog.last_read_at as { toMillis?: () => number } | undefined
+      )?.toMillis?.() ?? 0;
     const cloudUpdatedSec = Math.floor(cloudUpdatedMs / 1000);
 
     const dPlace = dBook.place ?? {};
@@ -142,21 +274,46 @@ export async function POST(req: NextRequest) {
     };
     let shouldWriteCloud = false;
 
-    // Place merge (latest wins)
+    // Place merge (latest timestamp wins; preserve real desktop timestamp so recency ordering is exact!)
     const cloudWinsPlace = cloudUpdatedSec > dPlaceSec && progSnap.exists;
-    if (!cloudWinsPlace && (dPlaceSec > 0 || !progSnap.exists)) {
+    const hasDesktopProgress = dPage1 > 1 || Number(dPlace.sentence ?? 0) > 0;
+    if (
+      !cloudWinsPlace &&
+      (dPlaceSec > 0 || (!progSnap.exists && hasDesktopProgress))
+    ) {
       const totalPages = Number(bookData.page_count ?? dBook.pageCount ?? 0);
       writePatch.current_page = dPage1;
-      writePatch.max_page_reached = Math.max(Number(prog.max_page_reached ?? 0), dPage1);
+      writePatch.max_page_reached = Math.max(
+        Number(prog.max_page_reached ?? 0),
+        dPage1,
+      );
       if (totalPages > 0) {
-        writePatch.current_percent = Math.min(100, Math.round((dPage1 / totalPages) * 100));
+        writePatch.current_percent = Math.min(
+          100,
+          Math.round((dPage1 / totalPages) * 100),
+        );
       }
-      if (typeof dPlace.sentence === "number") writePatch.current_sentence = dPlace.sentence;
+      if (typeof dPlace.sentence === "number") {
+        writePatch.current_sentence = dPlace.sentence;
+      }
       if (dPlace.word !== undefined) writePatch.current_word = dPlace.word;
-      if (!prog.status || prog.status === "want_to_read") {
+      if (
+        !prog.status ||
+        prog.status === "want_to_read" ||
+        (prog.status === "paused" && dPlaceSec > cloudUpdatedSec)
+      ) {
         writePatch.status = "currently_reading";
       }
-      writePatch.last_read_at = FieldValue.serverTimestamp();
+      if (!prog.started_at) {
+        writePatch.started_at =
+          dPlaceSec > 0
+            ? Timestamp.fromMillis(Math.min(Date.now(), dPlaceSec * 1000))
+            : FieldValue.serverTimestamp();
+      }
+      writePatch.last_read_at =
+        dPlaceSec > 0
+          ? Timestamp.fromMillis(Math.min(Date.now(), dPlaceSec * 1000))
+          : FieldValue.serverTimestamp();
       shouldWriteCloud = true;
     }
 
@@ -172,18 +329,24 @@ export async function POST(req: NextRequest) {
       ? (prog.studied_chapters as string[])
       : [];
     const desktopStudied = Array.isArray(dBook.studied) ? dBook.studied : [];
-    const unionStudied = Array.from(new Set([...cloudStudied, ...desktopStudied])).slice(0, 1000);
+    const unionStudied = Array.from(
+      new Set([...cloudStudied, ...desktopStudied]),
+    ).slice(0, 1000);
     if (unionStudied.length !== cloudStudied.length) {
       writePatch.studied_chapters = unionStudied;
       shouldWriteCloud = true;
     }
 
     // Bookmarks merge (dedupe by 1-indexed page)
-    const cloudBms = Array.isArray(prog.bookmarks) ? (prog.bookmarks as StudioBookmark[]) : [];
+    const cloudBms = Array.isArray(prog.bookmarks)
+      ? (prog.bookmarks as StudioBookmark[])
+      : [];
     const desktopBms: StudioBookmark[] = Array.isArray(dBook.bookmarks)
       ? dBook.bookmarks.map((b) => ({
           page: Math.max(1, Number(b.page ?? 0) + 1),
-          title: String(b.title || b.label || `Page ${Number(b.page ?? 0) + 1}`),
+          title: String(
+            b.title || b.label || `Page ${Number(b.page ?? 0) + 1}`,
+          ),
           created_at_ms: Number(b.createdAt ?? Date.now()),
         }))
       : [];
@@ -191,36 +354,232 @@ export async function POST(req: NextRequest) {
     for (const b of [...desktopBms, ...cloudBms]) {
       bmByPage.set(b.page, b);
     }
-    const mergedBms = Array.from(bmByPage.values()).sort((a, b) => a.page - b.page);
+    const mergedBms = Array.from(bmByPage.values()).sort(
+      (a, b) => a.page - b.page,
+    );
     if (mergedBms.length !== cloudBms.length) {
       writePatch.bookmarks = mergedBms.slice(0, 500);
       shouldWriteCloud = true;
     }
 
-    // Ink/highlight annotations merge by page key
-    const cloudAnn =
+    // 3. Load unified book_notes for this user+book
+    const notesSnap = await adminDb
+      .collection("book_notes")
+      .where("user_book", "==", `${ownerUid}_${bookId}`)
+      .get();
+
+    const existingNoteDocs = new Map<string, Record<string, unknown>>();
+    const cloudPageNotes: Record<
+      string,
+      { text: string; updatedSec: number; docId: string }
+    > = {};
+    let maxCloudNoteSec = 0;
+
+    for (const nd of notesSnap.docs) {
+      const ndata = nd.data() as Record<string, unknown>;
+      existingNoteDocs.set(nd.id, ndata);
+      const anchor = (ndata.anchor ?? {}) as Record<string, unknown>;
+      const page1 = typeof anchor.page === "number" ? anchor.page : null;
+      const bodyText = typeof ndata.body === "string" ? ndata.body.trim() : "";
+      const noteType = String(ndata.type ?? "");
+      const upMs =
+        (
+          ndata.updated_at as { toMillis?: () => number } | undefined
+        )?.toMillis?.() ??
+        (
+          ndata.created_at as { toMillis?: () => number } | undefined
+        )?.toMillis?.() ??
+        0;
+      const upSec = Math.floor(upMs / 1000);
+      if (upSec > maxCloudNoteSec) maxCloudNoteSec = upSec;
+
+      // Only map non-highlight page notes into Desktop's page-notes dict
+      if (
+        page1 !== null &&
+        page1 >= 1 &&
+        bodyText &&
+        noteType !== "highlight" &&
+        !nd.id.startsWith(`${ownerUid}_deskhl_`)
+      ) {
+        const page0Key = String(page1 - 1);
+        const prev = cloudPageNotes[page0Key];
+        if (
+          !prev ||
+          nd.id.startsWith(`${ownerUid}_desk_`) ||
+          upSec >= prev.updatedSec
+        ) {
+          cloudPageNotes[page0Key] = {
+            text: bodyText,
+            updatedSec: upSec,
+            docId: nd.id,
+          };
+        }
+      }
+    }
+
+    // 4. Two-way merge Desktop Annotations (0-indexed pages) <-> Web ink_annotations (1-indexed) + book_notes!
+    const cloudInk1 =
       prog.ink_annotations && typeof prog.ink_annotations === "object"
         ? (prog.ink_annotations as Record<string, StudioPageAnnotation[]>)
         : {};
-    const desktopAnn =
-      dBook.annotations && typeof dBook.annotations === "object" ? dBook.annotations : {};
-    const mergedAnn: Record<string, StudioPageAnnotation[]> = { ...cloudAnn };
-    let annChanged = false;
-    for (const [pageKey, list] of Object.entries(desktopAnn)) {
-      if (!Array.isArray(list)) continue;
-      // Desktop uses 0-indexed page keys in annotations.json; normalize numeric keys cleanly
-      const existing = mergedAnn[pageKey] ?? [];
-      const byId = new Map<string, StudioPageAnnotation>();
-      for (const item of [...existing, ...list]) {
-        if (item && typeof item === "object" && item.id) byId.set(item.id, item);
+    const desktopAnn0 =
+      dBook.annotations && typeof dBook.annotations === "object"
+        ? dBook.annotations
+        : {};
+
+    const nextCloudInk1: Record<string, StudioPageAnnotation[]> = {
+      ...cloudInk1,
+    };
+    const mergedDesktopAnn0: Record<string, StudioPageAnnotation[]> = {};
+    let inkChanged = false;
+
+    const addToDesktopAnn0 = (page0Key: string, item: StudioPageAnnotation) => {
+      const list = mergedDesktopAnn0[page0Key] ?? [];
+      if (!list.some((x) => x.id === item.id)) {
+        list.push(item);
+        mergedDesktopAnn0[page0Key] = list;
       }
-      if (byId.size !== existing.length) {
-        mergedAnn[pageKey] = Array.from(byId.values());
-        annChanged = true;
+    };
+
+    // Process incoming desktop annotations (0-indexed keys -> 1-indexed web pages)
+    for (const [page0Key, list] of Object.entries(desktopAnn0)) {
+      if (!Array.isArray(list)) continue;
+      const page0 = Number(page0Key);
+      if (!Number.isInteger(page0) || page0 < 0) continue;
+      const page1 = page0 + 1;
+      const page1Key = String(page1);
+
+      for (const item of list) {
+        if (!item || typeof item !== "object" || !item.id) continue;
+        addToDesktopAnn0(page0Key, item);
+
+        // Ink strokes & direct callouts go into reading_progress.ink_annotations (1-indexed!)
+        if (item.type === "ink" || item.type === "text") {
+          const curList = nextCloudInk1[page1Key] ?? [];
+          if (!curList.some((x) => x.id === item.id)) {
+            nextCloudInk1[page1Key] = [...curList, item];
+            inkChanged = true;
+          }
+        }
+
+        // Highlights, Underlines, and Text Callouts ALSO sync into `book_notes` so they
+        // appear in Book Notebook, PDFReader highlights, AND Daily Recall!
+        const quoteText = typeof item.quote === "string" ? item.quote.trim() : "";
+        const commentText =
+          typeof item.comment === "string"
+            ? item.comment.trim()
+            : typeof item.text === "string"
+              ? item.text.trim()
+              : "";
+
+        if (
+          (item.type === "highlight" ||
+            item.type === "underline" ||
+            item.type === "text") &&
+          (quoteText || commentText)
+        ) {
+          const hlDocId = `${ownerUid}_deskhl_${bookId}_${safeDocIdPart(item.id)}`;
+          const prevNote = existingNoteDocs.get(hlDocId);
+          const hexColor = SWATCH_TO_HEX[item.color] ?? "#E8C766";
+          const noteRects = desktopRectsToNoteRects(item.rects);
+          const noteType =
+            item.type === "text"
+              ? "reflection"
+              : commentText && !quoteText
+                ? "reflection"
+                : "highlight";
+
+          const needsWrite =
+            !prevNote ||
+            String(prevNote.quote ?? "") !== quoteText ||
+            String(prevNote.body ?? "") !== commentText;
+
+          if (needsWrite) {
+            await adminDb
+              .collection("book_notes")
+              .doc(hlDocId)
+              .set(
+                {
+                  user_id: ownerUid,
+                  book_id: bookId,
+                  user_book: `${ownerUid}_${bookId}`,
+                  type: noteType,
+                  color: hexColor,
+                  quote: quoteText.slice(0, 45000),
+                  body: commentText.slice(0, 90000),
+                  done: null,
+                  starred: Boolean(prevNote?.starred ?? false),
+                  underline: item.type === "underline",
+                  anchor: {
+                    medium: "pdf",
+                    page: page1,
+                    chapter_index: null,
+                    chapter_title: null,
+                    paragraph_index: null,
+                    cfi: null,
+                    cfi_range: null,
+                    audio_seconds: null,
+                    rects: noteRects,
+                  },
+                  order:
+                    typeof prevNote?.order === "number"
+                      ? prevNote.order
+                      : page1 * 1000 + syncedHighlightsCount,
+                  updated_at: FieldValue.serverTimestamp(),
+                  ...(prevNote
+                    ? {}
+                    : { created_at: FieldValue.serverTimestamp() }),
+                },
+                { merge: true },
+              );
+            syncedHighlightsCount += 1;
+          }
+        }
       }
     }
-    if (annChanged) {
-      writePatch.ink_annotations = mergedAnn;
+
+    // Push Web ink_annotations (1-indexed) back into Desktop mergedDesktopAnn0 (0-indexed)
+    for (const [page1Key, list] of Object.entries(nextCloudInk1)) {
+      const page1 = Number(page1Key);
+      if (!Number.isInteger(page1) || page1 < 1 || !Array.isArray(list)) continue;
+      const page0Key = String(page1 - 1);
+      for (const item of list) {
+        if (item && typeof item === "object" && item.id) {
+          addToDesktopAnn0(page0Key, item);
+        }
+      }
+    }
+
+    // Push Web book_notes PDF highlights back into Desktop mergedDesktopAnn0 (0-indexed)
+    for (const [ndId, ndata] of existingNoteDocs.entries()) {
+      if (ndId.startsWith(`${ownerUid}_deskhl_`)) continue;
+      const anchor = (ndata.anchor ?? {}) as Record<string, unknown>;
+      const page1 = typeof anchor.page === "number" ? anchor.page : null;
+      const rects = anchor.rects as NoteRect[] | null | undefined;
+      if (
+        anchor.medium === "pdf" &&
+        page1 &&
+        page1 >= 1 &&
+        Array.isArray(rects) &&
+        rects.length > 0
+      ) {
+        const dRects = noteRectsToDesktopRects(rects);
+        if (!dRects) continue;
+        addToDesktopAnn0(String(page1 - 1), {
+          id: `web_${ndId}`,
+          type: ndata.underline ? "underline" : "highlight",
+          color: hexToSwatch(
+            typeof ndata.color === "string" ? ndata.color : null,
+          ),
+          rects: dRects,
+          quote: typeof ndata.quote === "string" ? ndata.quote : undefined,
+          comment: typeof ndata.body === "string" ? ndata.body : undefined,
+        });
+      }
+    }
+
+    if (inkChanged) {
+      writePatch.ink_annotations = nextCloudInk1;
       shouldWriteCloud = true;
     }
 
@@ -229,36 +588,10 @@ export async function POST(req: NextRequest) {
       await progRef.set(writePatch, { merge: true });
     }
 
-    // Page notes two-way merge via unified book_notes collection
+    // 5. Two-way merge Desktop page notes <-> Web book_notes
     const desktopNotesRaw =
       dBook.notes && typeof dBook.notes === "object" ? dBook.notes : {};
     const dNotesSec = Number(dBook.notesUpdatedAt ?? 0);
-    const notesSnap = await adminDb
-      .collection("book_notes")
-      .where("user_book", "==", `${ownerUid}_${bookId}`)
-      .get();
-
-    const cloudPageNotes: Record<string, { text: string; updatedSec: number; docId: string }> = {};
-    let maxCloudNoteSec = 0;
-    for (const nd of notesSnap.docs) {
-      const ndata = nd.data() as Record<string, unknown>;
-      const anchor = (ndata.anchor ?? {}) as Record<string, unknown>;
-      const page1 = typeof anchor.page === "number" ? anchor.page : null;
-      const bodyText = typeof ndata.body === "string" ? ndata.body.trim() : "";
-      if (page1 !== null && page1 >= 1 && bodyText) {
-        const page0Key = String(page1 - 1);
-        const upMs =
-          (ndata.updated_at as { toMillis?: () => number } | undefined)?.toMillis?.() ??
-          (ndata.created_at as { toMillis?: () => number } | undefined)?.toMillis?.() ??
-          0;
-        const upSec = Math.floor(upMs / 1000);
-        if (upSec > maxCloudNoteSec) maxCloudNoteSec = upSec;
-        const prev = cloudPageNotes[page0Key];
-        if (!prev || nd.id.startsWith(`${ownerUid}_desk_`) || upSec >= prev.updatedSec) {
-          cloudPageNotes[page0Key] = { text: bodyText, updatedSec: upSec, docId: nd.id };
-        }
-      }
-    }
 
     const mergedPageNotes: Record<string, string> = {};
     for (const [k, v] of Object.entries(cloudPageNotes)) {
@@ -272,7 +605,7 @@ export async function POST(req: NextRequest) {
       const existingCloud = cloudPageNotes[page0Key];
       const noteDocId = `${ownerUid}_desk_${bookId}_p${page0 + 1}`;
       if (text) {
-        if (!existingCloud || dNotesSec > existingCloud.updatedSec) {
+        if (!existingCloud || dNotesSec >= existingCloud.updatedSec) {
           mergedPageNotes[page0Key] = text;
           if (existingCloud?.text !== text) {
             await adminDb
@@ -284,7 +617,11 @@ export async function POST(req: NextRequest) {
                   book_id: bookId,
                   user_book: `${ownerUid}_${bookId}`,
                   type: "reflection",
+                  color: null,
+                  quote: "",
                   body: text,
+                  done: null,
+                  starred: false,
                   anchor: {
                     medium: "pdf",
                     page: page0 + 1,
@@ -293,48 +630,65 @@ export async function POST(req: NextRequest) {
                     paragraph_index: null,
                     cfi: null,
                     cfi_range: null,
-                    segment_index: null,
                     audio_seconds: null,
+                    rects: null,
                   },
                   order: (page0 + 1) * 1000,
                   updated_at: FieldValue.serverTimestamp(),
-                  ...(existingCloud ? {} : { created_at: FieldValue.serverTimestamp() }),
+                  ...(existingCloud
+                    ? {}
+                    : { created_at: FieldValue.serverTimestamp() }),
                 },
                 { merge: true },
               );
+            syncedNotesCount += 1;
           }
         }
       }
     }
 
-    // 3. Return cloud state to Desktop (converting 1-indexed web pages back to 0-indexed desktop pages)
+    // 6. Return merged state to Desktop (1-indexed web -> 0-indexed desktop)
     const finalPage1 = cloudWinsPlace ? cPage1 : dPage1;
     mergedBooks[did] = {
       libraryBookId: bookId,
       place: {
         page: Math.max(0, finalPage1 - 1),
         sentence: Number(
-          cloudWinsPlace ? (prog.current_sentence ?? 0) : (dPlace.sentence ?? 0),
+          cloudWinsPlace
+            ? (prog.current_sentence ?? 0)
+            : (dPlace.sentence ?? 0),
         ),
-        word: cloudWinsPlace ? (prog.current_word ?? null) : (dPlace.word ?? null),
+        word: cloudWinsPlace
+          ? (prog.current_word ?? null)
+          : (dPlace.word ?? null),
         updatedAt: Math.max(cloudUpdatedSec, dPlaceSec),
       },
       voice: String(
-        writePatch.preferred_voice ?? prog.preferred_voice ?? dBook.voice ?? "Ava",
+        writePatch.preferred_voice ??
+          prog.preferred_voice ??
+          dBook.voice ??
+          "Ava",
       ),
       voiceUpdatedAt: Math.max(cloudUpdatedSec, dVoiceSec),
       studied: unionStudied,
-      studiedUpdatedAt: Math.max(cloudUpdatedSec, Number(dBook.studiedUpdatedAt ?? 0)),
+      studiedUpdatedAt: Math.max(
+        cloudUpdatedSec,
+        Number(dBook.studiedUpdatedAt ?? 0),
+      ),
       bookmarks: mergedBms.map((b) => ({
         page: Math.max(0, b.page - 1),
         title: b.title,
         createdAt: b.created_at_ms,
       })),
-      bookmarksUpdatedAt: Math.max(cloudUpdatedSec, Number(dBook.bookmarksUpdatedAt ?? 0)),
+      bookmarksUpdatedAt: Math.max(
+        cloudUpdatedSec,
+        Number(dBook.bookmarksUpdatedAt ?? 0),
+      ),
       notes: mergedPageNotes,
       notesUpdatedAt: Math.max(maxCloudNoteSec, dNotesSec, cloudUpdatedSec),
-      annotations: mergedAnn,
+      annotations: mergedDesktopAnn0,
       annotationsUpdatedAt: Math.max(
+        maxCloudNoteSec,
         cloudUpdatedSec,
         Number(dBook.annotationsUpdatedAt ?? 0),
       ),
@@ -347,6 +701,12 @@ export async function POST(req: NextRequest) {
     needUpload,
     needCover,
     matched: matchedBooksSummary,
+    stats: {
+      matchedCount: matchedBooksSummary.length,
+      syncedNotesCount,
+      syncedHighlightsCount,
+      needUploadCount: needUpload.length,
+    },
     merged: {
       books: mergedBooks,
     },

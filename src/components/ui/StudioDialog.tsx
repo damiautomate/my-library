@@ -81,9 +81,9 @@ export function StudioDialog({
       ref={ref}
       {...({ closedby: "any" } as Record<string, string>)}
       aria-labelledby={titleId}
-      className={`studio-modal m-auto w-[94vw] ${maxWidthClass} rounded-2xl border ml-hairline bg-surface p-0 text-ink-900 shadow-paper-lg`}
+      className={`studio-modal m-auto max-h-[90vh] w-[94vw] ${maxWidthClass} overflow-hidden rounded-2xl border ml-hairline bg-surface p-0 text-ink-900 shadow-paper-lg open:flex open:flex-col`}
     >
-      <div className="flex items-start justify-between gap-3 border-b ml-hairline px-6 py-4">
+      <div className="flex shrink-0 items-start justify-between gap-3 border-b ml-hairline px-6 py-4">
         <div>
           <h2 id={titleId} className="font-sans text-base font-semibold text-ink-900">
             {title}
@@ -101,7 +101,7 @@ export function StudioDialog({
           <XIcon size={16} />
         </button>
       </div>
-      <div className="max-h-[80vh] overflow-y-auto px-6 py-5">{children}</div>
+      <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
     </dialog>
   );
 }

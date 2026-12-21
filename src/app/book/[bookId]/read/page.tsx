@@ -9,6 +9,8 @@ import {
   BookOpen,
   CheckCircle2,
   Columns2,
+  Eye,
+  EyeOff,
   FileText,
   Headphones,
   Loader2,
@@ -16,6 +18,7 @@ import {
   Palette,
   Pause,
   Play,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Timer,
@@ -93,6 +96,8 @@ function ReadContent() {
   const audio = useBookAudio();
   const [proxyUrls, setProxyUrls] = useState<Partial<Record<Mode, string>>>({});
   const [fileError, setFileError] = useState<string | null>(null);
+  const [fileReloadNonce, setFileReloadNonce] = useState(0);
+  const [zenMode, setZenMode] = useState(false);
 
   // Study Block Timer
   const [timerPresetMin, setTimerPresetMin] = useState<number>(() =>
@@ -141,23 +146,31 @@ function ReadContent() {
     return () => window.clearInterval(id);
   }, [timerRunning]);
 
-  // Offline-first file resolution
+  // Offline-first file resolution (supports forced token refresh retry on transient network failure!)
   useEffect(() => {
     if (!book || !firebaseUser) return;
     let cancelled = false;
     setFileError(null);
     (async () => {
+      if (fileReloadNonce > 0) {
+        try {
+          await firebaseUser.getIdToken(true);
+        } catch {}
+      }
       const next: Partial<Record<Mode, string>> = {};
+      const bust = fileReloadNonce > 0 ? `&r=${fileReloadNonce}` : "";
       if (book.pdf_url) {
         const offlinePdf = await getOfflineBookBlobUrl(book.id, "pdf");
-        next.pdf = offlinePdf ?? (await proxyFileUrl(book.id, "pdf"));
+        next.pdf =
+          offlinePdf ?? ((await proxyFileUrl(book.id, "pdf")) + bust);
       }
       if (book.epub_url) {
         const offlineEpub = await getOfflineBookBlobUrl(book.id, "epub");
-        next.epub = offlineEpub ?? (await proxyFileUrl(book.id, "epub"));
+        next.epub =
+          offlineEpub ?? ((await proxyFileUrl(book.id, "epub")) + bust);
       }
       if (book.audio_summary_url) {
-        next.audio = await proxyFileUrl(book.id, "audio");
+        next.audio = (await proxyFileUrl(book.id, "audio")) + bust;
       }
       if (!cancelled) setProxyUrls(next);
     })().catch((err) => {
@@ -170,7 +183,11 @@ function ReadContent() {
     return () => {
       cancelled = true;
     };
-  }, [book, firebaseUser]);
+  }, [book, firebaseUser, fileReloadNonce]);
+
+  const handleRetryFileLoad = useCallback(() => {
+    setFileReloadNonce((n) => n + 1);
+  }, []);
 
   // Split View secondary book resolver
   useEffect(() => {
@@ -200,17 +217,31 @@ function ReadContent() {
     };
   }, [splitOpen, splitBookId, book, proxyUrls.pdf]);
 
-  // Ctrl+\ toggles Split View
+  // Ctrl+\ toggles Split View, Z toggles Zen Focus Mode
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === "\\") {
         e.preventDefault();
         setSplitOpen((v) => !v);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        setZenMode((prev) => {
+          const next = !prev;
+          audio.setDockMinimized(next);
+          return next;
+        });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [audio]);
 
   useEffect(() => {
     if (!bookId) return;
@@ -296,9 +327,31 @@ function ReadContent() {
   );
 
   return (
-    <div className="min-h-screen bg-parchment-100/75 pb-36">
-      {/* ONE Clean Persistent Chapter-Reader-Style Top Workspace Bar */}
-      <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b ml-hairline bg-surface/95 px-3 backdrop-blur-md sm:px-5">
+    <div
+      className={
+        "min-h-screen bg-parchment-100/75 " +
+        (audio.dockMinimized ? "pb-12" : "pb-28")
+      }
+    >
+      {/* Floating Exit-Focus Pill when Zen Mode hides all top chrome */}
+      {zenMode && (
+        <button
+          type="button"
+          onClick={() => {
+            setZenMode(false);
+            audio.setDockMinimized(false);
+          }}
+          className="fixed right-4 top-3 z-40 inline-flex items-center gap-1.5 rounded-full border ml-hairline bg-surface/90 px-3 py-1.5 text-xs font-semibold text-ink-800 shadow-paper-lg backdrop-blur-md hover:bg-surface"
+          title="Exit Focus Mode (Z)"
+        >
+          <Eye size={13} className="text-oxblood-600" />
+          Show Controls
+        </button>
+      )}
+
+      {/* ONE Sleek Persistent Top Workspace Bar (48px — hidden in Zen Mode) */}
+      {!zenMode && (
+      <header className="sticky top-0 z-30 flex h-12 items-center justify-between gap-2 border-b ml-hairline bg-surface/95 px-3 backdrop-blur-md sm:px-5">
         {/* Left: Back + Book Title + Live % */}
         <div className="flex min-w-0 items-center gap-2.5">
           <Link
@@ -450,6 +503,19 @@ function ReadContent() {
             <span>Aa</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              setZenMode(true);
+              audio.setDockMinimized(true);
+            }}
+            className="inline-flex h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-700 hover:bg-parchment-100"
+            title="Focus / Hide Bars for full reading space (Z)"
+          >
+            <EyeOff size={13} />
+            <span className="hidden xl:inline">Focus</span>
+          </button>
+
           <Link
             href={`/book/${bookId}/notes`}
             className="inline-flex h-8 items-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-medium text-ink-700 hover:bg-parchment-100"
@@ -460,6 +526,7 @@ function ReadContent() {
           </Link>
         </div>
       </header>
+      )}
 
       {/* Mobile Format Switcher (only if multiple formats exist) */}
       {available.length > 1 && (
@@ -490,8 +557,16 @@ function ReadContent() {
       <main className={splitOpen && mode === "pdf" ? "grid grid-cols-1 lg:grid-cols-2" : ""}>
         <div>
           {fileError && (
-            <div className="mx-auto my-8 max-w-md rounded-2xl border border-oxblood-600/30 bg-oxblood-50 p-5 text-center text-sm text-oxblood-700">
-              {fileError}
+            <div className="mx-auto my-8 max-w-md space-y-3 rounded-2xl border border-oxblood-600/30 bg-oxblood-50 p-5 text-center text-sm text-oxblood-700">
+              <p>{fileError}</p>
+              <button
+                type="button"
+                onClick={handleRetryFileLoad}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-oxblood-600 px-4 py-2 text-xs font-semibold text-white hover:bg-oxblood-700"
+              >
+                <RefreshCw size={13} />
+                Retry
+              </button>
             </div>
           )}
 
@@ -505,12 +580,8 @@ function ReadContent() {
               onPdfDocReady={audio.registerPdfDoc}
               onRegisterLocate={audio.registerLocateHandler}
               currentReadingPage={audio.narratingPage}
-              spokenPage={audio.studioState?.page ?? audio.narratingPage}
-              spokenSentenceIndex={audio.studioState?.sentenceIndex ?? null}
-              studioLineRects={audio.studioState?.lineRects ?? []}
-              studioWordRect={audio.studioState?.wordRect ?? null}
-              studioVoiceBbox={audio.studioState?.bbox ?? null}
-              followSpeech={audio.studioState?.followSpeech ?? true}
+              spokenPage={audio.page ?? audio.narratingPage}
+              followSpeech={audio.followSpeech}
               userDetachedFollow={audio.userDetachedFollow}
               onUserDetachFollow={audio.setUserDetachedFollow}
               currentReadingParagraph={audio.narratingParagraph}
@@ -520,6 +591,7 @@ function ReadContent() {
                 setAskPassage(txt);
                 setAskOpen(true);
               }}
+              onRetryLoad={handleRetryFileLoad}
               onPercentChange={setLivePct}
               onPageChange={(p) => {
                 setLivePage(p);
@@ -527,6 +599,8 @@ function ReadContent() {
               }}
               chapterMap={book.epub_chapter_map}
               compact={splitOpen}
+              zenMode={zenMode}
+              dockMinimized={audio.dockMinimized}
             />
           )}
 

@@ -10,6 +10,9 @@ import {
   Calendar,
   Check,
   CheckSquare,
+  ChevronLeft,
+  ChevronRight,
+  EyeOff,
   Flame,
   Headphones,
   LayoutGrid,
@@ -17,6 +20,7 @@ import {
   Play,
   Sparkles,
   Stethoscope,
+  X as XIcon,
   Zap,
 } from "lucide-react";
 import { Header } from "@/components/library/Header";
@@ -27,8 +31,14 @@ import { RoomCard } from "@/components/library/RoomCard";
 import { useAuth } from "@/contexts/AuthContext";
 import { db } from "@/lib/firebase/client";
 import { listBooks } from "@/lib/books";
-import { watchUserProgress } from "@/lib/progress";
-import { updateNote, watchAllUserNotes } from "@/lib/notes";
+import { removeFromShelf, watchUserProgress } from "@/lib/progress";
+import {
+  isRecallDismissed,
+  RECALL_DISMISSED_MS,
+  recallSortHash,
+  updateNote,
+  watchAllUserNotes,
+} from "@/lib/notes";
 import { computeStreaks } from "@/lib/passport";
 import { watchReadingSprints, watchTimetableSlots } from "@/lib/planning";
 import { ROOM_KEYS, roomLabel, type Room } from "@/lib/taxonomy";
@@ -95,7 +105,18 @@ function TodayDeskWorkspace() {
   // Shelf interactive controls right on Today's Desk
   const [selectedRoom, setSelectedRoom] = useState<Room | "all">("all");
   const [shelfView, setShelfView] = useState<"books" | "rooms">("books");
-  const [recalledId, setRecalledId] = useState<string | null>(null);
+  const [recalledIds, setRecalledIds] = useState<Set<string>>(() => new Set());
+  const [recallIndex, setRecallIndex] = useState<number>(0);
+  const [recallDaySeed] = useState<number>(() => {
+    const d = new Date();
+    // Rotates naturally every 4 hours AND every day so Today's Daily Recall always stays fresh!
+    return (
+      d.getFullYear() * 100000 +
+      (d.getMonth() + 1) * 1000 +
+      d.getDate() * 10 +
+      Math.floor(d.getHours() / 4)
+    );
+  });
 
   useEffect(() => {
     listBooks({ status: "published" })
@@ -207,19 +228,40 @@ function TodayDeskWorkspace() {
     [allNotes],
   );
 
-  const dailyRecallGem = useMemo(() => {
-    const types = new Set(["insight", "highlight", "meditation", "reflection"]);
+  const recallCandidates = useMemo(() => {
+    const types = new Set([
+      "insight",
+      "highlight",
+      "meditation",
+      "reflection",
+      "summary",
+    ]);
+    const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000;
     const candidates = allNotes.filter(
       (n) =>
         types.has(n.type) &&
-        n.id !== recalledId &&
+        !isRecallDismissed(n) &&
+        !recalledIds.has(n.id) &&
         (n.quote?.trim() || n.body?.trim()),
     );
-    candidates.sort(
-      (a, b) => (a.last_recalled_ms ?? 0) - (b.last_recalled_ms ?? 0),
-    );
-    return candidates[0] ?? null;
-  }, [allNotes, recalledId]);
+    candidates.sort((a, b) => {
+      const aRecent = (a.last_recalled_ms ?? 0) > twelveHoursAgo ? 1 : 0;
+      const bRecent = (b.last_recalled_ms ?? 0) > twelveHoursAgo ? 1 : 0;
+      if (aRecent !== bRecent) return aRecent - bRecent;
+      return (
+        recallSortHash(a.id, recallDaySeed) - recallSortHash(b.id, recallDaySeed)
+      );
+    });
+    return candidates;
+  }, [allNotes, recalledIds, recallDaySeed]);
+
+  const dailyRecallGem =
+    recallCandidates.length > 0
+      ? recallCandidates[
+          ((recallIndex % recallCandidates.length) + recallCandidates.length) %
+            recallCandidates.length
+        ]
+      : null;
 
   const roomCounts = useMemo(() => {
     const m: Record<string, number> = {};
@@ -238,12 +280,28 @@ function TodayDeskWorkspace() {
   }, [books, selectedRoom]);
 
   async function handleQuickRecall(note: Note) {
-    setRecalledId(note.id);
+    setRecalledIds((prev) => new Set(prev).add(note.id));
     try {
       await updateNote(note.id, {
         last_recalled_ms: Date.now(),
         recall_count: (note.recall_count ?? 0) + 1,
       });
+    } catch {}
+  }
+
+  async function handleDismissRecall(note: Note) {
+    setRecalledIds((prev) => new Set(prev).add(note.id));
+    try {
+      await updateNote(note.id, {
+        last_recalled_ms: RECALL_DISMISSED_MS,
+      });
+    } catch {}
+  }
+
+  async function handleRemoveDeskBook(bookId: string) {
+    if (!firebaseUser) return;
+    try {
+      await removeFromShelf(firebaseUser.uid, bookId);
     } catch {}
   }
 
@@ -421,29 +479,42 @@ function TodayDeskWorkspace() {
                   </div>
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                     {otherActiveReads.map(({ book, progress }) => (
-                      <Link
+                      <div
                         key={book.id}
-                        href={`/book/${book.id}/read`}
-                        className="flex items-center gap-2.5 rounded-xl border ml-hairline bg-parchment-50/70 p-2 transition-colors hover:bg-parchment-100"
+                        className="group relative flex items-center gap-2.5 rounded-xl border ml-hairline bg-parchment-50/70 p-2 transition-colors hover:bg-parchment-100"
                       >
-                        <div className="h-11 w-8 flex-shrink-0 overflow-hidden rounded-md bg-parchment-200 shadow-2xs">
-                          <BookCover
-                            url={book.cover_url}
-                            alt={book.title}
-                            title={book.title}
-                            authors={book.authors}
-                            room={book.rooms?.[0]}
-                          />
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-xs font-semibold text-ink-900">
-                            {book.title}
-                          </p>
-                          <p className="text-[11px] text-ink-500">
-                            {progress.current_percent ?? 0}% read
-                          </p>
-                        </div>
-                      </Link>
+                        <Link
+                          href={`/book/${book.id}/read`}
+                          className="flex min-w-0 flex-1 items-center gap-2.5"
+                        >
+                          <div className="h-11 w-8 flex-shrink-0 overflow-hidden rounded-md bg-parchment-200 shadow-2xs">
+                            <BookCover
+                              url={book.cover_url}
+                              alt={book.title}
+                              title={book.title}
+                              authors={book.authors}
+                              room={book.rooms?.[0]}
+                            />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-ink-900">
+                              {book.title}
+                            </p>
+                            <p className="text-[11px] text-ink-500">
+                              {progress.current_percent ?? 0}% read
+                            </p>
+                          </div>
+                        </Link>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveDeskBook(book.id)}
+                          title="Remove from My Shelf"
+                          aria-label={`Remove ${book.title} from shelf`}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-ink-400 opacity-0 transition-opacity hover:bg-surface hover:text-red-600 group-hover:opacity-100"
+                        >
+                          <XIcon size={12} />
+                        </button>
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -575,21 +646,59 @@ function TodayDeskWorkspace() {
           <div className="ml-card p-5">
             {dailyRecallGem ? (
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-forest-700">
                     <Brain size={14} />
                     Daily Recall
+                    {recallCandidates.length > 1 && (
+                      <span className="font-normal text-ink-400">
+                        ({(((recallIndex % recallCandidates.length) + recallCandidates.length) % recallCandidates.length) + 1}/{recallCandidates.length})
+                      </span>
+                    )}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => handleQuickRecall(dailyRecallGem)}
-                    className="inline-flex items-center gap-1 rounded-full bg-forest-50 px-2.5 py-0.5 text-[11px] font-semibold text-forest-700 hover:bg-forest-100"
-                  >
-                    <Check size={11} />
-                    Got it
-                  </button>
+                  <div className="flex items-center gap-1">
+                    {recallCandidates.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setRecallIndex((i) => i - 1)}
+                          aria-label="Previous recall quote"
+                          title="Previous quote"
+                          className="rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
+                        >
+                          <ChevronLeft size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setRecallIndex((i) => i + 1)}
+                          aria-label="Next recall quote"
+                          title="Next quote"
+                          className="rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
+                        >
+                          <ChevronRight size={13} />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissRecall(dailyRecallGem)}
+                      aria-label="Hide from Daily Recall"
+                      title="Remove from Daily Recall"
+                      className="rounded-lg p-1 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
+                    >
+                      <EyeOff size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleQuickRecall(dailyRecallGem)}
+                      className="inline-flex items-center gap-1 rounded-full bg-forest-50 px-2.5 py-0.5 text-[11px] font-semibold text-forest-700 hover:bg-forest-100"
+                    >
+                      <Check size={11} />
+                      Got it
+                    </button>
+                  </div>
                 </div>
-                <p className="line-clamp-2 font-display text-[15px] italic leading-snug text-ink-900">
+                <p className="line-clamp-3 font-display text-[15px] italic leading-snug text-ink-900">
                   &ldquo;{dailyRecallGem.quote || dailyRecallGem.body}&rdquo;
                 </p>
                 <div className="flex items-center justify-between text-[11px] text-ink-500">

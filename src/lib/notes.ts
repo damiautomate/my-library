@@ -26,6 +26,23 @@ import type {
 
 const COL = "book_notes";
 
+/** Sentinel `last_recalled_ms` (year 2255) marking a note hidden from Daily Recall without deleting it. */
+export const RECALL_DISMISSED_MS = 9_000_000_000_000;
+
+export function isRecallDismissed(note: { last_recalled_ms?: number | null }): boolean {
+  return (note.last_recalled_ms ?? 0) >= RECALL_DISMISSED_MS;
+}
+
+/** Deterministic daily + session hash so Daily Recall rotates fresh quotes every day & shuffle. */
+export function recallSortHash(noteId: string, seed: number): number {
+  let h = 2166136261 ^ seed;
+  for (let i = 0; i < noteId.length; i++) {
+    h ^= noteId.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
 // ============================================================
 // CATALOG — note types & highlight colours
 // ============================================================

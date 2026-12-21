@@ -29,6 +29,7 @@ import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
 import { LifeBalanceRadar } from "@/components/planning/LifeBalanceRadar";
 import { Button } from "@/components/ui/Button";
+import { SearchableBookPicker } from "@/components/ui/SearchableBookPicker";
 import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { db } from "@/lib/firebase/client";
@@ -147,8 +148,8 @@ function ReadingPlanWorkspace() {
   const [sprintBook2, setSprintBook2] = useState("");
   const [sprintCustomTitle, setSprintCustomTitle] = useState("");
   const [sprintStart, setSprintStart] = useState(() => localYmd(new Date()));
-  const [sprintDays, setSprintDays] = useState<1 | 2 | 3>(2);
-  const [sprintHours, setSprintHours] = useState(4.5);
+  const [sprintDays, setSprintDays] = useState<number>(2);
+  const [sprintHours, setSprintHours] = useState(3);
   const [sprintRecurrence, setSprintRecurrence] = useState(
     "Every 2 weeks (Weekend Immersion)",
   );
@@ -1629,18 +1630,13 @@ function ReadingPlanWorkspace() {
             <label className="block text-xs font-medium text-ink-700">
               Assign Book (optional)
             </label>
-            <select
+            <SearchableBookPicker
+              books={books}
               value={slotBookId}
-              onChange={(e) => setSlotBookId(e.target.value)}
-              className="ml-input mt-1"
-            >
-              <option value="">— Choose book when session starts —</option>
-              {books.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.title}
-                </option>
-              ))}
-            </select>
+              onChange={setSlotBookId}
+              placeholder="Search your library to assign a book…"
+              emptyLabel="— Choose book when session starts —"
+            />
           </div>
 
           <div>
@@ -1731,52 +1727,41 @@ function ReadingPlanWorkspace() {
       </StudioDialog>
 
       {/* ================================================================= */}
-      {/* MODAL 2: CREATE 1–2 DAY INTENSE SPRINT                            */}
+      {/* MODAL 2: CREATE CUSTOM MULTI-DAY READING SPRINT                   */}
       {/* ================================================================= */}
       <StudioDialog
         open={sprintModalOpen}
         onClose={() => setSprintModalOpen(false)}
-        title="New 1–2 Day Reading Sprint"
-        subtitle="Divide 1 or 2 books into page-ranged Morning, Afternoon & Evening immersion blocks"
+        title="New Reading Sprint"
+        subtitle="Divide 1 or 2 books into structured daily page-ranged blocks (1 to 30 days)"
         maxWidthClass="max-w-lg"
       >
         <form onSubmit={handleCreateSprint} className="space-y-4">
           <div>
             <label className="block text-xs font-medium text-ink-700">
-              Book 1 (from your library)
+              Book 1 (search your library)
             </label>
-            <select
+            <SearchableBookPicker
+              books={books}
               value={sprintBook1}
-              onChange={(e) => setSprintBook1(e.target.value)}
-              className="ml-input mt-1"
-            >
-              <option value="">— Select Book 1 —</option>
-              {books.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.title} {b.page_count ? `(${b.page_count} pp.)` : ""}
-                </option>
-              ))}
-            </select>
+              onChange={setSprintBook1}
+              placeholder="Search Book 1 by title or author…"
+              emptyLabel="— No Book 1 selected —"
+            />
           </div>
 
           <div>
             <label className="block text-xs font-medium text-ink-700">
               Book 2 (optional — for a 2-book sprint)
             </label>
-            <select
+            <SearchableBookPicker
+              books={books}
               value={sprintBook2}
-              onChange={(e) => setSprintBook2(e.target.value)}
-              className="ml-input mt-1"
-            >
-              <option value="">— Single-book sprint —</option>
-              {books
-                .filter((b) => b.id !== sprintBook1)
-                .map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.title} {b.page_count ? `(${b.page_count} pp.)` : ""}
-                  </option>
-                ))}
-            </select>
+              onChange={setSprintBook2}
+              excludeBookId={sprintBook1}
+              placeholder="Search optional Book 2…"
+              emptyLabel="— Single-book sprint —"
+            />
           </div>
 
           {!sprintBook1 && !sprintBook2 && (
@@ -1801,7 +1786,7 @@ function ReadingPlanWorkspace() {
               <input
                 value={sprintTitle}
                 onChange={(e) => setSprintTitle(e.target.value)}
-                placeholder="e.g. Weekend Business Breakthrough"
+                placeholder="e.g. 7-Day Business Breakthrough"
                 className="ml-input mt-1"
               />
             </div>
@@ -1818,7 +1803,47 @@ function ReadingPlanWorkspace() {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-3">
+          {/* Sprint Duration Presets + Custom Days (1-30) */}
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-ink-700">
+              Sprint Duration (Days)
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[1, 2, 3, 5, 7, 14, 21].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setSprintDays(d)}
+                  className={
+                    "rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-colors " +
+                    (sprintDays === d
+                      ? "bg-oxblood-600 text-white"
+                      : "bg-parchment-100 text-ink-700 hover:bg-parchment-200")
+                  }
+                >
+                  {d}d
+                </button>
+              ))}
+              <div className="ml-auto flex items-center gap-1.5">
+                <span className="text-[11px] text-ink-500">Custom:</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  aria-label="Custom sprint days"
+                  value={sprintDays}
+                  onChange={(e) =>
+                    setSprintDays(
+                      Math.max(1, Math.min(30, Number(e.target.value) || 1)),
+                    )
+                  }
+                  className="ml-input !w-16 !py-1 text-center text-xs font-semibold"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-ink-700">
                 Start Date
@@ -1832,29 +1857,13 @@ function ReadingPlanWorkspace() {
             </div>
             <div>
               <label className="block text-xs font-medium text-ink-700">
-                Duration
-              </label>
-              <select
-                value={sprintDays}
-                onChange={(e) =>
-                  setSprintDays(Number(e.target.value) as 1 | 2 | 3)
-                }
-                className="ml-input mt-1"
-              >
-                <option value={1}>1 Day</option>
-                <option value={2}>2 Days</option>
-                <option value={3}>3 Days</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-ink-700">
                 Hours / Day
               </label>
               <input
                 type="number"
                 step={0.5}
-                min={2}
-                max={10}
+                min={0.5}
+                max={12}
                 value={sprintHours}
                 onChange={(e) => setSprintHours(Number(e.target.value))}
                 className="ml-input mt-1"
@@ -1862,7 +1871,7 @@ function ReadingPlanWorkspace() {
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="sticky bottom-0 -mx-6 -mb-5 flex justify-end gap-2 border-t ml-hairline bg-surface px-6 py-3.5">
             <Button
               type="button"
               variant="ghost"
@@ -1879,7 +1888,7 @@ function ReadingPlanWorkspace() {
               }
             >
               <Zap size={14} />
-              Launch Sprint
+              Launch {sprintDays}-Day Sprint
             </Button>
           </div>
         </form>
