@@ -85,7 +85,7 @@ export interface StudioNarrationState {
 interface StudioNeuralPlayerProps {
   book: Book;
   userId: string;
-  idTokenGetter: () => Promise<string | null>;
+  idTokenGetter: (forceRefresh?: boolean) => Promise<string | null>;
   sharedPdfDoc?: PdfJsDocLike | null;
   initialPage?: number;
   initialSentence?: number;
@@ -165,6 +165,10 @@ export function StudioNeuralPlayer({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUnlockedRef = useRef(false);
   const blobUrlRef = useRef<string | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const lastAudioTimeRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const activeStartsRef = useRef<number[]>([]);
   const activeWordsRef = useRef<string[]>([]);
   const playingRef = useRef(false);
@@ -501,11 +505,22 @@ export function StudioNeuralPlayer({
       setPlaying(false);
       setLoadingClip(false);
 
+      // Abort any in-flight mobile TTS or prefetch requests immediately
+      try {
+        fetchAbortRef.current?.abort();
+        fetchAbortRef.current = null;
+      } catch {}
+      try {
+        prefetchAbortRef.current?.abort();
+        prefetchAbortRef.current = null;
+      } catch {}
+
       const el = audioRef.current;
       let savedSec = pausedTimeSecRef.current;
       if (el) {
         el.onended = null;
         el.onerror = null;
+        el.onstalled = null;
         if (preserveExactPosition && Number.isFinite(el.currentTime) && el.currentTime > 0) {
           savedSec = el.currentTime;
           pausedTimeSecRef.current = savedSec;
@@ -703,32 +718,15 @@ export function StudioNeuralPlayer({
 
       const sentence = sents[si];
 
-      // Lookahead prefetch next 2 sentences silently in background
-      void (async () => {
-        try {
-          const idTok = await idTokenGetter();
-          const nxt1 = await resolveAdjacentCursor(m, pg, si, 1);
-          if (nxt1 && myGen === jobGenRef.current) {
-            await fetchOrCacheStudioTts({
-              text: nxt1.text,
-              voice: activeVoice,
-              speed: activeSpeed,
-              idToken: idTok,
-              bookId: book.id,
-            });
-            const nxt2 = await resolveAdjacentCursor(m, nxt1.page, nxt1.sent, 1);
-            if (nxt2 && myGen === jobGenRef.current) {
-              await fetchOrCacheStudioTts({
-                text: nxt2.text,
-                voice: activeVoice,
-                speed: activeSpeed,
-                idToken: idTok,
-                bookId: book.id,
-              });
-            }
-          }
-        } catch {}
-      })();
+      // Abort previous in-flight fetches so mobile connections never pile up or choke
+      try {
+        fetchAbortRef.current?.abort();
+      } catch {}
+      try {
+        prefetchAbortRef.current?.abort();
+      } catch {}
+      const mainAbort = new AbortController();
+      fetchAbortRef.current = mainAbort;
 
       const advanceAfterFinish = async () => {
         if (myGen !== jobGenRef.current || !playingRef.current) return;
@@ -755,16 +753,54 @@ export function StudioNeuralPlayer({
       };
       advanceAfterFinishRef.current = advanceAfterFinish;
 
+      // Resilient synthesis with automatic 401 token refresh + transient retry so phones never freeze in loading
+      const fetchClipResilient = async () => {
+        let forceRefresh = false;
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (myGen !== jobGenRef.current) return null;
+          try {
+            const idToken = await idTokenGetter(forceRefresh);
+            if (myGen !== jobGenRef.current) return null;
+            return await fetchOrCacheStudioTts({
+              text: sentence.text,
+              voice: activeVoice,
+              speed: activeSpeed,
+              idToken,
+              bookId: book.id,
+              signal: mainAbort.signal,
+              timeoutMs: 14_000,
+            });
+          } catch (err) {
+            lastErr = err;
+            if (myGen !== jobGenRef.current) return null;
+            const status = (err as { status?: number })?.status;
+            const msg = err instanceof Error ? err.message : String(err);
+            // Skip punctuation-only / non-speakable fragments automatically instead of stopping!
+            if (msg.toLowerCase().includes("no speakable text")) {
+              return "SKIP" as const;
+            }
+            if (status === 401 && !forceRefresh) {
+              forceRefresh = true;
+              continue;
+            }
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 450 + attempt * 650));
+              continue;
+            }
+          }
+        }
+        throw lastErr ?? new Error("Voice synthesis failed");
+      };
+
       try {
-        const idToken = await idTokenGetter();
-        const clip = await fetchOrCacheStudioTts({
-          text: sentence.text,
-          voice: activeVoice,
-          speed: activeSpeed,
-          idToken,
-          bookId: book.id,
-        });
-        if (myGen !== jobGenRef.current) return;
+        const clip = await fetchClipResilient();
+        if (myGen !== jobGenRef.current || clip === null) return;
+        if (clip === "SKIP") {
+          setLoadingClip(false);
+          await advanceAfterFinish();
+          return;
+        }
 
         setLoadingClip(false);
         setEngineUsed(clip.engine ?? "edge");
@@ -785,6 +821,7 @@ export function StudioNeuralPlayer({
         }
         audio.muted = false;
         audio.src = objUrl;
+        audio.load();
         audio.playbackRate = clip.engine === "polly" ? activeSpeed : 1.0;
         loadedClipKeyRef.current = `${pg}:${si}:${activeVoice}:${activeSpeed}`;
 
@@ -808,7 +845,7 @@ export function StudioNeuralPlayer({
               resolve();
             };
             audio.addEventListener("loadedmetadata", onMeta, { once: true });
-            setTimeout(resolve, 400);
+            setTimeout(resolve, 450);
           });
           if (myGen !== jobGenRef.current) return;
           const maxSeek =
@@ -824,27 +861,64 @@ export function StudioNeuralPlayer({
           void advanceAfterFinish();
         };
         audio.onerror = () => {
-          if (myGen === jobGenRef.current) {
-            setErrorMessage("Audio playback interrupted. Tap Retry.");
-            stopPlayback(true);
+          if (myGen === jobGenRef.current && playingRef.current) {
+            // Auto-recover once from a transient mobile audio decode hiccup instead of stopping!
+            void playCursor(pg, si, {
+              resumeSeconds: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+              resumeWord: curWordIdxRef.current,
+            });
           }
         };
+        audio.onstalled = () => {
+          if (myGen === jobGenRef.current && playingRef.current && audio.paused) {
+            void audio.play().catch(() => {});
+          }
+        };
+
+        lastAudioTimeRef.current = { t: audio.currentTime || 0, at: Date.now() };
         await audio.play();
+
+        // Prefetch ONLY the single next sentence AFTER active audio is already playing (zero mobile bandwidth contention!)
+        const prefAbort = new AbortController();
+        prefetchAbortRef.current = prefAbort;
+        void (async () => {
+          try {
+            const nxt1 = await resolveAdjacentCursor(m, pg, si, 1);
+            if (nxt1 && myGen === jobGenRef.current && !prefAbort.signal.aborted) {
+              const idTok = await idTokenGetter(false);
+              if (myGen === jobGenRef.current && !prefAbort.signal.aborted) {
+                await fetchOrCacheStudioTts({
+                  text: nxt1.text,
+                  voice: activeVoice,
+                  speed: activeSpeed,
+                  idToken: idTok,
+                  bookId: book.id,
+                  signal: prefAbort.signal,
+                  timeoutMs: 12_000,
+                });
+              }
+            }
+          } catch {}
+        })();
       } catch (err) {
         if (myGen !== jobGenRef.current) return;
         setLoadingClip(false);
         const msg = err instanceof Error ? err.message : String(err);
 
-        // If truly offline, fall back gracefully to local browser speechSynthesis
-        const isOffline =
-          typeof navigator !== "undefined" && navigator.onLine === false;
-        if (isOffline && typeof window !== "undefined" && "speechSynthesis" in window) {
+        // Fall back seamlessly to local device speechSynthesis whenever offline OR cloud neural TTS temporarily fails
+        const canLocalSpeak =
+          typeof window !== "undefined" &&
+          "speechSynthesis" in window &&
+          !msg.includes("NotAllowedError") &&
+          !msg.toLowerCase().includes("interact");
+        if (canLocalSpeak) {
           try {
             window.speechSynthesis.cancel();
             const utter = new SpeechSynthesisUtterance(sentence.text);
             utter.rate = Math.max(0.6, Math.min(2.0, activeSpeed));
             const words = sentence.words;
             activeWordsRef.current = words;
+            setEngineUsed("device");
             utter.onboundary = (ev) => {
               if (ev.name === "word" && typeof ev.charIndex === "number") {
                 const prefix = sentence.text.slice(0, ev.charIndex);
@@ -853,11 +927,15 @@ export function StudioNeuralPlayer({
               }
             };
             utter.onend = () => {
-              void advanceAfterFinish();
+              if (myGen === jobGenRef.current) {
+                void advanceAfterFinish();
+              }
             };
             utter.onerror = () => {
-              setErrorMessage("Offline browser voice could not start.");
-              stopPlayback();
+              if (myGen === jobGenRef.current) {
+                setErrorMessage("Voice interrupted on slow network. Tap Retry.");
+                stopPlayback(true);
+              }
             };
             window.speechSynthesis.speak(utter);
             return;
@@ -867,10 +945,10 @@ export function StudioNeuralPlayer({
         console.error("[StudioNeural] synthesis/playback failed:", err);
         setErrorMessage(
           msg.includes("NotAllowedError") || msg.toLowerCase().includes("interact")
-            ? "Browser paused autoplay — tap Play again to start audio."
+            ? "Browser paused autoplay — tap Play again to resume."
             : msg,
         );
-        stopPlayback();
+        stopPlayback(true);
       }
     },
     [
@@ -893,6 +971,9 @@ export function StudioNeuralPlayer({
       const starts = activeStartsRef.current;
       if (audio && !audio.paused && starts.length > 0) {
         const t = audio.currentTime;
+        if (Math.abs(t - lastAudioTimeRef.current.t) > 0.02) {
+          lastAudioTimeRef.current = { t, at: Date.now() };
+        }
         let idx = 0;
         for (let i = 0; i < starts.length; i++) {
           if (t + 0.03 >= starts[i]) idx = i;
@@ -904,6 +985,90 @@ export function StudioNeuralPlayer({
     };
     raf = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(raf);
+  }, [playing]);
+
+  // Mobile Playback Stall Watchdog: detects frozen audio/missed onended & recovers automatically!
+  useEffect(() => {
+    if (!playing || loadingClip || engineUsed === "device") return;
+    lastAudioTimeRef.current = {
+      t: audioRef.current?.currentTime ?? 0,
+      at: Date.now(),
+    };
+    const id = window.setInterval(() => {
+      const audio = audioRef.current;
+      if (!playingRef.current || !audio) return;
+      const now = Date.now();
+      const t = audio.currentTime || 0;
+      if (Math.abs(t - lastAudioTimeRef.current.t) > 0.04) {
+        lastAudioTimeRef.current = { t, at: now };
+        return;
+      }
+      // If clip finished but mobile Chrome failed to fire onended, advance smoothly!
+      if (
+        audio.ended ||
+        (Number.isFinite(audio.duration) &&
+          audio.duration > 0.2 &&
+          t >= audio.duration - 0.08)
+      ) {
+        lastAudioTimeRef.current = { t: 0, at: now };
+        pausedTimeSecRef.current = 0;
+        loadedClipKeyRef.current = null;
+        void advanceAfterFinishRef.current?.();
+        return;
+      }
+      // If frozen for >= 9 seconds without moving, nudge audio.play() or re-synthesize at exact spot
+      if (now - lastAudioTimeRef.current.at >= 9000) {
+        lastAudioTimeRef.current = { t, at: now };
+        if (audio.paused && audio.src && audio.src !== SILENT_WAV_DATA_URI) {
+          void audio.play().catch(() => {
+            void playCursor(curPageRef.current, curSentIdxRef.current, {
+              resumeSeconds: t,
+              resumeWord: curWordIdxRef.current,
+            });
+          });
+        } else {
+          void playCursor(curPageRef.current, curSentIdxRef.current, {
+            resumeSeconds: t,
+            resumeWord: curWordIdxRef.current,
+          });
+        }
+      }
+    }, 3000);
+    return () => window.clearInterval(id);
+  }, [playing, loadingClip, engineUsed, playCursor]);
+
+  // Mobile Screen Wake Lock while actively narrating so phone browsers don't suspend between sentences
+  useEffect(() => {
+    if (!playing || typeof navigator === "undefined") return;
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: "screen") => Promise<{ release: () => Promise<void> }> };
+    };
+    if (!nav.wakeLock?.request) return;
+    let cancelled = false;
+    const acquire = async () => {
+      try {
+        const sentinel = await nav.wakeLock!.request("screen");
+        if (cancelled) {
+          void sentinel.release().catch(() => {});
+        } else {
+          wakeLockRef.current = sentinel;
+        }
+      } catch {}
+    };
+    void acquire();
+    const onVis = () => {
+      if (document.visibilityState === "visible" && playingRef.current) {
+        void acquire();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", onVis);
+      const s = wakeLockRef.current;
+      wakeLockRef.current = null;
+      if (s) void s.release().catch(() => {});
+    };
   }, [playing]);
 
   // Lock-screen & Bluetooth MediaSession integration

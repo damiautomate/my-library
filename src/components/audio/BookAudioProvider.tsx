@@ -319,14 +319,17 @@ export function BookAudioProvider({
         ? "recorded"
         : "studio";
 
-  const idTokenGetter = useCallback(async () => {
-    if (!firebaseUser) return null;
-    try {
-      return await firebaseUser.getIdToken();
-    } catch {
-      return null;
-    }
-  }, [firebaseUser]);
+  const idTokenGetter = useCallback(
+    async (forceRefresh = false) => {
+      if (!firebaseUser) return null;
+      try {
+        return await firebaseUser.getIdToken(forceRefresh);
+      } catch {
+        return null;
+      }
+    },
+    [firebaseUser],
+  );
 
   const handleStudioStateChange = useCallback((s: StudioNarrationState) => {
     setStudioState(s);

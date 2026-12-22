@@ -325,7 +325,7 @@ function TodayDeskWorkspace() {
         ]
       : null;
 
-  // Auto-advance Daily Recall calmly every 10 seconds (pauses on hover, pause toggle, or expanded modal)
+  // Auto-advance Daily Recall calmly every 20 seconds (pauses on hover, pause toggle, or expanded modal)
   useEffect(() => {
     if (
       !recallAutoPlay ||
@@ -338,7 +338,7 @@ function TodayDeskWorkspace() {
     const id = window.setTimeout(() => {
       setRecallSlideDir("next");
       setRecallIndex((i) => i + 1);
-    }, 10000);
+    }, 20000);
     return () => window.clearTimeout(id);
   }, [
     recallAutoPlay,

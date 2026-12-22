@@ -150,6 +150,7 @@ export async function fetchOrCacheStudioTts(opts: {
   bookId?: string;
   shareToken?: string;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<{
   audioBlob: Blob;
   duration: number;
@@ -179,20 +180,54 @@ export async function fetchOrCacheStudioTts(opts: {
     headers.Authorization = `Bearer ${opts.idToken}`;
   }
 
-  const res = await fetch("/api/studio-tts", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      text: opts.text,
-      voice: opts.voice,
-      speed: opts.speed,
-      bookId: opts.bookId,
-      shareToken: opts.shareToken,
-    }),
-    signal: opts.signal,
-  });
+  // Enforce a hard network timeout so mobile cellular drops can NEVER hang voice loading forever
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => ctrl.abort();
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      clearTimeout(timer);
+      throw new DOMException("Aborted", "AbortError");
+    }
+    opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
 
-  const data = (await res.json()) as {
+  let res: Response;
+  try {
+    res = await fetch("/api/studio-tts", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: opts.text,
+        voice: opts.voice,
+        speed: opts.speed,
+        bookId: opts.bookId,
+        shareToken: opts.shareToken,
+      }),
+      signal: ctrl.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      const te = new Error("Voice request timed out on slow connection") as Error & {
+        status?: number;
+        timedOut?: boolean;
+      };
+      te.status = 504;
+      te.timedOut = true;
+      throw te;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onExternalAbort);
+  }
+
+  let data: {
     audioBase64?: string;
     mimeType?: string;
     duration?: number;
@@ -202,10 +237,19 @@ export async function fetchOrCacheStudioTts(opts: {
     speed?: number;
     engine?: string;
     error?: string;
-  };
+  } = {};
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    data = {};
+  }
 
   if (!res.ok || !data.audioBase64) {
-    throw new Error(data.error ?? `Studio TTS HTTP ${res.status}`);
+    const err = new Error(
+      data.error ?? `Studio TTS HTTP ${res.status}`,
+    ) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
 
   const audioBlob = base64ToBlob(data.audioBase64, data.mimeType || "audio/mpeg");

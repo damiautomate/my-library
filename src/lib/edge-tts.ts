@@ -722,13 +722,18 @@ export async function synthesizeStudioNeural(opts: {
   }
 
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // On final retry, fall back to Microsoft's most reliable global neural voice if a regional accent voice hiccupped
+    const tryEdgeVoice =
+      attempt === 2 && voiceInfo.edgeVoice !== "en-US-AvaMultilingualNeural"
+        ? "en-US-AvaMultilingualNeural"
+        : voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
-        edgeVoice: voiceInfo.edgeVoice,
+        edgeVoice: tryEdgeVoice,
         rateStr,
-        timeoutMs: 11_000,
+        timeoutMs: 8_500,
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =
@@ -756,7 +761,7 @@ export async function synthesizeStudioNeural(opts: {
           clockSkewSeconds = parsedMs / 1000 - Date.now() / 1000;
         }
       }
-      await new Promise((r) => setTimeout(r, 300 + attempt * 400));
+      await new Promise((r) => setTimeout(r, 250 + attempt * 350));
     }
   }
 
