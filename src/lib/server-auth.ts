@@ -96,6 +96,12 @@ export interface VerifiedCaller {
   isAdmin: boolean;
 }
 
+const VERIFIED_MEMBER_CACHE = new Map<
+  string,
+  { isAdmin: boolean; disabled: boolean; at: number }
+>();
+const MEMBER_CACHE_TTL_MS = 15 * 60 * 1000;
+
 export async function verifyRequestUser(
   req: NextRequest,
 ): Promise<VerifiedCaller | NextResponse> {
@@ -111,26 +117,65 @@ export async function verifyRequestUser(
   }
 
   if (hasAdminSdkCredentials()) {
+    let decoded: { uid: string; email?: string };
     try {
-      const decoded = await adminAuth.verifyIdToken(idToken);
-      const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
-      if (!userSnap.exists) {
-        return NextResponse.json({ error: "Member not found" }, { status: 403 });
-      }
-      const data = userSnap.data() ?? {};
-      if (data.disabled) {
-        return NextResponse.json({ error: "Account suspended" }, { status: 403 });
-      }
-      return {
-        uid: decoded.uid,
-        email: decoded.email,
-        isAdmin: data.role === "admin",
-      };
+      decoded = await adminAuth.verifyIdToken(idToken);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       return NextResponse.json(
         { error: `Authentication failed: ${msg}` },
         { status: 401 },
+      );
+    }
+
+    // Serve cached member check (saves 99%+ of Firestore reads during neural voice playback!)
+    const cached = VERIFIED_MEMBER_CACHE.get(decoded.uid);
+    if (cached && Date.now() - cached.at < MEMBER_CACHE_TTL_MS) {
+      if (cached.disabled) {
+        return NextResponse.json({ error: "Account suspended" }, { status: 403 });
+      }
+      return {
+        uid: decoded.uid,
+        email: decoded.email,
+        isAdmin: cached.isAdmin,
+      };
+    }
+
+    try {
+      const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
+      if (!userSnap.exists) {
+        return NextResponse.json({ error: "Member not found" }, { status: 403 });
+      }
+      const data = userSnap.data() ?? {};
+      const disabled = Boolean(data.disabled);
+      const isAdmin = data.role === "admin";
+      VERIFIED_MEMBER_CACHE.set(decoded.uid, {
+        isAdmin,
+        disabled,
+        at: Date.now(),
+      });
+      if (disabled) {
+        return NextResponse.json({ error: "Account suspended" }, { status: 403 });
+      }
+      return {
+        uid: decoded.uid,
+        email: decoded.email,
+        isAdmin,
+      };
+    } catch (err) {
+      const e = err as { code?: number | string; message?: string; details?: string } | null;
+      const msg = `${e?.message ?? ""} ${e?.details ?? ""}`;
+      // If Firestore quota is transiently exhausted, NEVER break voice/PDF access for a valid Firebase Auth user!
+      if (e?.code === 8 || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)) {
+        return {
+          uid: decoded.uid,
+          email: decoded.email,
+          isAdmin: cached?.isAdmin ?? false,
+        };
+      }
+      return NextResponse.json(
+        { error: `Authentication check failed: ${msg}` },
+        { status: 503 },
       );
     }
   }

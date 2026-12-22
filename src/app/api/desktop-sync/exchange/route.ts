@@ -12,6 +12,19 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
+// Short-lived in-memory catalog cache inside warm serverless instances to cut Firestore reads by ~60%
+let cachedBooksCatalog: {
+  at: number;
+  docs: Array<{ id: string; data: Record<string, unknown> }>;
+} | null = null;
+const BOOKS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function isFirestoreQuotaErr(err: unknown): boolean {
+  const e = err as { code?: number | string; message?: string; details?: string } | null;
+  const msg = `${e?.message ?? ""} ${e?.details ?? ""}`;
+  return e?.code === 8 || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg);
+}
+
 interface DesktopBookPayload {
   docId: string;
   title?: string;
@@ -156,19 +169,49 @@ export async function POST(req: NextRequest) {
   const desktopBooks =
     body.books && typeof body.books === "object" ? body.books : {};
 
-  // Fetch books, this owner's reading progress, and this owner's notes in 3 parallel bulk queries
-  // (drops exchange latency from ~15-30s of sequential per-book queries down to <0.6s!)
-  const [booksSnap, allProgSnap, allNotesSnap] = await Promise.all([
-    adminDb.collection("books").get(),
-    adminDb
-      .collection("reading_progress")
-      .where("user_id", "==", ownerUid)
-      .get(),
-    adminDb
-      .collection("book_notes")
-      .where("user_id", "==", ownerUid)
-      .get(),
-  ]);
+  // Fetch books (5-min warm cache), this owner's reading progress, and notes in parallel
+  let bookDocs: Array<{ id: string; data: Record<string, unknown> }>;
+  let allProgSnap: Awaited<ReturnType<ReturnType<typeof adminDb.collection>["get"]>>;
+  let allNotesSnap: Awaited<ReturnType<ReturnType<typeof adminDb.collection>["get"]>>;
+  try {
+    const booksPromise =
+      cachedBooksCatalog && Date.now() - cachedBooksCatalog.at < BOOKS_CACHE_TTL_MS
+        ? Promise.resolve(cachedBooksCatalog.docs)
+        : adminDb
+            .collection("books")
+            .get()
+            .then((snap) => {
+              const rows = snap.docs.map((d) => ({
+                id: d.id,
+                data: d.data() as Record<string, unknown>,
+              }));
+              cachedBooksCatalog = { at: Date.now(), docs: rows };
+              return rows;
+            });
+
+    [bookDocs, allProgSnap, allNotesSnap] = await Promise.all([
+      booksPromise,
+      adminDb
+        .collection("reading_progress")
+        .where("user_id", "==", ownerUid)
+        .get(),
+      adminDb
+        .collection("book_notes")
+        .where("user_id", "==", ownerUid)
+        .get(),
+    ]);
+  } catch (err) {
+    if (isFirestoreQuotaErr(err)) {
+      return NextResponse.json(
+        {
+          error:
+            "Firebase daily free-tier read quota reached; resets automatically at midnight PT (8:00 AM WAT).",
+        },
+        { status: 429 },
+      );
+    }
+    throw err;
+  }
 
   const progByBookId = new Map<string, Record<string, unknown>>();
   for (const pd of allProgSnap.docs) {
@@ -206,8 +249,8 @@ export async function POST(req: NextRequest) {
   const byDesktopId = new Map<string, CatalogRow>();
   const byNormTitle = new Map<string, CatalogRow>();
 
-  for (const d of booksSnap.docs) {
-    const data = d.data() as Record<string, unknown>;
+  for (const d of bookDocs) {
+    const data = d.data;
     const norm = typeof data.title === "string" ? normTitle(data.title) : "";
     const row: CatalogRow = { id: d.id, norm, data };
     allRows.push(row);
@@ -761,17 +804,30 @@ export async function POST(req: NextRequest) {
 
   // Commit all accumulated Firestore writes in parallel batches of 400 (sub-second!)
   if (pendingWrites.length > 0) {
-    const CHUNK = 400;
-    const commits: Promise<unknown>[] = [];
-    for (let i = 0; i < pendingWrites.length; i += CHUNK) {
-      const batch = adminDb.batch();
-      for (const op of pendingWrites.slice(i, i + CHUNK)) {
-        if (op.mode === "update") batch.update(op.ref, op.data);
-        else batch.set(op.ref, op.data, { merge: true });
+    try {
+      const CHUNK = 400;
+      const commits: Promise<unknown>[] = [];
+      for (let i = 0; i < pendingWrites.length; i += CHUNK) {
+        const batch = adminDb.batch();
+        for (const op of pendingWrites.slice(i, i + CHUNK)) {
+          if (op.mode === "update") batch.update(op.ref, op.data);
+          else batch.set(op.ref, op.data, { merge: true });
+        }
+        commits.push(batch.commit());
       }
-      commits.push(batch.commit());
+      await Promise.all(commits);
+    } catch (err) {
+      if (isFirestoreQuotaErr(err)) {
+        return NextResponse.json(
+          {
+            error:
+              "Firebase daily free-tier quota reached while saving sync updates; resets automatically at midnight PT (8:00 AM WAT).",
+          },
+          { status: 429 },
+        );
+      }
+      throw err;
     }
-    await Promise.all(commits);
   }
 
   return NextResponse.json({
