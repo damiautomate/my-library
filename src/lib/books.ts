@@ -20,8 +20,11 @@ import type { LifeDomain, LifeStage, Room } from "./taxonomy";
 
 const BOOKS = "books";
 const PUBLISHED_CACHE_KEY = "ml.publishedBooks.v1";
+const PUBLISHED_TTL_MS = 5 * 60 * 1000;
 
 let memPublishedBooks: Book[] | null = null;
+let memPublishedFetchedAt = 0;
+let inFlightPublished: Promise<Book[]> | null = null;
 
 /** Instant synchronous lookup of cached published books (memory -> sessionStorage) for 0ms Today rendering. */
 export function getCachedPublishedBooks(): Book[] {
@@ -75,6 +78,8 @@ function writePublishedCache(books: Book[]): void {
 
 export function clearPublishedBooksCache(): void {
   memPublishedBooks = null;
+  memPublishedFetchedAt = 0;
+  inFlightPublished = null;
   if (typeof window === "undefined") return;
   try {
     window.sessionStorage.removeItem(PUBLISHED_CACHE_KEY);
@@ -177,36 +182,63 @@ export interface ListBooksOptions {
   stage?: LifeStage;
 }
 
-export async function listBooks(opts: ListBooksOptions = {}): Promise<Book[]> {
-  const constraints: QueryConstraint[] = [];
-  if (opts.status) constraints.push(where("status", "==", opts.status));
-  if (opts.room) constraints.push(where("rooms", "array-contains", opts.room));
-  if (opts.domain)
-    constraints.push(where("life_domains", "array-contains", opts.domain));
-  if (opts.stage)
-    constraints.push(where("life_stages", "array-contains", opts.stage));
+export async function listBooks(
+  opts: ListBooksOptions & { forceRefresh?: boolean } = {},
+): Promise<Book[]> {
+  const isAllPublished =
+    opts.status === "published" && !opts.room && !opts.domain && !opts.stage;
 
-  // Firestore requires the orderBy field to be present on filtered queries; we
-  // sort client-side after fetch to avoid composite-index requirements during
-  // Phase 1. For Phase 3 we'll add the indexes and switch to server ordering.
-  const q = query(collection(db, BOOKS), ...constraints);
-  const snap = await getDocs(q);
-  const books = snap.docs.map(
-    (d) => ({ id: d.id, ...(d.data() as BookDoc) }) as Book,
-  );
-
-  // Sort by added_at desc, treating missing timestamps as oldest.
-  books.sort((a, b) => {
-    const at = (a.added_at as Timestamp | undefined)?.toMillis?.() ?? 0;
-    const bt = (b.added_at as Timestamp | undefined)?.toMillis?.() ?? 0;
-    return bt - at;
-  });
-
-  if (opts.status === "published" && !opts.room && !opts.domain && !opts.stage) {
-    writePublishedCache(books);
+  // Reuse fresh 5-minute in-memory catalog across route transitions (saves ~55 Firestore reads per click!)
+  if (
+    isAllPublished &&
+    !opts.forceRefresh &&
+    memPublishedBooks &&
+    Date.now() - memPublishedFetchedAt < PUBLISHED_TTL_MS
+  ) {
+    return memPublishedBooks;
+  }
+  if (isAllPublished && !opts.forceRefresh && inFlightPublished) {
+    return inFlightPublished;
   }
 
-  return books;
+  const runFetch = async (): Promise<Book[]> => {
+    const constraints: QueryConstraint[] = [];
+    if (opts.status) constraints.push(where("status", "==", opts.status));
+    if (opts.room) constraints.push(where("rooms", "array-contains", opts.room));
+    if (opts.domain)
+      constraints.push(where("life_domains", "array-contains", opts.domain));
+    if (opts.stage)
+      constraints.push(where("life_stages", "array-contains", opts.stage));
+
+    const q = query(collection(db, BOOKS), ...constraints);
+    const snap = await getDocs(q);
+    const books = snap.docs.map(
+      (d) => ({ id: d.id, ...(d.data() as BookDoc) }) as Book,
+    );
+
+    books.sort((a, b) => {
+      const at = (a.added_at as Timestamp | undefined)?.toMillis?.() ?? 0;
+      const bt = (b.added_at as Timestamp | undefined)?.toMillis?.() ?? 0;
+      return bt - at;
+    });
+
+    if (isAllPublished) {
+      memPublishedFetchedAt = Date.now();
+      writePublishedCache(books);
+    }
+
+    return books;
+  };
+
+  if (isAllPublished) {
+    const p = runFetch().finally(() => {
+      if (inFlightPublished === p) inFlightPublished = null;
+    });
+    inFlightPublished = p;
+    return p;
+  }
+
+  return runFetch();
 }
 
 /** Count books grouped by room — used for the rooms grid badge. */

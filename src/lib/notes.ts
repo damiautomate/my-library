@@ -296,16 +296,63 @@ export function watchBookNotes(
   );
 }
 
+// Shared per-user live notes stream with 90s linger so navigating Today <-> Book <-> Coach
+// reuses ONE live Firestore listener instead of re-reading all notes on every tab switch!
+const sharedUserNotes = new Map<
+  string,
+  {
+    unsub: Unsubscribe;
+    listeners: Set<(notes: Note[]) => void>;
+    latest: Note[] | null;
+    lingerTimer: ReturnType<typeof setTimeout> | null;
+  }
+>();
+
 /** Live subscription to ALL notes across a member's entire library (used by
  *  the Action & Exercise Implementation Board and Daily Spaced-Repetition Digest). */
 export function watchAllUserNotes(
   userId: string,
   cb: (notes: Note[]) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    query(collection(db, COL), where("user_id", "==", userId)),
-    (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as NoteDoc) }))),
-  );
+  let entry = sharedUserNotes.get(userId);
+  if (!entry) {
+    const listeners = new Set<(notes: Note[]) => void>();
+    const unsub = onSnapshot(
+      query(collection(db, COL), where("user_id", "==", userId)),
+      (snap) => {
+        const list = snap.docs.map((d) => ({ id: d.id, ...(d.data() as NoteDoc) }));
+        const cur = sharedUserNotes.get(userId);
+        if (cur) {
+          cur.latest = list;
+          cur.listeners.forEach((fn) => fn(list));
+        }
+      },
+    );
+    entry = { unsub, listeners, latest: null, lingerTimer: null };
+    sharedUserNotes.set(userId, entry);
+  }
+  if (entry.lingerTimer) {
+    clearTimeout(entry.lingerTimer);
+    entry.lingerTimer = null;
+  }
+  entry.listeners.add(cb);
+  if (entry.latest !== null) {
+    cb(entry.latest);
+  }
+  return () => {
+    const cur = sharedUserNotes.get(userId);
+    if (!cur) return;
+    cur.listeners.delete(cb);
+    if (cur.listeners.size === 0) {
+      cur.lingerTimer = setTimeout(() => {
+        const still = sharedUserNotes.get(userId);
+        if (still && still.listeners.size === 0) {
+          still.unsub();
+          sharedUserNotes.delete(userId);
+        }
+      }, 90_000);
+    }
+  };
 }
 
 // ============================================================

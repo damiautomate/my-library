@@ -17,7 +17,7 @@ let cachedBooksCatalog: {
   at: number;
   docs: Array<{ id: string; data: Record<string, unknown> }>;
 } | null = null;
-const BOOKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const BOOKS_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function isFirestoreQuotaErr(err: unknown): boolean {
   const e = err as { code?: number | string; message?: string; details?: string } | null;
@@ -205,7 +205,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "Firebase daily free-tier read quota reached; resets automatically at midnight PT (8:00 AM WAT).",
+            "Firebase daily free-tier read quota reached; resets automatically at midnight Pacific Time (9:00 AM WAT in winter / 8:00 AM WAT in summer).",
         },
         { status: 429 },
       );

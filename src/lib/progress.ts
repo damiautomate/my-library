@@ -296,15 +296,62 @@ export async function listUserProgress(
   return snap.docs.map((d) => d.data() as ReadingProgressDoc);
 }
 
+// Shared per-user progress stream with 90s linger so navigating across tabs
+// reuses ONE live Firestore listener with zero extra reads!
+const sharedUserProgress = new Map<
+  string,
+  {
+    unsub: Unsubscribe;
+    listeners: Set<(docs: ReadingProgressDoc[]) => void>;
+    latest: ReadingProgressDoc[] | null;
+    lingerTimer: ReturnType<typeof setTimeout> | null;
+  }
+>();
+
 /** Subscribe to all of a user's progress docs (live updates for the shelf). */
 export function watchUserProgress(
   userId: string,
   cb: (docs: ReadingProgressDoc[]) => void,
 ): Unsubscribe {
-  return onSnapshot(
-    query(collection(db, COL), where("user_id", "==", userId)),
-    (snap) => cb(snap.docs.map((d) => d.data() as ReadingProgressDoc)),
-  );
+  let entry = sharedUserProgress.get(userId);
+  if (!entry) {
+    const listeners = new Set<(docs: ReadingProgressDoc[]) => void>();
+    const unsub = onSnapshot(
+      query(collection(db, COL), where("user_id", "==", userId)),
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as ReadingProgressDoc);
+        const cur = sharedUserProgress.get(userId);
+        if (cur) {
+          cur.latest = list;
+          cur.listeners.forEach((fn) => fn(list));
+        }
+      },
+    );
+    entry = { unsub, listeners, latest: null, lingerTimer: null };
+    sharedUserProgress.set(userId, entry);
+  }
+  if (entry.lingerTimer) {
+    clearTimeout(entry.lingerTimer);
+    entry.lingerTimer = null;
+  }
+  entry.listeners.add(cb);
+  if (entry.latest !== null) {
+    cb(entry.latest);
+  }
+  return () => {
+    const cur = sharedUserProgress.get(userId);
+    if (!cur) return;
+    cur.listeners.delete(cb);
+    if (cur.listeners.size === 0) {
+      cur.lingerTimer = setTimeout(() => {
+        const still = sharedUserProgress.get(userId);
+        if (still && still.listeners.size === 0) {
+          still.unsub();
+          sharedUserProgress.delete(userId);
+        }
+      }, 90_000);
+    }
+  };
 }
 
 /** Save the free-form notes field. Debounced caller recommended. */

@@ -103,7 +103,7 @@ export async function verifyDesktopSyncRequest(
     } catch (err) {
       if (isQuotaExhaustedError(err)) {
         return NextResponse.json(
-          { error: "Firebase daily free-tier read quota reached; resets automatically at midnight PT (8:00 AM WAT)." },
+          { error: "Firebase daily free-tier read quota reached; resets automatically at midnight Pacific Time (9:00 AM WAT in winter / 8:00 AM WAT in summer)." },
           { status: 429 },
         );
       }
