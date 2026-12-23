@@ -3,88 +3,93 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Music2, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
 import {
+  AMBIENCE_CATEGORIES,
   AMBIENCE_PRESETS,
+  AMBIENCE_SYNC_EVENT,
   deleteCustomAmbienceTrack,
   getStudioAmbienceEngine,
   loadAmbienceSettings,
   loadCustomAmbienceTrack,
   matchSoundscapeForBook,
+  notifyAmbienceAudition,
   saveAmbienceSettings,
   saveCustomAmbienceTrack,
+  type AmbienceCategoryId,
   type AmbiencePresetId,
   type AmbienceSettings,
   type CustomTrackInfo,
 } from "@/lib/studio-ambience";
 import type { Book } from "@/lib/types";
 
-export function AmbienceControl({
+function getBookCtx(book: Book | null) {
+  return book
+    ? {
+        title: book.title,
+        room: (book.rooms ?? []).join(" "),
+        category: (book.life_domains ?? []).join(" "),
+        tags: book.fields ?? [],
+        authors: book.authors ?? [],
+      }
+    : null;
+}
+
+/**
+ * Always-mounted headless engine lifecycle host inside BookAudioProvider.
+ * Keeping this mounted at provider level guarantees entering Focus Mode,
+ * minimizing the Voice Dock, or switching between /read and /notes NEVER stops
+ * or interrupts the background soundscape.
+ */
+export function AmbienceEngineHost({
   book,
   voicePlaying,
 }: {
   book: Book | null;
   voicePlaying: boolean;
 }) {
-  const [open, setOpen] = useState(false);
   const [settings, setSettings] = useState<AmbienceSettings>(() =>
     loadAmbienceSettings(),
   );
-  const [customTrack, setCustomTrack] = useState<CustomTrackInfo | null>(null);
+  const [auditioning, setAuditioning] = useState(false);
   const [customBlob, setCustomBlob] = useState<Blob | null>(null);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const [hasCustom, setHasCustom] = useState(false);
 
-  const autoMatch = useMemo(
-    () =>
-      matchSoundscapeForBook(
-        book
-          ? {
-              title: book.title,
-              room: (book.rooms ?? []).join(" "),
-              category: (book.life_domains ?? []).join(" "),
-              tags: book.fields ?? [],
-              authors: book.authors ?? [],
-            }
-          : null,
-      ),
-    [book],
-  );
+  const autoMatch = useMemo(() => matchSoundscapeForBook(getBookCtx(book)), [book]);
 
-  const autoMeta = useMemo(
-    () => AMBIENCE_PRESETS.find((p) => p.id === autoMatch.id) ?? AMBIENCE_PRESETS[2],
-    [autoMatch.id],
-  );
-
-  // Load any saved custom MP3 track from IndexedDB
+  // Listen to settings/audition updates from any AmbienceControl instance
   useEffect(() => {
-    let cancelled = false;
-    void loadCustomAmbienceTrack().then((res) => {
-      if (!cancelled && res) {
-        setCustomTrack(res.info);
-        setCustomBlob(res.blob);
+    const refreshCustom = () => {
+      void loadCustomAmbienceTrack().then((res) => {
+        setCustomBlob(res?.blob ?? null);
+        setHasCustom(Boolean(res));
+      });
+    };
+    refreshCustom();
+
+    const onSync = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as
+        | (Partial<AmbienceSettings> & { auditioning?: boolean; customChanged?: boolean })
+        | undefined;
+      if (detail && typeof detail.auditioning === "boolean") {
+        setAuditioning(detail.auditioning);
+        return;
       }
-    });
+      if (detail && detail.customChanged) {
+        refreshCustom();
+      }
+      setSettings(loadAmbienceSettings());
+    };
+    const onFs = () => {
+      getStudioAmbienceEngine().ensureContext();
+    };
+    window.addEventListener(AMBIENCE_SYNC_EVENT, onSync);
+    document.addEventListener("fullscreenchange", onFs);
     return () => {
-      cancelled = true;
+      window.removeEventListener(AMBIENCE_SYNC_EVENT, onSync);
+      document.removeEventListener("fullscreenchange", onFs);
     };
   }, []);
 
-  // Close popover on outside click
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (
-        popoverRef.current &&
-        !popoverRef.current.contains(e.target as Node)
-      ) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [open]);
-
-  // Synchronize engine state smoothly with voice playback, settings, and live audition while popover is open
+  // Synchronize Web Audio engine smoothly
   useEffect(() => {
     const engine = getStudioAmbienceEngine();
     engine.setVolume(settings.volume);
@@ -95,14 +100,14 @@ export function AmbienceControl({
       return;
     }
 
-    const shouldPlay = voicePlaying || !settings.syncWithVoice || open;
+    const shouldPlay = voicePlaying || !settings.syncWithVoice || auditioning;
     if (!shouldPlay) {
       engine.stop(850);
       return;
     }
 
     if (settings.preset === "custom") {
-      if (customBlob || customTrack) {
+      if (customBlob || hasCustom) {
         void engine.start("custom", customBlob);
       } else {
         engine.stop(500);
@@ -118,18 +123,80 @@ export function AmbienceControl({
     settings.volume,
     settings.syncWithVoice,
     voicePlaying,
-    open,
+    auditioning,
     autoMatch.id,
     customBlob,
-    customTrack,
+    hasCustom,
   ]);
 
-  // Stop ambience gently when leaving the book workspace
+  // Stop ambience ONLY when leaving the book workspace entirely
   useEffect(() => {
     return () => {
       getStudioAmbienceEngine().stop(500);
     };
   }, []);
+
+  return null;
+}
+
+export function AmbienceControl({
+  book,
+  voicePlaying,
+  compact = false,
+}: {
+  book: Book | null;
+  voicePlaying: boolean;
+  compact?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [activeCat, setActiveCat] = useState<AmbienceCategoryId>("all");
+  const [settings, setSettings] = useState<AmbienceSettings>(() =>
+    loadAmbienceSettings(),
+  );
+  const [customTrack, setCustomTrack] = useState<CustomTrackInfo | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const autoMatch = useMemo(() => matchSoundscapeForBook(getBookCtx(book)), [book]);
+  const autoMeta = useMemo(
+    () => AMBIENCE_PRESETS.find((p) => p.id === autoMatch.id) ?? AMBIENCE_PRESETS[2],
+    [autoMatch.id],
+  );
+
+  // Keep local UI synced with persisted settings & custom track
+  useEffect(() => {
+    let cancelled = false;
+    void loadCustomAmbienceTrack().then((res) => {
+      if (!cancelled) setCustomTrack(res?.info ?? null);
+    });
+    const onSync = () => setSettings(loadAmbienceSettings());
+    window.addEventListener(AMBIENCE_SYNC_EVENT, onSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(AMBIENCE_SYNC_EVENT, onSync);
+    };
+  }, []);
+
+  // Notify engine host while popover is open for live auditioning
+  useEffect(() => {
+    notifyAmbienceAudition(open);
+    return () => {
+      if (open) notifyAmbienceAudition(false);
+    };
+  }, [open]);
+
+  // Close popover on outside click
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
 
   const updateSettings = (patch: Partial<AmbienceSettings>) => {
     setSettings((prev) => {
@@ -156,7 +223,9 @@ export function AmbienceControl({
       setUploadError(null);
       const info = await saveCustomAmbienceTrack(file);
       setCustomTrack(info);
-      setCustomBlob(file);
+      window.dispatchEvent(
+        new CustomEvent(AMBIENCE_SYNC_EVENT, { detail: { customChanged: true } }),
+      );
       updateSettings({ preset: "custom" });
     } catch {
       setUploadError("Could not save custom audio track in this browser.");
@@ -166,7 +235,9 @@ export function AmbienceControl({
   const handleClearCustom = async () => {
     await deleteCustomAmbienceTrack();
     setCustomTrack(null);
-    setCustomBlob(null);
+    window.dispatchEvent(
+      new CustomEvent(AMBIENCE_SYNC_EVENT, { detail: { customChanged: true } }),
+    );
     if (settings.preset === "custom") {
       updateSettings({ preset: "off" });
     }
@@ -183,6 +254,22 @@ export function AmbienceControl({
             emoji: "🎵",
           });
 
+  const modePresets = useMemo(
+    () => AMBIENCE_PRESETS.filter((p) => p.cat === "mode"),
+    [],
+  );
+
+  const visibleGroups = useMemo(() => {
+    const cats =
+      activeCat === "all"
+        ? AMBIENCE_CATEGORIES.filter((c) => c.id !== "all")
+        : AMBIENCE_CATEGORIES.filter((c) => c.id === activeCat);
+    return cats.map((c) => ({
+      ...c,
+      items: AMBIENCE_PRESETS.filter((p) => p.cat === c.id),
+    }));
+  }, [activeCat]);
+
   return (
     <div ref={popoverRef} className="relative">
       <button
@@ -191,25 +278,49 @@ export function AmbienceControl({
         aria-expanded={open}
         title="Background Music & Soundscapes (auto-ducks softly beneath narration)"
         className={
-          "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors " +
-          (open || isActive
-            ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
-            : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+          compact
+            ? "inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors " +
+              (open || isActive
+                ? "bg-oxblood-50 text-oxblood-700"
+                : "text-ink-700 hover:bg-parchment-100")
+            : "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors " +
+              (open || isActive
+                ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
+                : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
         }
       >
         <Music2 size={12} className={isActive && voicePlaying ? "animate-pulse" : ""} />
-        <span className="hidden sm:inline">
-          {isActive ? activeMeta.short : "Ambience"}
-        </span>
+        {!compact && (
+          <span className="hidden sm:inline">
+            {isActive ? activeMeta.short : "Ambience"}
+          </span>
+        )}
       </button>
 
       {open && (
-        <div className="absolute bottom-10 right-0 z-50 w-80 max-w-[92vw] rounded-2xl border ml-hairline bg-surface p-4 shadow-paper-lg">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
-              <Music2 size={14} className="text-oxblood-600" />
-              Background Soundscape
-            </span>
+        <div className="absolute bottom-10 right-0 z-50 flex max-h-[82vh] w-[min(410px,92vw)] flex-col gap-2.5 rounded-2xl border ml-hairline bg-surface p-3.5 shadow-paper-lg">
+          {/* Header */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
+                <Music2 size={14} className="text-oxblood-600" />
+                Soundscapes
+              </span>
+              <span
+                className={
+                  "truncate rounded-full px-2 py-0.5 text-[10px] font-semibold " +
+                  (isActive
+                    ? "bg-oxblood-50 text-oxblood-700"
+                    : "bg-parchment-100 text-ink-500")
+                }
+              >
+                {!isActive
+                  ? "Off"
+                  : settings.preset === "auto"
+                    ? `Auto · ${autoMeta.short}`
+                    : activeMeta.short}
+              </span>
+            </div>
             <button
               type="button"
               onClick={() => setOpen(false)}
@@ -220,17 +331,9 @@ export function AmbienceControl({
             </button>
           </div>
 
-          <p className="mt-1 text-[11px] text-ink-500">
-            Auto-matched for this book:{" "}
-            <strong className="text-ink-800">
-              {autoMeta.emoji} {autoMeta.label}
-            </strong>{" "}
-            ({autoMatch.reason})
-          </p>
-
-          {/* Preset Grid */}
-          <div className="mt-3 grid grid-cols-2 gap-1.5">
-            {AMBIENCE_PRESETS.map((p) => {
+          {/* Quick Modes: Off | Auto-Match */}
+          <div className="grid grid-cols-[0.72fr_1.28fr] gap-1.5">
+            {modePresets.map((p) => {
               const selected = settings.preset === p.id;
               return (
                 <button
@@ -249,19 +352,106 @@ export function AmbienceControl({
                   </span>
                   <span
                     className={
-                      "text-[10px] leading-tight " +
-                      (selected ? "text-white/80" : "text-ink-500")
+                      "line-clamp-1 text-[10px] leading-tight " +
+                      (selected ? "text-white/85" : "text-ink-500")
                     }
                   >
-                    {p.id === "auto" ? `${autoMeta.short} · ${autoMatch.reason}` : p.vibe}
+                    {p.id === "auto"
+                      ? `${autoMeta.emoji} ${autoMeta.short} · ${autoMatch.reason}`
+                      : p.vibe}
                   </span>
                 </button>
               );
             })}
           </div>
 
+          {/* Category Filter Tabs */}
+          <div
+            role="tablist"
+            aria-label="Soundscape categories"
+            className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none]"
+          >
+            {AMBIENCE_CATEGORIES.map((c) => {
+              const count =
+                c.id === "all"
+                  ? AMBIENCE_PRESETS.filter((p) => p.cat !== "mode").length
+                  : AMBIENCE_PRESETS.filter((p) => p.cat === c.id).length;
+              const selected = activeCat === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => setActiveCat(c.id)}
+                  className={
+                    "whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors " +
+                    (selected
+                      ? "border-transparent bg-oxblood-600 text-white"
+                      : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                  }
+                >
+                  {c.emoji} {c.label} ({count})
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Structured Scrollable Soundscape Library */}
+          <div className="max-h-64 space-y-2.5 overflow-y-auto pr-0.5">
+            {visibleGroups.map((group) => (
+              <div key={group.id} className="space-y-1">
+                <div className="flex items-center justify-between px-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-500">
+                  <span>
+                    {group.emoji} {group.full ?? group.label}
+                  </span>
+                  <span className="opacity-70">{group.items.length}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {group.items.map((p) => {
+                    const selected = settings.preset === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => handleSelectPreset(p.id)}
+                        title={`${p.label} — ${p.vibe}`}
+                        className={
+                          "flex min-w-0 flex-col items-start rounded-xl border px-2.5 py-1.5 text-left transition-colors " +
+                          (selected
+                            ? "border-transparent bg-oxblood-600 text-white shadow-sm"
+                            : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                        }
+                      >
+                        <span className="flex w-full items-center justify-between gap-1 text-[11.5px] font-semibold">
+                          <span className="truncate">
+                            {p.emoji} {p.label}
+                          </span>
+                          {selected && (
+                            <span
+                              aria-hidden="true"
+                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-white"
+                            />
+                          )}
+                        </span>
+                        <span
+                          className={
+                            "line-clamp-1 text-[10px] leading-tight " +
+                            (selected ? "text-white/85" : "text-ink-500")
+                          }
+                        >
+                          {p.vibe}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+
           {/* Custom MP3 Track */}
-          <div className="mt-3 rounded-xl border ml-hairline bg-parchment-50/70 p-2.5">
+          <div className="rounded-xl border ml-hairline bg-parchment-50/70 p-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-ink-800">
                 🎵 Custom Audio Track
@@ -323,7 +513,7 @@ export function AmbienceControl({
           </div>
 
           {/* Volume Slider */}
-          <div className="mt-3">
+          <div>
             <div className="flex items-center justify-between text-[11px]">
               <span className="inline-flex items-center gap-1 font-medium text-ink-700">
                 <Volume2 size={11} />
@@ -348,7 +538,7 @@ export function AmbienceControl({
           </div>
 
           {/* Sync Behavior Toggle */}
-          <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-2 border-t ml-hairline pt-2.5 text-xs text-ink-700">
+          <label className="flex cursor-pointer items-center justify-between gap-2 border-t ml-hairline pt-2 text-xs text-ink-700">
             <span>Only play while voice is speaking</span>
             <input
               type="checkbox"

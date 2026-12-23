@@ -44,7 +44,7 @@ import type {
   StudioNarrationState,
   StudioNeuralHandle,
 } from "./StudioNeuralPlayer";
-import { AmbienceControl } from "./AmbienceControl";
+import { AmbienceControl, AmbienceEngineHost } from "./AmbienceControl";
 
 const VoiceReader = dynamic(
   () => import("@/components/readers/VoiceReader").then((m) => m.VoiceReader),
@@ -550,6 +550,9 @@ export function BookAudioProvider({
       <KaraokeCtx.Provider value={karaokeValue}>
         {children}
 
+        {/* Always-mounted headless Studio Ambience Engine (persists across Focus Mode & dock collapse!) */}
+        {canMount && <AmbienceEngineHost book={book} voicePlaying={playing} />}
+
         {/* Always-mounted headless Studio Neural engine while inside /book/[bookId]/* */}
         {canMount && hasStudio && (
           <StudioNeuralPlayer
@@ -659,6 +662,7 @@ export function BookAudioProvider({
                 p.{studioState.page}
               </button>
             )}
+            <AmbienceControl book={book} voicePlaying={playing} compact />
             <button
               type="button"
               onClick={() => setDockMinimized(false)}
