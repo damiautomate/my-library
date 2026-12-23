@@ -94,6 +94,65 @@ function cleanStr(s: string): string {
     .replace(/ﬄ/g, "ffl");
 }
 
+function cleanOutlineTitle(raw: string): string {
+  return cleanStr(raw || "")
+    .replace(/[\u2060\ufeff\u200b\u200c\u200d]/g, "")
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\s.·•…_–—-]{2,}\s*(?:\d+|[ivxlcdm]+)\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:–—•·.-]+|[\s:–—•·.-]+$/g, "");
+}
+
+const OUTLINE_PREFIX_ONLY_RE =
+  /^(?:chapter|chap\.?|ch\.?|part|unit|module|section|sec\.?|lesson|week|day|book|appendix|phase|stage|step|secret|law|principle|rule|habit|key)\s+(?:#?\d{1,3}|[ivxlcdm]{1,6}|[a-z]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:[- ]?(?:one|two|three|four|five|six|seven|eight|nine))?|thirty)$/i;
+
+const OUTLINE_BARE_NUM_RE =
+  /^(?:[1-9]\d{0,2}|(?:ii|iii|iv|vi|vii|viii|ix|xi|xii|xiii|xiv|xv|xvi|xvii|xviii|xix|xx))$/i;
+
+const OUTLINE_OWN_SECTION_RE =
+  /^(?:(?:chapter|chap\.?|ch\.?|part|unit|module|section|sec\.?|lesson|week|day|book|appendix)\b|\d{1,4}(?:\.\d+)?(?:[\s.):–—-]+|$))/i;
+
+const OUTLINE_TRAILING_CONNECTOR_RE =
+  /\b(?:the|and|or|of|in|to|for|with|on|at|from|by|a|an|your|our|their|his|her|its|as|into|onto|about)$/i;
+
+export function isBareChapterNumber(text: string): boolean {
+  if (!OUTLINE_BARE_NUM_RE.test(text)) return false;
+  if (/^\d+$/.test(text)) {
+    const n = Number(text);
+    return n >= 1 && n <= 199;
+  }
+  return true;
+}
+
+export function isPrefixOnlyHeading(text: string): boolean {
+  return OUTLINE_PREFIX_ONLY_RE.test(text);
+}
+
+export function isOwnSectionHeading(text: string): boolean {
+  return (
+    OUTLINE_OWN_SECTION_RE.test(text) ||
+    isBareChapterNumber(text) ||
+    isPrefixOnlyHeading(text)
+  );
+}
+
+export function looksWrappedHeadingContinuation(
+  prevRaw: string,
+  prevClean: string,
+  nextClean: string,
+): boolean {
+  const hadColon = prevRaw.trimEnd().endsWith(":");
+  const startsLowerWord = /^[a-z]{2}/.test(nextClean);
+  return (
+    hadColon ||
+    OUTLINE_TRAILING_CONNECTOR_RE.test(prevClean) ||
+    startsLowerWord
+  );
+}
+
+export { cleanOutlineTitle };
+
 function marginNorm(text: string): string {
   return text
     .toLowerCase()
@@ -547,15 +606,48 @@ export class StudioPdfModel {
           if (p % 8 === 0) await new Promise((r) => setTimeout(r, 15));
           const lines = await extractPageLines(this.doc, p);
           for (let li = 0; li < Math.min(12, lines.length); li++) {
-            const txt = lines[li].text.trim();
-            if (txt.length < 4 || txt.length > 92) continue;
+            const rawTxt = lines[li].text.trim();
+            const txt = cleanOutlineTitle(rawTxt) || rawTxt;
+            if (!txt || txt.length > 92) continue;
+
+            // Handle bare chapter numbers at top of page (e.g. "3" followed by "Controlling Powers")
+            if (isBareChapterNumber(txt) && li + 1 < lines.length && lines[li].yTop < 0.45) {
+              const nxtRaw = lines[li + 1].text.trim();
+              const nxt = cleanOutlineTitle(nxtRaw) || nxtRaw;
+              if (
+                nxt.length >= 3 &&
+                nxt.length <= 72 &&
+                !isOwnSectionHeading(nxt) &&
+                !/^[a-z]/.test(nxt)
+              ) {
+                const title = `Chapter ${txt}: ${nxt}`;
+                const norm = title.toLowerCase().replace(/\W+/g, "");
+                if (!seen.has(norm)) {
+                  seen.add(norm);
+                  found.push({ level: 1, title: title.slice(0, 96), page: p });
+                }
+                li++;
+                continue;
+              }
+            }
+
+            if (txt.length < 4) continue;
             for (const pat of HEADING_PATTERNS) {
               if (pat.re.test(txt)) {
                 let title = txt;
-                if (txt.split(/\s+/).length <= 2 && li + 1 < lines.length) {
-                  const nxt = lines[li + 1].text.trim();
-                  if (nxt.length >= 3 && nxt.length <= 68 && !/^[a-z]/.test(nxt)) {
+                if (
+                  (isPrefixOnlyHeading(txt) || txt.split(/\s+/).length <= 2) &&
+                  li + 1 < lines.length
+                ) {
+                  const nxt = cleanOutlineTitle(lines[li + 1].text.trim());
+                  if (
+                    nxt.length >= 3 &&
+                    nxt.length <= 72 &&
+                    !isOwnSectionHeading(nxt) &&
+                    !/^[a-z]/.test(nxt)
+                  ) {
                     title = `${txt}: ${nxt}`;
+                    li++;
                   }
                 }
                 const norm = title.toLowerCase().replace(/\W+/g, "");
@@ -563,7 +655,7 @@ export class StudioPdfModel {
                   seen.add(norm);
                   found.push({
                     level: pat.level,
-                    title: title.slice(0, 86),
+                    title: title.slice(0, 96),
                     page: p,
                   });
                 }

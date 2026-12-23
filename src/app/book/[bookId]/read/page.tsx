@@ -648,6 +648,7 @@ function ReadContent() {
               onUserDetachFollow={audio.setUserDetachedFollow}
               currentReadingParagraph={audio.narratingParagraph}
               voicePlaying={audio.playing}
+              voicePaused={audio.paused}
               onPlayFromPage={hasVoice ? audio.playFromPage : undefined}
               onAskBookPassage={(txt) => {
                 setAskPassage(txt);

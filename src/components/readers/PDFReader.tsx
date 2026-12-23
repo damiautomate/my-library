@@ -69,6 +69,11 @@ import {
 } from "@/lib/notes";
 import {
   StudioPdfModel,
+  cleanOutlineTitle,
+  isBareChapterNumber,
+  isOwnSectionHeading,
+  isPrefixOnlyHeading,
+  looksWrappedHeadingContinuation,
   type NormRect,
   type PdfJsDocLike,
   type SmartTocEntry,
@@ -131,6 +136,7 @@ export interface PDFReaderProps {
     nextIsSamePage?: boolean;
   } | null;
   voicePlaying?: boolean;
+  voicePaused?: boolean;
   onVoiceTogglePlay?: () => void;
   onVoiceNudgeBackward?: () => void;
   onVoiceNudgeForward?: () => void;
@@ -196,6 +202,147 @@ function normalizeSelectionRects(range: Range, pageRect: DOMRect): NoteRect[] {
   return out;
 }
 
+function normalizeAndMergeTocNodes(rawNodes: TocNode[]): TocNode[] {
+  // Recursively normalize children first
+  const prepared = rawNodes.map((n) => ({
+    ...n,
+    rawTitle: n.title || "",
+    title: cleanOutlineTitle(n.title || "") || (n.title || "").trim() || "(untitled)",
+    children: n.children.length > 0 ? normalizeAndMergeTocNodes(n.children) : [],
+  }));
+
+  const out: TocNode[] = [];
+  let i = 0;
+
+  while (i < prepared.length) {
+    const cur = prepared[i];
+    const t1 = cur.title;
+    const isBare = isBareChapterNumber(t1);
+    const isPrefix = isPrefixOnlyHeading(t1);
+
+    // Case 1: Prefix-only or bare-number parent whose FIRST child is its title on the exact same page
+    // (e.g. "Chapter 1" (p.13) -> child "It's A Dispensation Of Knowledge" (p.13))
+    if (
+      (isBare || isPrefix) &&
+      cur.page !== undefined &&
+      cur.children.length > 0
+    ) {
+      const firstChild = cur.children[0];
+      if (
+        firstChild.page === cur.page &&
+        firstChild.title &&
+        !isOwnSectionHeading(firstChild.title)
+      ) {
+        const prefixLbl = isBare ? `Chapter ${t1}` : t1;
+        const combined = `${prefixLbl}: ${firstChild.title}`;
+        const nextChildren = [...firstChild.children, ...cur.children.slice(1)];
+        out.push({
+          id: cur.id,
+          title: combined,
+          page: cur.page,
+          children: nextChildren,
+        });
+        i += 1;
+        continue;
+      }
+    }
+
+    // Case 2: Bare chapter number or prefix-only sibling followed by its title on same or next page
+    // (e.g. "3" (p.38) + "Controlling Powers" (p.38) -> "Chapter 3: Controlling Powers")
+    if (
+      (isBare || isPrefix) &&
+      cur.page !== undefined &&
+      cur.children.length === 0 &&
+      i + 1 < prepared.length
+    ) {
+      const nxt = prepared[i + 1];
+      if (
+        nxt.page !== undefined &&
+        nxt.page >= cur.page &&
+        nxt.page <= cur.page + 1 &&
+        nxt.title &&
+        !isOwnSectionHeading(nxt.title)
+      ) {
+        const prefixLbl = isBare ? `Chapter ${t1}` : t1;
+        let combined = `${prefixLbl}: ${nxt.title}`;
+        let children = nxt.children;
+        let lastRaw = nxt.rawTitle;
+        i += 2;
+
+        // Absorb wrapped continuation sibling lines on the exact same page (e.g. Daring Greatly)
+        if (nxt.page === cur.page && children.length === 0) {
+          while (i < prepared.length) {
+            const third = prepared[i];
+            if (
+              third.page === cur.page &&
+              third.title &&
+              !isOwnSectionHeading(third.title) &&
+              combined.length + 2 + third.title.length <= 115
+            ) {
+              const sep3 = lastRaw.trimEnd().endsWith(":") ? ": " : " ";
+              combined = `${combined}${sep3}${third.title}`;
+              lastRaw = third.rawTitle;
+              if (third.children.length > 0) {
+                children = third.children;
+                i += 1;
+                break;
+              }
+              i += 1;
+            } else {
+              break;
+            }
+          }
+        }
+
+        out.push({
+          id: cur.id,
+          title: combined,
+          page: cur.page,
+          children,
+        });
+        continue;
+      }
+    }
+
+    // Case 3: Wrapped non-numbered multi-line heading on exact same page
+    // (e.g. "Introduction:" + "My Adventures in the Arena", "What It Means" + "to Dare Greatly")
+    if (
+      cur.page !== undefined &&
+      cur.children.length === 0 &&
+      i + 1 < prepared.length
+    ) {
+      const nxt = prepared[i + 1];
+      if (
+        nxt.page === cur.page &&
+        nxt.title &&
+        !isOwnSectionHeading(nxt.title) &&
+        looksWrappedHeadingContinuation(cur.rawTitle, t1, nxt.title) &&
+        t1.length + 2 + nxt.title.length <= 110
+      ) {
+        const sep = cur.rawTitle.trimEnd().endsWith(":") ? ": " : " ";
+        out.push({
+          id: cur.id,
+          title: `${t1}${sep}${nxt.title}`,
+          page: cur.page,
+          children: nxt.children,
+        });
+        i += 2;
+        continue;
+      }
+    }
+
+    out.push({
+      id: cur.id,
+      title: t1,
+      page: cur.page,
+      children: cur.children,
+    });
+    i += 1;
+  }
+
+  return out;
+}
+
 function smartEntriesToTocNodes(entries: SmartTocEntry[]): TocNode[] {
   const roots: TocNode[] = [];
   for (let i = 0; i < entries.length; i++) {
@@ -212,7 +359,7 @@ function smartEntriesToTocNodes(entries: SmartTocEntry[]): TocNode[] {
       roots.push(node);
     }
   }
-  return roots;
+  return normalizeAndMergeTocNodes(roots);
 }
 
 function flattenTocNodes(nodes: TocNode[]): TocNode[] {
@@ -245,6 +392,7 @@ export function PDFReader({
   onUserDetachFollow,
   currentReadingParagraph,
   voicePlaying,
+  voicePaused,
   onVoiceTogglePlay,
   onVoiceNudgeBackward,
   onVoiceNudgeForward,
@@ -559,6 +707,8 @@ export function PDFReader({
       const pct = Math.round(((newPage - 1) / Math.max(1, numPages - 1)) * 100);
       onPercentChange?.(pct);
       onPageChange?.(newPage);
+      // Do not overwrite saved reading position when user scrolls to peek while voice is actively playing or paused
+      if (voicePlaying || voicePaused) return;
       if (!isGuest) {
         try {
           window.localStorage.setItem(
@@ -569,7 +719,17 @@ export function PDFReader({
       }
       saver.save({ current_page: newPage, current_percent: pct });
     },
-    [numPages, onPercentChange, onPageChange, saver, isGuest, userId, bookId],
+    [
+      numPages,
+      onPercentChange,
+      onPageChange,
+      voicePlaying,
+      voicePaused,
+      saver,
+      isGuest,
+      userId,
+      bookId,
+    ],
   );
   const persistProgressRef = useRef(persistProgress);
   persistProgressRef.current = persistProgress;
@@ -805,10 +965,12 @@ export function PDFReader({
         try {
           const raw = (await info.getOutline()) as RawOutlineItem[] | null;
           if (raw && raw.length > 0) {
-            const resolved = await resolveOutline(
-              raw,
-              info.getDestination.bind(info),
-              info.getPageIndex.bind(info),
+            const resolved = normalizeAndMergeTocNodes(
+              await resolveOutline(
+                raw,
+                info.getDestination.bind(info),
+                info.getPageIndex.bind(info),
+              ),
             );
             if (resolved.length > 0) {
               setOutline(resolved);
@@ -3034,32 +3196,92 @@ function TocDockPanel({
   onJump: (page: number) => void;
 }) {
   const [filter, setFilter] = useState("");
+  const scrollListRef = useRef<HTMLDivElement | null>(null);
+  const userScrollUntilRef = useRef(0);
+  const lastScrolledIdRef = useRef<string | null>(null);
 
-  const totalTop = outline?.length ?? 0;
-  const completedTop = (outline ?? []).filter((n) =>
+  const flatAll = useMemo(
+    () => (outline ? flattenTocNodes(outline) : []),
+    [outline],
+  );
+  const totalSections = flatAll.length;
+  const completedSections = flatAll.filter((n) =>
     studiedChapters.includes(n.id),
   ).length;
   const masteryPct =
-    totalTop > 0 ? Math.round((completedTop / totalTop) * 100) : 0;
+    totalSections > 0
+      ? Math.round((completedSections / totalSections) * 100)
+      : 0;
+
+  // Compute the SINGLE exact active section + its ancestor chain so only one item highlights & auto-expands
+  const { activeNodeId, ancestorIds } = useMemo(() => {
+    const ancestors = new Set<string>();
+    if (!outline || outline.length === 0) {
+      return { activeNodeId: null as string | null, ancestorIds: ancestors };
+    }
+    let bestId: string | null = null;
+    let bestPath: string[] = [];
+    const walk = (nodes: TocNode[], path: string[]) => {
+      for (const n of nodes) {
+        if (n.page !== undefined && n.page <= currentPage) {
+          bestId = n.id;
+          bestPath = path;
+        }
+        if (n.children.length > 0) {
+          walk(n.children, [...path, n.id]);
+        }
+      }
+    };
+    walk(outline, []);
+    for (const aid of bestPath) ancestors.add(aid);
+    return { activeNodeId: bestId, ancestorIds: ancestors };
+  }, [outline, currentPage]);
+
+  // Smoothly autoscroll the Contents list to keep the active section being read centered
+  useEffect(() => {
+    if (!activeNodeId || filter.trim()) return;
+    const listEl = scrollListRef.current;
+    if (!listEl) return;
+    const isInitial = lastScrolledIdRef.current === null;
+    if (!isInitial && lastScrolledIdRef.current === activeNodeId) return;
+    if (!isInitial && Date.now() < userScrollUntilRef.current) return;
+    lastScrolledIdRef.current = activeNodeId;
+
+    const raf = window.requestAnimationFrame(() => {
+      const target = listEl.querySelector(
+        `[data-toc-node-id="${CSS.escape(activeNodeId)}"]`,
+      ) as HTMLElement | null;
+      if (!target) return;
+      const listRect = listEl.getBoundingClientRect();
+      const rowRect = target.getBoundingClientRect();
+      const targetTop =
+        listEl.scrollTop +
+        (rowRect.top - listRect.top) -
+        Math.max(0, (listEl.clientHeight - rowRect.height) * 0.42);
+      listEl.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: isInitial ? "auto" : "smooth",
+      });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeNodeId, filter]);
 
   const filteredOutline = useMemo(() => {
     if (!outline) return null;
     const q = filter.trim().toLowerCase();
     if (!q) return outline;
-    return outline.filter(
-      (n) =>
-        n.title.toLowerCase().includes(q) ||
-        n.children.some((c) => c.title.toLowerCase().includes(q)),
-    );
+    const matchesNode = (n: TocNode): boolean =>
+      n.title.toLowerCase().includes(q) || n.children.some(matchesNode);
+    return outline.filter(matchesNode);
   }, [outline, filter]);
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
-      {totalTop > 0 && (
+      {totalSections > 0 && (
         <div className="border-b ml-hairline px-3 py-1.5">
           <div className="flex items-center justify-between gap-2 text-[0.68rem]">
             <span className="font-medium text-ink-500">
-              {completedTop}/{totalTop} mastered ({masteryPct}%)
+              {completedSections}/{totalSections} mastered ({masteryPct}%)
             </span>
             <div className="flex items-center gap-1">
               <button
@@ -3089,7 +3311,7 @@ function TocDockPanel({
         </div>
       )}
 
-      {totalTop > 4 && (
+      {totalSections > 4 && (
         <div className="border-b ml-hairline px-2.5 py-1.5">
           <input
             type="search"
@@ -3101,7 +3323,16 @@ function TocDockPanel({
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto px-2 py-2">
+      <div
+        ref={scrollListRef}
+        onWheel={() => {
+          userScrollUntilRef.current = Date.now() + 4500;
+        }}
+        onTouchStart={() => {
+          userScrollUntilRef.current = Date.now() + 4500;
+        }}
+        className="flex-1 overflow-y-auto px-2 py-2"
+      >
         {scanning ? (
           <div className="flex flex-col items-center gap-2 py-10 text-xs text-ink-500">
             <Loader2 size={18} className="animate-spin text-oxblood-600" />
@@ -3118,7 +3349,8 @@ function TocDockPanel({
                 key={node.id}
                 node={node}
                 depth={0}
-                currentPage={currentPage}
+                activeNodeId={activeNodeId}
+                ancestorIds={ancestorIds}
                 studiedChapters={studiedChapters}
                 onToggleStudied={onToggleStudied}
                 onJump={onJump}
@@ -3134,36 +3366,35 @@ function TocDockPanel({
 function TocEntry({
   node,
   depth,
-  currentPage,
+  activeNodeId,
+  ancestorIds,
   studiedChapters,
   onToggleStudied,
   onJump,
 }: {
   node: TocNode;
   depth: number;
-  currentPage: number;
+  activeNodeId: string | null;
+  ancestorIds: Set<string>;
   studiedChapters: string[];
   onToggleStudied: (id: string) => void;
   onJump: (page: number) => void;
 }) {
-  const [open, setOpen] = useState(depth < 1);
+  const [open, setOpen] = useState(depth < 1 || ancestorIds.has(node.id));
   const hasChildren = node.children.length > 0;
   const isStudied = studiedChapters.includes(node.id);
-  const isCurrent =
-    node.page !== undefined &&
-    node.page <= currentPage &&
-    (node.children.length === 0 ||
-      currentPage <
-        Math.min(
-          ...node.children
-            .map((c) => c.page)
-            .filter((p): p is number => p !== undefined),
-          Infinity,
-        ));
+  const isCurrent = node.id === activeNodeId;
+
+  useEffect(() => {
+    if (ancestorIds.has(node.id)) {
+      setOpen(true);
+    }
+  }, [ancestorIds, node.id]);
 
   return (
     <li>
       <div
+        data-toc-node-id={node.id}
         className={
           "group flex items-center gap-1.5 rounded-xl px-2 py-1.5 transition-colors " +
           (isCurrent ? "bg-oxblood-50" : "hover:bg-parchment-100")
@@ -3220,7 +3451,8 @@ function TocEntry({
               key={c.id}
               node={c}
               depth={depth + 1}
-              currentPage={currentPage}
+              activeNodeId={activeNodeId}
+              ancestorIds={ancestorIds}
               studiedChapters={studiedChapters}
               onToggleStudied={onToggleStudied}
               onJump={onJump}
@@ -3283,23 +3515,27 @@ function StudioFollowWatcher({
 }) {
   const k = useBookKaraoke();
   const lastKeyRef = useRef<string | null>(null);
+  const wasPlayingRef = useRef(false);
   const relY = k.wordRect?.[1] ?? k.lineRects[0]?.[1] ?? k.bbox?.[1];
 
   useEffect(() => {
-    if (!k.playing || !userDetachedFollow) {
-      if (!k.playing) lastKeyRef.current = null;
+    if (!k.playing) {
+      lastKeyRef.current = null;
+      wasPlayingRef.current = false;
     }
-  }, [k.playing, userDetachedFollow]);
+  }, [k.playing]);
 
   useEffect(() => {
     if (!k.playing || !k.followSpeech || userDetachedFollow || !k.spokenPage) {
       return;
     }
+    const justResumed = !wasPlayingRef.current;
+    wasPlayingRef.current = true;
     const lineBucket = typeof relY === "number" ? Math.round(relY * 28) : 0;
     const key = `${k.spokenPage}:${k.sentenceIndex ?? 0}:${lineBucket}`;
-    if (lastKeyRef.current === key) return;
+    if (!justResumed && lastKeyRef.current === key) return;
     lastKeyRef.current = key;
-    onScrollTo(k.spokenPage, relY, false);
+    onScrollTo(k.spokenPage, relY, justResumed);
   }, [
     k.playing,
     k.followSpeech,

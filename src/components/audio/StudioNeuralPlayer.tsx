@@ -55,6 +55,7 @@ export interface StudioNeuralHandle {
 
 export interface StudioNarrationState {
   playing: boolean;
+  paused: boolean;
   loading: boolean;
   modelReady: boolean;
   page: number;
@@ -128,6 +129,7 @@ export function StudioNeuralPlayer({
   const [engineUsed, setEngineUsed] = useState<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
+  const [hasPausedSession, setHasPausedSession] = useState(false);
   const [loadingClip, setLoadingClip] = useState(false);
   const [curPage, setCurPage] = useState<number>(Math.max(1, initialPage || 1));
   const [curSentIdx, setCurSentIdx] = useState<number>(
@@ -307,36 +309,10 @@ export function StudioNeuralPlayer({
     }
   }, []);
 
-  // Align voice cursor to visible PDF page ONLY when the user genuinely navigates to a different page while paused
-  useEffect(() => {
-    if (!externalPage || playing) return;
-    if (lastExternalPageRef.current === null) {
-      // First sync after mount: record it without wiping restored sentence/word cursor if same page!
-      lastExternalPageRef.current = externalPage;
-      if (externalPage !== curPageRef.current) {
-        setCurPage(externalPage);
-        curPageRef.current = externalPage;
-        setCurSentIdx(0);
-        curSentIdxRef.current = 0;
-        setCurWordIdx(null);
-        curWordIdxRef.current = null;
-        pausedTimeSecRef.current = 0;
-        loadedClipKeyRef.current = null;
-      }
-      return;
-    }
-    if (externalPage !== lastExternalPageRef.current && externalPage !== curPageRef.current) {
-      lastExternalPageRef.current = externalPage;
-      setCurPage(externalPage);
-      curPageRef.current = externalPage;
-      setCurSentIdx(0);
-      curSentIdxRef.current = 0;
-      setCurWordIdx(null);
-      curWordIdxRef.current = null;
-      pausedTimeSecRef.current = 0;
-      loadedClipKeyRef.current = null;
-    }
-  }, [externalPage, playing]);
+  // Voice cursor stays anchored to the paused/active reading spot while the user scrolls to peek at other pages.
+  // It ONLY moves when the user explicitly selects text / double-clicks a page (playFromPage) or steps sentences.
+  void externalPage;
+  void lastExternalPageRef;
 
   // Load sentences for the current page once model is ready (instant, non-blocking)
   useEffect(() => {
@@ -418,6 +394,7 @@ export function StudioNeuralPlayer({
 
     onStateChange({
       playing,
+      paused: !playing && (hasPausedSession || showPausedCursor),
       loading: loadingClip,
       modelReady: Boolean(model),
       page: curPage,
@@ -461,6 +438,7 @@ export function StudioNeuralPlayer({
     }
   }, [
     playing,
+    hasPausedSession,
     loadingClip,
     model,
     curPage,
@@ -1135,9 +1113,11 @@ export function StudioNeuralPlayer({
     () => ({
       async togglePlay() {
         if (playingRef.current) {
+          setHasPausedSession(true);
           stopPlayback(true);
           return;
         }
+        setHasPausedSession(false);
         unlockAudio();
         const curKey = `${curPageRef.current}:${curSentIdxRef.current}:${voiceIdRef.current}:${speedRef.current}`;
         const el = audioRef.current;

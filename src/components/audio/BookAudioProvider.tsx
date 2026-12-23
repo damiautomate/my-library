@@ -61,6 +61,7 @@ const StudioNeuralPlayer = dynamic(
  */
 export interface BookKaraokeValue {
   playing: boolean;
+  paused: boolean;
   spokenPage: number | null;
   sentenceIndex: number | null;
   wordIndex: number | null;
@@ -74,6 +75,7 @@ export interface BookKaraokeValue {
 
 const inertKaraoke: BookKaraokeValue = {
   playing: false,
+  paused: false,
   spokenPage: null,
   sentenceIndex: null,
   wordIndex: null,
@@ -99,6 +101,7 @@ interface BookAudioValue {
   hasVoice: boolean;
   ready: boolean;
   playing: boolean;
+  paused: boolean;
   narratingPage: number | null;
   narratingParagraph: NarratingParagraph | null;
   followSpeech: boolean;
@@ -125,6 +128,7 @@ const inert: BookAudioValue = {
   hasVoice: false,
   ready: false,
   playing: false,
+  paused: false,
   narratingPage: null,
   narratingParagraph: null,
   followSpeech: true,
@@ -462,12 +466,14 @@ export function BookAudioProvider({
 
   const ready = activeEngine === "studio" ? studioReady : legacyReady;
 
+  const paused = Boolean(studioState?.paused);
   // Stable low-frequency context value (never invalidated by word ticks!)
   const value = useMemo<BookAudioValue>(
     () => ({
       hasVoice,
       ready,
       playing,
+      paused,
       narratingPage,
       narratingParagraph,
       followSpeech,
@@ -491,6 +497,7 @@ export function BookAudioProvider({
       hasVoice,
       ready,
       playing,
+      paused,
       narratingPage,
       narratingParagraph,
       followSpeech,
@@ -513,6 +520,7 @@ export function BookAudioProvider({
   const karaokeValue = useMemo<BookKaraokeValue>(
     () => ({
       playing,
+      paused,
       spokenPage: studioState?.page ?? narratingPage ?? null,
       sentenceIndex: studioState?.sentenceIndex ?? null,
       wordIndex: studioState?.wordIndex ?? null,
@@ -529,7 +537,7 @@ export function BookAudioProvider({
   const canMount = Boolean(book && firebaseUser && resume && hasVoice);
   const chap = book ? chapterForPage(book.epub_chapter_map, page) : null;
   const showLocateSpeech =
-    playing &&
+    (playing || paused) &&
     activeEngine === "studio" &&
     studioState?.page != null &&
     (!studioState.followSpeech ||
@@ -719,7 +727,9 @@ export function BookAudioProvider({
                             ? "Synthesizing…"
                             : playing
                               ? `Page ${studioState.page}`
-                              : "Ready"}
+                              : paused
+                                ? `Paused · p. ${studioState.page}`
+                                : "Ready"}
                         </span>
 
                         <p
@@ -731,7 +741,7 @@ export function BookAudioProvider({
                                 <span
                                   key={i}
                                   className={
-                                    playing && studioState.wordIndex === i
+                                    (playing || paused) && studioState.wordIndex === i
                                       ? "rounded bg-oxblood-600/15 px-1 font-semibold text-oxblood-700"
                                       : ""
                                   }
