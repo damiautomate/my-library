@@ -44,6 +44,7 @@ import type {
   StudioNarrationState,
   StudioNeuralHandle,
 } from "./StudioNeuralPlayer";
+import { AmbienceControl } from "./AmbienceControl";
 
 const VoiceReader = dynamic(
   () => import("@/components/readers/VoiceReader").then((m) => m.VoiceReader),
@@ -964,6 +965,9 @@ export function BookAudioProvider({
                       />
                       Follow
                     </button>
+
+                    {/* Background Music & Soundscapes */}
+                    <AmbienceControl book={book} voicePlaying={playing} />
 
                     {/* Sleep Timer & Offline Cache Popover Trigger */}
                     <div className="relative">
