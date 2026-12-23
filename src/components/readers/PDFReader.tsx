@@ -28,6 +28,7 @@ import {
   FileText,
   Highlighter,
   Keyboard,
+  Link2,
   Loader2,
   Maximize,
   Minimize,
@@ -43,6 +44,7 @@ import {
   ScrollText,
   Search,
   Sparkles,
+  Square,
   Trash2,
   Type,
   Underline as UnderlineIcon,
@@ -65,6 +67,7 @@ import {
   deleteNote,
   emptyAnchor,
   HIGHLIGHT_COLORS,
+  updateNote,
   watchBookNotes,
 } from "@/lib/notes";
 import {
@@ -91,7 +94,7 @@ if (typeof window !== "undefined") {
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 }
 
-type MarkupTool = "read" | "highlight" | "underline" | "ink" | "text" | "eraser";
+type MarkupTool = "read" | "highlight" | "underline" | "box" | "ink" | "text" | "eraser";
 type SwatchName = "yellow" | "green" | "blue" | "pink" | "violet";
 type ViewMode = "scroll" | "single";
 type ZoomMode = "percent" | "fit-width" | "fit-page";
@@ -513,6 +516,14 @@ export function PDFReader({
     y: number;
     page: number;
     note: Note;
+  } | null>(null);
+  const [joinPickerOpen, setJoinPickerOpen] = useState(false);
+  const [liveBox, setLiveBox] = useState<{
+    page: number;
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
   } | null>(null);
   const [savedToast, setSavedToast] = useState<string | null>(null);
 
@@ -1259,6 +1270,7 @@ export function PDFReader({
         if (k === "v") { setActiveTool("read"); return; }
         if (k === "h") { setActiveTool("highlight"); return; }
         if (k === "u") { setActiveTool("underline"); return; }
+        if (k === "b") { setActiveTool("box"); return; }
         if (k === "p") { setActiveTool("ink"); return; }
         if (k === "t") { setActiveTool("text"); return; }
         if (k === "e") { setActiveTool("eraser"); return; }
@@ -1363,7 +1375,7 @@ export function PDFReader({
       color: string | null,
       body: string,
       snap: { text: string; rects: NoteRect[]; page: number },
-      opts?: { underline?: boolean; noteType?: NoteType },
+      opts?: { underline?: boolean; box?: boolean; noteType?: NoteType },
     ) => {
       if (isGuest) return;
       const ch = chapterForPageIndex(chapterMap, snap.page);
@@ -1374,6 +1386,7 @@ export function PDFReader({
           color,
           body,
           underline: opts?.underline,
+          box: opts?.box,
           anchor: {
             ...emptyAnchor("pdf"),
             chapter_index: ch.index,
@@ -1383,13 +1396,15 @@ export function PDFReader({
           },
         });
         setSavedToast(
-          opts?.underline
-            ? "Underlined"
-            : opts?.noteType === "action"
-              ? "Added to Action Board"
-              : body
-                ? "Note saved"
-                : "Highlighted",
+          opts?.box
+            ? "Box highlighted"
+            : opts?.underline
+              ? "Underlined"
+              : opts?.noteType === "action"
+                ? "Added to Action Board"
+                : body
+                  ? "Note saved"
+                  : "Highlighted",
         );
         setTimeout(() => setSavedToast(null), 1800);
       } catch (err) {
@@ -1530,7 +1545,84 @@ export function PDFReader({
 
   function handleHighlightClick(pg: number, note: Note, e: React.MouseEvent) {
     e.stopPropagation();
+    setJoinPickerOpen(false);
     setHighlightPopover({ x: e.clientX, y: e.clientY, page: pg, note });
+  }
+
+  async function recolorOrRestyleHighlight(
+    note: Note,
+    patch: { color?: string; underline?: boolean; box?: boolean },
+  ) {
+    try {
+      await updateNote(note.id, patch);
+      setHighlightPopover((prev) =>
+        prev && prev.note.id === note.id
+          ? { ...prev, note: { ...prev.note, ...patch } }
+          : prev,
+      );
+      setSavedToast("Highlight updated");
+      setTimeout(() => setSavedToast(null), 1400);
+    } catch {
+      setSavedToast("Couldn’t update highlight");
+      setTimeout(() => setSavedToast(null), 1800);
+    }
+  }
+
+  async function joinTwoHighlights(primary: Note, secondary: Note) {
+    const ordered = [primary, secondary].sort((a, b) => {
+      const pa = a.anchor.page ?? 0;
+      const pb = b.anchor.page ?? 0;
+      if (pa !== pb) return pa - pb;
+      const ra = a.anchor.rects?.[0];
+      const rb = b.anchor.rects?.[0];
+      if (!ra || !rb) return 0;
+      return Math.abs(ra.y - rb.y) > 0.012 ? ra.y - rb.y : ra.x - rb.x;
+    });
+    const first = ordered[0];
+    const second = ordered[1];
+    const q1 = (first.quote || "").replace(/\s+/g, " ").trim();
+    const q2 = (second.quote || "").replace(/\s+/g, " ").trim();
+    let mergedQuote = q1;
+    if (q2 && !q1.toLowerCase().includes(q2.toLowerCase())) {
+      const w1 = q1.split(" ");
+      const w2 = q2.split(" ");
+      let overlap = 0;
+      for (let k = Math.min(8, w1.length, w2.length); k >= 1; k--) {
+        const tail = w1.slice(-k).join(" ").toLowerCase().replace(/[^\w\s]/g, "");
+        const head = w2.slice(0, k).join(" ").toLowerCase().replace(/[^\w\s]/g, "");
+        if (tail && tail === head) {
+          overlap = k;
+          break;
+        }
+      }
+      if (!q1) mergedQuote = q2;
+      else if (overlap > 0) mergedQuote = [...w1, ...w2.slice(overlap)].join(" ");
+      else mergedQuote = /[.!?;:—–-]$/.test(q1) || /^[a-z]/.test(q2) ? `${q1} ${q2}` : `${q1} … ${q2}`;
+    }
+    const bodies = [first.body?.trim(), second.body?.trim()].filter(Boolean) as string[];
+    const mergedBody = Array.from(new Set(bodies)).join("\n\n");
+    const samePage = first.anchor.page === second.anchor.page;
+    const mergedRects = samePage
+      ? [...(first.anchor.rects ?? []), ...(second.anchor.rects ?? [])].sort((a, b) =>
+          Math.abs(a.y - b.y) > 0.012 ? a.y - b.y : a.x - b.x,
+        )
+      : (first.anchor.rects ?? []);
+
+    setHighlightPopover(null);
+    setJoinPickerOpen(false);
+    try {
+      await updateNote(first.id, {
+        quote: mergedQuote,
+        body: mergedBody,
+        anchor: { ...first.anchor, rects: mergedRects },
+      });
+      await deleteNote(second.id);
+      setSavedToast("Joined highlights into one ✓");
+      setTimeout(() => setSavedToast(null), 1800);
+    } catch {
+      setSavedToast("Couldn’t join highlights — try again");
+      setTimeout(() => setSavedToast(null), 2000);
+    }
   }
 
   async function removeHighlight(noteId: string) {
@@ -1563,7 +1655,11 @@ export function PDFReader({
   ) {
     const pt = getNormCoords(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
-    if (activeTool === "ink") {
+    if (activeTool === "box") {
+      e.preventDefault();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setLiveBox({ page: pg, x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1] });
+    } else if (activeTool === "ink") {
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
       setLiveStroke({ page: pg, points: [pt] });
@@ -1593,6 +1689,14 @@ export function PDFReader({
     pg: number,
     e: React.PointerEvent<SVGSVGElement>,
   ) {
+    if (activeTool === "box" && liveBox && liveBox.page === pg) {
+      const pt = getNormCoords(e.currentTarget, e.clientX, e.clientY);
+      if (!pt) return;
+      setLiveBox((prev) =>
+        prev && prev.page === pg ? { ...prev, x1: pt[0], y1: pt[1] } : prev,
+      );
+      return;
+    }
     if (activeTool !== "ink" || !liveStroke || liveStroke.page !== pg) return;
     const pt = getNormCoords(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
@@ -1602,6 +1706,57 @@ export function PDFReader({
   }
 
   function handleOverlayPointerUp(pg: number) {
+    if (activeTool === "box" && liveBox && liveBox.page === pg) {
+      const lx = Math.min(liveBox.x0, liveBox.x1);
+      const rx = Math.max(liveBox.x0, liveBox.x1);
+      const top = Math.min(liveBox.y0, liveBox.y1);
+      const bot = Math.max(liveBox.y0, liveBox.y1);
+      setLiveBox(null);
+      if (rx - lx >= 0.012 && bot - top >= 0.008) {
+        const sw =
+          STUDIO_SWATCHES.find((s) => s.name === activeColor) ??
+          STUDIO_SWATCHES[0];
+        const rect: NoteRect = {
+          x: Number(lx.toFixed(4)),
+          y: Number(top.toFixed(4)),
+          w: Number((rx - lx).toFixed(4)),
+          h: Number((bot - top).toFixed(4)),
+        };
+        void (async () => {
+          let quote = "";
+          if (studioModel) {
+            try {
+              const sents = await studioModel.getPageSentences(pg);
+              const words: string[] = [];
+              for (const s of sents) {
+                for (let i = 0; i < s.words.length; i++) {
+                  const wr = s.wordRects[i];
+                  if (!wr) continue;
+                  const cx = (wr[0] + wr[2]) * 0.5;
+                  const cy = (wr[1] + wr[3]) * 0.5;
+                  if (
+                    cx >= lx - 0.004 &&
+                    cx <= rx + 0.004 &&
+                    cy >= top - 0.004 &&
+                    cy <= bot + 0.004
+                  ) {
+                    words.push(s.words[i]);
+                  }
+                }
+              }
+              quote = words.join(" ").replace(/\s+/g, " ").trim();
+            } catch {}
+          }
+          await saveHighlight(
+            sw.hex,
+            "",
+            { text: quote, rects: [rect], page: pg },
+            { box: true },
+          );
+        })();
+      }
+      return;
+    }
     if (
       activeTool === "ink" &&
       liveStroke &&
@@ -2129,6 +2284,7 @@ export function PDFReader({
                   { id: "read", label: "Read (V)", icon: MousePointer },
                   { id: "highlight", label: "Highlight (H)", icon: Highlighter },
                   { id: "underline", label: "Underline (U)", icon: UnderlineIcon },
+                  { id: "box", label: "Box (B)", icon: Square },
                   { id: "ink", label: "Pen (P)", icon: Pencil },
                   { id: "text", label: "Callout (T)", icon: Type },
                   { id: "eraser", label: "Erase (E)", icon: Eraser },
@@ -2625,24 +2781,34 @@ export function PDFReader({
                                   onClick={(e) => handleHighlightClick(pg, n, e)}
                                   className="pointer-events-auto absolute cursor-pointer"
                                   style={
-                                    n.underline
+                                    n.box
                                       ? {
-                                          left: `${r.x * 100}%`,
-                                          top: `${(r.y + r.h) * 100 - 0.3}%`,
-                                          width: `${r.w * 100}%`,
-                                          height: "3px",
-                                          backgroundColor: n.color ?? "#E8C766",
-                                          opacity: 0.92,
-                                        }
-                                      : {
                                           left: `${r.x * 100}%`,
                                           top: `${r.y * 100}%`,
                                           width: `${r.w * 100}%`,
                                           height: `${r.h * 100}%`,
-                                          backgroundColor: n.color ?? "#E8C766",
-                                          opacity: 0.36,
-                                          mixBlendMode: "multiply",
+                                          backgroundColor: `${n.color ?? "#E8C766"}38`,
+                                          border: `2px solid ${n.color ?? "#E8C766"}`,
+                                          borderRadius: "6px",
                                         }
+                                      : n.underline
+                                        ? {
+                                            left: `${r.x * 100}%`,
+                                            top: `${(r.y + r.h) * 100 - 0.3}%`,
+                                            width: `${r.w * 100}%`,
+                                            height: "3px",
+                                            backgroundColor: n.color ?? "#E8C766",
+                                            opacity: 0.92,
+                                          }
+                                        : {
+                                            left: `${r.x * 100}%`,
+                                            top: `${r.y * 100}%`,
+                                            width: `${r.w * 100}%`,
+                                            height: `${r.h * 100}%`,
+                                            backgroundColor: n.color ?? "#E8C766",
+                                            opacity: 0.36,
+                                            mixBlendMode: "multiply",
+                                          }
                                   }
                                 />
                               )),
@@ -2650,9 +2816,11 @@ export function PDFReader({
                           </div>
                         )}
 
-                        {/* Pen Ink & Eraser SVG Layer */}
+                        {/* Pen Ink, Box Highlight & Eraser SVG Layer */}
                         {(pgInk.length > 0 ||
                           liveStroke?.page === pg ||
+                          liveBox?.page === pg ||
+                          activeTool === "box" ||
                           activeTool === "ink" ||
                           activeTool === "text" ||
                           activeTool === "eraser") && (
@@ -2664,13 +2832,27 @@ export function PDFReader({
                             onPointerUp={() => handleOverlayPointerUp(pg)}
                             className={
                               "absolute inset-0 z-[6] h-full w-full " +
-                              (activeTool === "ink" ||
+                              (activeTool === "box" ||
+                              activeTool === "ink" ||
                               activeTool === "text" ||
                               activeTool === "eraser"
                                 ? "pointer-events-auto cursor-crosshair"
                                 : "pointer-events-none")
                             }
                           >
+                            {liveBox && liveBox.page === pg && (
+                              <rect
+                                x={Math.min(liveBox.x0, liveBox.x1) * 1000}
+                                y={Math.min(liveBox.y0, liveBox.y1) * 1000}
+                                width={Math.abs(liveBox.x1 - liveBox.x0) * 1000}
+                                height={Math.abs(liveBox.y1 - liveBox.y0) * 1000}
+                                rx={8}
+                                fill={`${(STUDIO_SWATCHES.find((s) => s.name === activeColor) ?? STUDIO_SWATCHES[0]).hex}35`}
+                                stroke={(STUDIO_SWATCHES.find((s) => s.name === activeColor) ?? STUDIO_SWATCHES[0]).hex}
+                                strokeWidth={3}
+                                strokeDasharray="8 5"
+                              />
+                            )}
                             {pgInk.map((it) => {
                               if (
                                 it.type === "ink" &&
@@ -2847,18 +3029,106 @@ export function PDFReader({
         </div>
       )}
 
-      {/* Existing Highlight Click Popover */}
+      {/* Existing Highlight Click Popover (Recolor, Style Switch, Join, Copy, Read, Remove) */}
       {highlightPopover && (
         <div
           className="fixed inset-0 z-40"
-          onClick={() => setHighlightPopover(null)}
+          onClick={() => {
+            setHighlightPopover(null);
+            setJoinPickerOpen(false);
+          }}
         >
           <div
-            className="absolute -translate-x-1/2 -translate-y-full rounded-xl border ml-hairline bg-surface p-1 shadow-paper-lg"
-            style={{ left: highlightPopover.x, top: highlightPopover.y - 10 }}
+            className="absolute w-72 max-w-[92vw] -translate-x-1/2 -translate-y-full rounded-2xl border ml-hairline bg-surface p-2 shadow-paper-lg"
+            style={{
+              left: Math.max(150, Math.min(window.innerWidth - 150, highlightPopover.x)),
+              top: Math.max(120, highlightPopover.y - 10),
+            }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center gap-1">
+            {/* Color Swatches + Style Switcher */}
+            <div className="flex items-center justify-between gap-2 border-b ml-hairline pb-1.5">
+              <div className="flex items-center gap-1">
+                {STUDIO_SWATCHES.map((sw) => (
+                  <button
+                    key={sw.name}
+                    type="button"
+                    title={sw.label}
+                    onClick={() =>
+                      void recolorOrRestyleHighlight(highlightPopover.note, {
+                        color: sw.hex,
+                      })
+                    }
+                    className={
+                      "h-4 w-4 rounded-full border border-ink-900/20 transition-transform hover:scale-110 " +
+                      (highlightPopover.note.color?.toLowerCase() === sw.hex.toLowerCase()
+                        ? "ring-2 ring-oxblood-600 ring-offset-1"
+                        : "")
+                    }
+                    style={{ backgroundColor: sw.hex }}
+                  />
+                ))}
+              </div>
+              <div className="inline-flex items-center rounded-lg border ml-hairline bg-parchment-50 p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  title="Text highlight"
+                  onClick={() =>
+                    void recolorOrRestyleHighlight(highlightPopover.note, {
+                      underline: false,
+                      box: false,
+                    })
+                  }
+                  className={
+                    "rounded px-1.5 py-0.5 font-medium " +
+                    (!highlightPopover.note.underline && !highlightPopover.note.box
+                      ? "bg-oxblood-600 text-white"
+                      : "text-ink-700 hover:bg-parchment-100")
+                  }
+                >
+                  Hl
+                </button>
+                <button
+                  type="button"
+                  title="Underline"
+                  onClick={() =>
+                    void recolorOrRestyleHighlight(highlightPopover.note, {
+                      underline: true,
+                      box: false,
+                    })
+                  }
+                  className={
+                    "rounded px-1.5 py-0.5 font-medium underline " +
+                    (highlightPopover.note.underline
+                      ? "bg-oxblood-600 text-white"
+                      : "text-ink-700 hover:bg-parchment-100")
+                  }
+                >
+                  U
+                </button>
+                <button
+                  type="button"
+                  title="Box highlight"
+                  onClick={() =>
+                    void recolorOrRestyleHighlight(highlightPopover.note, {
+                      underline: false,
+                      box: true,
+                    })
+                  }
+                  className={
+                    "rounded px-1.5 py-0.5 font-medium " +
+                    (highlightPopover.note.box
+                      ? "bg-oxblood-600 text-white"
+                      : "text-ink-700 hover:bg-parchment-100")
+                  }
+                >
+                  ▭
+                </button>
+              </div>
+            </div>
+
+            {/* Action Buttons */}
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">
               {onPlayFromPage && (
                 <button
                   type="button"
@@ -2869,19 +3139,91 @@ export function PDFReader({
                     );
                     setHighlightPopover(null);
                   }}
-                  className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-ink-800 hover:bg-parchment-100"
+                  className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-ink-800 hover:bg-parchment-100"
                 >
-                  <Play size={12} className="text-oxblood-600" /> Read from here
+                  <Play size={11} className="text-oxblood-600" /> Read
                 </button>
               )}
               <button
                 type="button"
-                onClick={() => void removeHighlight(highlightPopover.note.id)}
-                className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-oxblood-700 hover:bg-oxblood-50"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(
+                    highlightPopover.note.quote || highlightPopover.note.body || "",
+                  );
+                  setSavedToast("Copied quote");
+                  setTimeout(() => setSavedToast(null), 1400);
+                  setHighlightPopover(null);
+                }}
+                className="flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-ink-800 hover:bg-parchment-100"
               >
-                <Trash2 size={12} /> Remove
+                <Copy size={11} /> Copy
+              </button>
+              <button
+                type="button"
+                onClick={() => setJoinPickerOpen((v) => !v)}
+                className={
+                  "flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium " +
+                  (joinPickerOpen
+                    ? "bg-oxblood-600 text-white"
+                    : "text-ink-800 hover:bg-parchment-100")
+                }
+                title="Join with another highlight"
+              >
+                <Link2 size={11} /> Join
+              </button>
+              <button
+                type="button"
+                onClick={() => void removeHighlight(highlightPopover.note.id)}
+                className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-oxblood-700 hover:bg-oxblood-50"
+              >
+                <Trash2 size={11} /> Remove
               </button>
             </div>
+
+            {/* Inline Join Picker */}
+            {joinPickerOpen && (
+              <div className="mt-2 max-h-36 space-y-1 overflow-y-auto rounded-xl border ml-hairline bg-parchment-50 p-1.5">
+                {(() => {
+                  const others = notes
+                    .filter(
+                      (n) =>
+                        n.id !== highlightPopover.note.id &&
+                        n.anchor.medium === "pdf" &&
+                        (n.anchor.rects?.length ?? 0) > 0,
+                    )
+                    .sort(
+                      (a, b) =>
+                        Math.abs((a.anchor.page ?? 0) - highlightPopover.page) -
+                        Math.abs((b.anchor.page ?? 0) - highlightPopover.page),
+                    )
+                    .slice(0, 10);
+                  if (others.length === 0) {
+                    return (
+                      <p className="px-1.5 py-1 text-[11px] text-ink-500">
+                        No other highlights to join yet.
+                      </p>
+                    );
+                  }
+                  return others.map((cand) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      onClick={() =>
+                        void joinTwoHighlights(highlightPopover.note, cand)
+                      }
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border ml-hairline bg-surface px-2 py-1 text-left text-[11px] text-ink-800 hover:border-oxblood-600 hover:bg-oxblood-50/40"
+                    >
+                      <span className="truncate">
+                        “{(cand.quote || cand.body || "(Boxed highlight)").slice(0, 64)}”
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-ink-500">
+                        p.{cand.anchor.page ?? "?"}
+                      </span>
+                    </button>
+                  ));
+                })()}
+              </div>
+            )}
           </div>
         </div>
       )}

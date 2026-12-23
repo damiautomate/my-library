@@ -373,7 +373,7 @@ export interface StudioBookmark {
   created_at_ms: number;
 }
 
-export type StudioAnnotationKind = "highlight" | "underline" | "ink" | "text";
+export type StudioAnnotationKind = "highlight" | "underline" | "box" | "ink" | "text";
 
 export interface StudioPageAnnotation {
   id: string;
@@ -483,6 +483,8 @@ export interface NoteDoc {
   order: number;
   /** True when the passage should render as an underline rather than background highlight. */
   underline?: boolean;
+  /** True when the passage should render as a framed highlight box around text or diagrams. */
+  box?: boolean;
   /** Optional target date (YYYY-MM-DD) for action / exercise execution on the Implementation Board. */
   due_date?: string | null;
   /** Optional life domain tag for Implementation Board filtering. */

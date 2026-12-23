@@ -204,6 +204,7 @@ export interface NewNote {
   /** For exercises & actions: initial checkbox state. */
   done?: boolean | null;
   underline?: boolean;
+  box?: boolean;
   due_date?: string | null;
   life_domain?: LifeDomain | null;
   anchor: NoteAnchor;
@@ -232,6 +233,7 @@ export async function createNote(
     updated_at: serverTimestamp(),
   };
   if (input.underline !== undefined) payload.underline = input.underline;
+  if (input.box !== undefined) payload.box = input.box;
   if (input.due_date !== undefined) payload.due_date = input.due_date;
   if (input.life_domain !== undefined) payload.life_domain = input.life_domain;
   const ref = await addDoc(collection(db, COL), payload);

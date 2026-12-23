@@ -57,7 +57,19 @@ export async function exportAnnotatedPdf(opts: {
       const rw = rect.w * width;
       const rh = rect.h * height;
       const ry = height - (rect.y + rect.h) * height;
-      if (n.underline) {
+      if (n.box) {
+        page.drawRectangle({
+          x: rx,
+          y: ry,
+          width: rw,
+          height: rh,
+          color: rgb(r, g, b),
+          opacity: 0.22,
+          borderColor: rgb(r, g, b),
+          borderWidth: 1.8,
+          borderOpacity: 0.9,
+        });
+      } else if (n.underline) {
         page.drawLine({
           start: { x: rx, y: Math.max(2, ry) },
           end: { x: rx + rw, y: Math.max(2, ry) },

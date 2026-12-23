@@ -568,8 +568,9 @@ export async function POST(req: NextRequest) {
         if (
           (item.type === "highlight" ||
             item.type === "underline" ||
+            item.type === "box" ||
             item.type === "text") &&
-          (quoteText || commentText)
+          (quoteText || commentText || item.type === "box")
         ) {
           const hlDocId = `${ownerUid}_deskhl_${bookId}_${safeDocIdPart(item.id)}`;
           const prevNote = existingNoteDocs.get(hlDocId);
@@ -605,6 +606,7 @@ export async function POST(req: NextRequest) {
                 done: null,
                 starred: Boolean(prevNote?.starred ?? false),
                 underline: item.type === "underline",
+                box: item.type === "box",
                 anchor: {
                   medium: "pdf",
                   page: page1,
@@ -661,7 +663,7 @@ export async function POST(req: NextRequest) {
         if (!dRects) continue;
         addToDesktopAnn0(String(page1 - 1), {
           id: `web_${ndId}`,
-          type: ndata.underline ? "underline" : "highlight",
+          type: ndata.box ? "box" : ndata.underline ? "underline" : "highlight",
           color: hexToSwatch(
             typeof ndata.color === "string" ? ndata.color : null,
           ),
