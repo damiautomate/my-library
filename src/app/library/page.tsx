@@ -35,7 +35,12 @@ import { StudioDialog } from "@/components/ui/StudioDialog";
 import { useAuth } from "@/contexts/AuthContext";
 import { db } from "@/lib/firebase/client";
 import { getCachedPublishedBooks, listBooks } from "@/lib/books";
-import { removeFromShelf, watchUserProgress } from "@/lib/progress";
+import {
+  effectiveProgressPercent,
+  needsCompletionReflection,
+  removeFromShelf,
+  watchUserProgress,
+} from "@/lib/progress";
 import {
   isRecallDismissed,
   RECALL_DISMISSED_MS,
@@ -518,7 +523,10 @@ function TodayDeskWorkspace() {
                             : "Ready to open"}
                       </span>
                       <span className="font-semibold text-ink-700">
-                        {spotlight.progress?.current_percent ?? 0}%
+                        {effectiveProgressPercent(spotlight.progress)}%
+                        {needsCompletionReflection(spotlight.progress)
+                          ? " · Reflect"
+                          : ""}
                       </span>
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-parchment-100">
@@ -527,7 +535,7 @@ function TodayDeskWorkspace() {
                         style={{
                           width: `${Math.max(
                             3,
-                            spotlight.progress?.current_percent ?? 0,
+                            effectiveProgressPercent(spotlight.progress),
                           )}%`,
                         }}
                       />
@@ -556,6 +564,15 @@ function TodayDeskWorkspace() {
                       >
                         <Headphones size={14} className="text-oxblood-600" />
                         Listen (Neural Voice)
+                      </Link>
+                    )}
+                    {needsCompletionReflection(spotlight.progress) && (
+                      <Link
+                        href={`/book/${spotlight.book.id}?finish=1`}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
+                      >
+                        <Sparkles size={14} />
+                        Write Lessons → 100%
                       </Link>
                     )}
                   </div>
@@ -600,7 +617,10 @@ function TodayDeskWorkspace() {
                               {book.title}
                             </p>
                             <p className="text-[11px] text-ink-500">
-                              {progress.current_percent ?? 0}% read
+                              {effectiveProgressPercent(progress)}%
+                              {needsCompletionReflection(progress)
+                                ? " · Reflect"
+                                : " read"}
                             </p>
                           </div>
                         </Link>

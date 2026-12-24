@@ -117,6 +117,33 @@ const knownProgressMeta = new Map<
   { exists: boolean; maxPage: number; status: ReadingStatus; hasStartedAt: boolean; hasCompletedReflection: boolean }
 >();
 
+/** True only when the reader has actually submitted the Book Completion Exercise. */
+export function hasCompletedBookReflection(
+  progress: Pick<ReadingProgressDoc, "completion_reflection"> | null | undefined,
+): boolean {
+  return Boolean(progress?.completion_reflection?.completed_at);
+}
+
+/**
+ * Display percentage enforcing the Mastery Gate: caps at 95% until the Book
+ * Completion Exercise (what you learned) has been submitted.
+ */
+export function effectiveProgressPercent(
+  progress: Pick<ReadingProgressDoc, "current_percent" | "completion_reflection"> | null | undefined,
+): number {
+  const raw = Math.max(0, Math.min(100, Math.round(progress?.current_percent ?? 0)));
+  if (hasCompletedBookReflection(progress)) return 100;
+  return Math.min(95, raw);
+}
+
+/** True when a book is at >=95% or marked finished, but still awaits the written reflection. */
+export function needsCompletionReflection(
+  progress: Pick<ReadingProgressDoc, "current_percent" | "status" | "completion_reflection"> | null | undefined,
+): boolean {
+  if (!progress || hasCompletedBookReflection(progress)) return false;
+  return (progress.current_percent ?? 0) >= 95 || progress.status === "finished";
+}
+
 /**
  * Save reading progress. On first save for a book, marks the user as currently
  * reading and stamps started_at. Always touches last_read_at.
@@ -174,8 +201,7 @@ export async function saveProgress(
   // Enforce Mastery Gate: reading progress alone caps at 95% until the Book Completion Exercise is written!
   const reflectionCompleted =
     Boolean(restPayload.completion_reflection?.completed_at) ||
-    meta.hasCompletedReflection ||
-    meta.status === "finished";
+    meta.hasCompletedReflection;
   if (
     typeof restPayload.current_percent === "number" &&
     !reflectionCompleted &&
@@ -206,9 +232,18 @@ export async function saveProgress(
     return;
   }
 
+  const touchesReadingLocation =
+    restPayload.current_page !== undefined ||
+    restPayload.current_cfi !== undefined ||
+    restPayload.current_sentence !== undefined ||
+    restPayload.current_audio_seconds !== undefined ||
+    restPayload.current_voice_segment_index !== undefined ||
+    restPayload.completion_reflection !== undefined;
   const next: Record<string, unknown> = {
     ...restPayload,
-    last_read_at: serverTimestamp(),
+    ...(touchesReadingLocation
+      ? { last_read_at: serverTimestamp() }
+      : { updated_at: serverTimestamp() }),
   };
   if (
     typeof restPayload.current_page === "number" &&

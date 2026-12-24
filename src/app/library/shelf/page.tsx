@@ -17,7 +17,13 @@ import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
 import { useAuth } from "@/contexts/AuthContext";
 import { listBooks } from "@/lib/books";
-import { removeFromShelf, setStatus, watchUserProgress } from "@/lib/progress";
+import {
+  effectiveProgressPercent,
+  needsCompletionReflection,
+  removeFromShelf,
+  setStatus,
+  watchUserProgress,
+} from "@/lib/progress";
 import { roomLabel } from "@/lib/taxonomy";
 import type { Book, ReadingProgressDoc, ReadingStatus } from "@/lib/types";
 
@@ -215,7 +221,8 @@ function ShelfContent() {
         <div className="grid grid-cols-2 gap-x-4 gap-y-6 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6">
           {tabItems.map(({ book, progress }, i) => {
             const room = book.rooms?.[0];
-            const pct = progress.current_percent ?? 0;
+            const pct = effectiveProgressPercent(progress);
+            const needsRefl = needsCompletionReflection(progress);
             const menuOpen = openMenuId === book.id;
             return (
               <div
@@ -238,7 +245,7 @@ function ShelfContent() {
                   {/* Progress pill at bottom-left */}
                   {(pct > 0 || progress.current_page) && (
                     <span className="pointer-events-none absolute bottom-2 left-2 rounded-full bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-xs">
-                      {pct > 0 ? `${pct}%` : `p.${progress.current_page}`}
+                      {pct > 0 ? `${pct}%${needsRefl ? " · Reflect" : ""}` : `p.${progress.current_page}`}
                     </span>
                   )}
 

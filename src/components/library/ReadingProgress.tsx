@@ -1,6 +1,7 @@
 "use client";
 
 import type { ReadingProgressDoc } from "@/lib/types";
+import { effectiveProgressPercent, needsCompletionReflection } from "@/lib/progress";
 import { BookOpen, Bookmark, Check, Pause, X } from "lucide-react";
 
 interface StatusMeta {
@@ -44,7 +45,8 @@ interface ReadingProgressProps {
 export function ReadingProgress({ progress }: ReadingProgressProps) {
   if (!progress) return null;
   const meta = STATUS_META[progress.status] ?? FALLBACK_META;
-  const pct = progress.current_percent ?? 0;
+  const pct = effectiveProgressPercent(progress);
+  const needsRefl = needsCompletionReflection(progress);
 
   return (
     <div className="rounded-sm border ml-hairline bg-parchment-50 p-4 shadow-paper">
@@ -54,7 +56,9 @@ export function ReadingProgress({ progress }: ReadingProgressProps) {
           {meta.label}
         </span>
         {progress.current_percent !== undefined && (
-          <span className="font-mono text-xs text-ink-700">{pct}%</span>
+          <span className="font-mono text-xs text-ink-700">
+            {pct}%{needsRefl ? " · Reflect" : ""}
+          </span>
         )}
       </div>
       {progress.current_percent !== undefined && (
@@ -64,6 +68,11 @@ export function ReadingProgress({ progress }: ReadingProgressProps) {
             style={{ width: `${pct}%` }}
           />
         </div>
+      )}
+      {needsRefl && (
+        <p className="mt-2 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+          Write book lessons to unlock 100%
+        </p>
       )}
       {progress.current_page !== undefined && (
         <p className="mt-2 font-mono text-[0.65rem] uppercase tracking-[0.15em] text-ink-500">

@@ -408,6 +408,7 @@ export function PDFReader({
   dockMinimized = false,
 }: PDFReaderProps) {
   const isGuest = userId === GUEST_USER_ID;
+  const pdfDocRef = useRef<PdfJsDocLike | null>(null);
 
   const [numPages, setNumPages] = useState<number | null>(null);
   const [page, setPage] = useState<number>(Math.max(1, initialPage ?? 1));
@@ -975,6 +976,7 @@ export function PDFReader({
       },
     ) => {
       setLoadError(null);
+      pdfDocRef.current = info;
       onPdfDocReady?.(info);
 
       // Sample body/current page point dimensions BEFORE committing numPages so paperbacks render at natural book width and initial scroll hits exact page!
@@ -1754,6 +1756,7 @@ export function PDFReader({
         };
         void (async () => {
           let quote = "";
+          const boxH = Math.max(0.001, bot - top);
           if (studioModel) {
             try {
               const sents = await studioModel.getPageSentences(pg);
@@ -1764,17 +1767,54 @@ export function PDFReader({
                   if (!wr) continue;
                   const cx = (wr[0] + wr[2]) * 0.5;
                   const cy = (wr[1] + wr[3]) * 0.5;
-                  if (
+                  const centerIn =
                     cx >= lx - 0.004 &&
                     cx <= rx + 0.004 &&
                     cy >= top - 0.004 &&
-                    cy <= bot + 0.004
-                  ) {
+                    cy <= bot + 0.004;
+                  const overlapX = Math.min(wr[2], rx) - Math.max(wr[0], lx);
+                  const overlapY = Math.min(wr[3], bot) - Math.max(wr[1], top);
+                  const wh = Math.max(0.001, wr[3] - wr[1]);
+                  const overlapIn =
+                    overlapX > 0 && overlapY > Math.min(wh, boxH) * 0.35;
+                  if (centerIn || overlapIn) {
                     words.push(s.words[i]);
                   }
                 }
               }
               quote = words.join(" ").replace(/\s+/g, " ").trim();
+            } catch {}
+          }
+          if (!quote && pdfDocRef.current) {
+            try {
+              const p = await pdfDocRef.current.getPage(pg);
+              const vp = p.getViewport({ scale: 1 });
+              const pw = Math.max(1, vp.width);
+              const ph = Math.max(1, vp.height);
+              const tc = await p.getTextContent();
+              const hits: Array<{ x: number; y: number; str: string }> = [];
+              for (const raw of tc.items as Array<{
+                str?: string;
+                transform?: number[];
+                width?: number;
+                height?: number;
+              }>) {
+                const str = (raw.str ?? "").trim();
+                if (!str || !raw.transform) continue;
+                const x0 = raw.transform[4] / pw;
+                const w = (raw.width ?? 0) / pw;
+                const h = Math.max(0.008, (Math.abs(raw.height ?? 0) || Math.abs(raw.transform[3] ?? 10)) / ph);
+                const yBot = 1 - raw.transform[5] / ph;
+                const yTop = yBot - h;
+                const x1 = x0 + Math.max(w, 0.002);
+                const overlapX = Math.min(x1, rx) - Math.max(x0, lx);
+                const overlapY = Math.min(yBot, bot) - Math.max(yTop, top);
+                if (overlapX > 0 && overlapY > Math.min(h, boxH) * 0.35) {
+                  hits.push({ x: x0, y: yTop, str });
+                }
+              }
+              hits.sort((a, b) => (Math.abs(a.y - b.y) > 0.01 ? a.y - b.y : a.x - b.x));
+              quote = hits.map((h) => h.str).join(" ").replace(/\s+/g, " ").trim();
             } catch {}
           }
           await saveHighlight(
@@ -2592,11 +2632,11 @@ export function PDFReader({
                             className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-2.5 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
                           >
                             <div className="flex items-center justify-between text-[0.65rem] font-semibold uppercase text-oxblood-700">
-                              <span>{n.type}</span>
+                              <span>{n.box ? "Box" : n.underline ? "Underline" : n.type}</span>
                               {n.anchor.page && <span>p.{n.anchor.page}</span>}
                             </div>
                             {n.quote && (
-                              <p className="mt-1 line-clamp-2 border-l-2 border-gold-400 pl-2 font-serif text-xs italic text-ink-700">
+                              <p className="mt-1 line-clamp-4 border-l-2 border-gold-400 pl-2 font-serif text-xs italic text-ink-700">
                                 “{n.quote}”
                               </p>
                             )}

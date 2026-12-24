@@ -391,14 +391,12 @@ function ReadContent() {
     ),
   );
 
-  const isMastered =
-    progress?.status === "finished" &&
-    Boolean(progress?.completion_reflection?.completed_at);
+  const isMastered = Boolean(progress?.completion_reflection?.completed_at);
   const displayPct =
     livePct === null
       ? null
-      : isMastered || progress?.status === "finished"
-        ? livePct
+      : isMastered
+        ? 100
         : Math.min(95, livePct);
 
   return (

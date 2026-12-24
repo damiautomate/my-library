@@ -59,6 +59,15 @@ interface DesktopBookPayload {
   notesUpdatedAt?: number;
   annotations?: Record<string, StudioPageAnnotation[]>;
   annotationsUpdatedAt?: number;
+  reflection?: {
+    coreThesis?: string;
+    lessonsLearned?: string;
+    actionCommitments?: string;
+    favoriteQuotes?: string;
+    rating?: number;
+    updatedAt?: number;
+    completedAt?: number;
+  } | null;
 }
 
 const SWATCH_TO_HEX: Record<string, string> = {
@@ -405,8 +414,91 @@ export async function POST(req: NextRequest) {
     };
     let shouldWriteCloud = false;
 
-    // Place merge (latest timestamp wins; preserve real desktop timestamp so recency ordering is exact!)
-    const cloudWinsPlace = cloudUpdatedSec > dPlaceSec && progExists;
+    // Reflection / Mastery Exercise two-way merge (latest completedAt / updatedAt wins)
+    const cloudRefl =
+      prog.completion_reflection && typeof prog.completion_reflection === "object"
+        ? (prog.completion_reflection as Record<string, unknown>)
+        : null;
+    const cReflCompletedMs = Number(cloudRefl?.completed_at ?? 0);
+    const cReflUpdatedMs = Math.max(
+      Number(cloudRefl?.draft_updated_at ?? 0),
+      cReflCompletedMs,
+    );
+    const dRefl =
+      dBook.reflection && typeof dBook.reflection === "object"
+        ? dBook.reflection
+        : null;
+    const dReflCompletedMs = Number(dRefl?.completedAt ?? 0) * (Number(dRefl?.completedAt ?? 0) > 0 && Number(dRefl?.completedAt ?? 0) < 10_000_000_000 ? 1000 : 1);
+    const dReflUpdatedMs = Math.max(
+      Number(dRefl?.updatedAt ?? 0) * (Number(dRefl?.updatedAt ?? 0) > 0 && Number(dRefl?.updatedAt ?? 0) < 10_000_000_000 ? 1000 : 1),
+      dReflCompletedMs,
+    );
+    let mergedReflCompletedMs = cReflCompletedMs;
+    let mergedDesktopRefl: DesktopBookPayload["reflection"] = dRefl;
+
+    const desktopReflWins =
+      Boolean(dRefl) &&
+      ((dReflCompletedMs > 0 && cReflCompletedMs === 0) ||
+        (dReflCompletedMs > cReflCompletedMs) ||
+        (dReflCompletedMs === cReflCompletedMs && dReflUpdatedMs > cReflUpdatedMs));
+    const cloudReflWins =
+      Boolean(cloudRefl) &&
+      ((cReflCompletedMs > 0 && dReflCompletedMs === 0) ||
+        (cReflCompletedMs > dReflCompletedMs) ||
+        (cReflCompletedMs === dReflCompletedMs && cReflUpdatedMs > dReflUpdatedMs));
+
+    // Place merge (forward-safe: never silently pull a further-ahead reader backwards!)
+    let cloudWinsPlace = false;
+    if (progExists) {
+      if (cPage1 > dPage1) {
+        // Cloud is further ahead: keep Cloud unless Desktop is > 1 hour strictly newer
+        cloudWinsPlace = !(dPlaceSec > cloudUpdatedSec + 3600);
+      } else if (dPage1 > cPage1) {
+        // Desktop is further ahead (e.g. Ch. 10 vs Web Ch. 6): keep Desktop unless Cloud is > 1 hour strictly newer
+        cloudWinsPlace = cloudUpdatedSec > dPlaceSec + 3600;
+      } else {
+        const dSent = Number(dPlace.sentence ?? 0);
+        const cSent = Number(prog.current_sentence ?? 0);
+        if (Math.abs(cloudUpdatedSec - dPlaceSec) <= 120) {
+          cloudWinsPlace = cSent > dSent;
+        } else {
+          cloudWinsPlace = cloudUpdatedSec > dPlaceSec;
+        }
+      }
+    }
+
+    if (desktopReflWins && dRefl) {
+      const nextCompletedMs = dReflCompletedMs > 0 ? dReflCompletedMs : undefined;
+      mergedReflCompletedMs = nextCompletedMs ?? cReflCompletedMs;
+      writePatch.completion_reflection = {
+        core_thesis: String(dRefl.coreThesis ?? "").slice(0, 20000),
+        lessons_learned: String(dRefl.lessonsLearned ?? "").slice(0, 50000),
+        action_commitments: String(dRefl.actionCommitments ?? "").slice(0, 50000),
+        favorite_quotes: String(dRefl.favoriteQuotes ?? "").slice(0, 50000),
+        ...(typeof dRefl.rating === "number" ? { rating: dRefl.rating } : {}),
+        draft_updated_at: dReflUpdatedMs || Date.now(),
+        ...(nextCompletedMs ? { completed_at: nextCompletedMs } : {}),
+      };
+      if (nextCompletedMs) {
+        writePatch.status = "finished";
+        writePatch.current_percent = 100;
+        writePatch.finished_at = FieldValue.serverTimestamp();
+      }
+      shouldWriteCloud = true;
+    } else if (cloudReflWins && cloudRefl) {
+      mergedReflCompletedMs = cReflCompletedMs;
+      mergedDesktopRefl = {
+        coreThesis: String(cloudRefl.core_thesis ?? ""),
+        lessonsLearned: String(cloudRefl.lessons_learned ?? ""),
+        actionCommitments: String(cloudRefl.action_commitments ?? ""),
+        favoriteQuotes: String(cloudRefl.favorite_quotes ?? ""),
+        ...(typeof cloudRefl.rating === "number" ? { rating: cloudRefl.rating } : {}),
+        updatedAt: Math.floor(cReflUpdatedMs / 1000),
+        completedAt: cReflCompletedMs > 0 ? Math.floor(cReflCompletedMs / 1000) : 0,
+      };
+    }
+
+    const reflectionCompleted = mergedReflCompletedMs > 0;
     const hasDesktopProgress = dPage1 > 1 || Number(dPlace.sentence ?? 0) > 0;
     if (
       !cloudWinsPlace &&
@@ -419,10 +511,10 @@ export async function POST(req: NextRequest) {
         dPage1,
       );
       if (totalPages > 0) {
-        writePatch.current_percent = Math.min(
-          100,
-          Math.round((dPage1 / totalPages) * 100),
-        );
+        const rawPct = Math.min(100, Math.round((dPage1 / totalPages) * 100));
+        writePatch.current_percent = reflectionCompleted
+          ? rawPct
+          : Math.min(95, rawPct);
       }
       if (typeof dPlace.sentence === "number") {
         writePatch.current_sentence = dPlace.sentence;
@@ -443,7 +535,9 @@ export async function POST(req: NextRequest) {
       }
       writePatch.last_read_at =
         dPlaceSec > 0
-          ? Timestamp.fromMillis(Math.min(Date.now(), dPlaceSec * 1000))
+          ? Timestamp.fromMillis(
+              Math.max(cloudUpdatedMs, Math.min(Date.now(), dPlaceSec * 1000)),
+            )
           : FieldValue.serverTimestamp();
       shouldWriteCloud = true;
     }
@@ -839,6 +933,7 @@ export async function POST(req: NextRequest) {
         cloudUpdatedSec,
         Number(dBook.annotationsUpdatedAt ?? 0),
       ),
+      ...(mergedDesktopRefl ? { reflection: mergedDesktopRefl } : {}),
     };
   }
 
