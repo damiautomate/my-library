@@ -228,7 +228,7 @@ function normalizePresetId(raw: unknown): AmbiencePresetId {
 
 export function loadAmbienceSettings(): AmbienceSettings {
   if (typeof window === "undefined") {
-    return { preset: "off", volume: 28, syncWithVoice: true, vibeBias: "balanced" };
+    return { preset: "off", volume: 50, syncWithVoice: true, vibeBias: "balanced" };
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -239,13 +239,13 @@ export function loadAmbienceSettings(): AmbienceSettings {
         volume:
           typeof p.volume === "number" && Number.isFinite(p.volume)
             ? Math.max(0, Math.min(100, Math.round(p.volume)))
-            : 28,
+            : 50,
         syncWithVoice: p.syncWithVoice !== false,
         vibeBias: normalizeVibeBias(p.vibeBias),
       };
     }
   } catch {}
-  return { preset: "off", volume: 28, syncWithVoice: true, vibeBias: "balanced" };
+  return { preset: "off", volume: 50, syncWithVoice: true, vibeBias: "balanced" };
 }
 
 export function saveAmbienceSettings(next: AmbienceSettings): void {
@@ -720,15 +720,15 @@ export class StudioAmbienceEngine {
       }
 
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -14;
+      comp.threshold.value = -10;
       comp.knee.value = 20;
-      comp.ratio.value = 2.4;
+      comp.ratio.value = 2.8;
       comp.attack.value = 0.015;
       comp.release.value = 0.25;
 
       const warmth = ctx.createBiquadFilter();
       warmth.type = "lowpass";
-      warmth.frequency.value = 4800;
+      warmth.frequency.value = 6400;
       warmth.Q.value = 0.5;
 
       const duck = ctx.createGain();
@@ -738,10 +738,10 @@ export class StudioAmbienceEngine {
       master.gain.value = 0.0001;
 
       const dry = ctx.createGain();
-      dry.gain.value = 0.68;
+      dry.gain.value = 0.88;
 
       const wet = ctx.createGain();
-      wet.gain.value = 0.52;
+      wet.gain.value = 0.64;
 
       const reverb = ctx.createConvolver();
       reverb.buffer = createReverbImpulse(ctx, 2.2, 2.3);
@@ -809,11 +809,11 @@ export class StudioAmbienceEngine {
 
   private targetGain(): number {
     const norm = Math.max(0, Math.min(1, this.volumePct / 100));
-    return Math.pow(norm, 1.5) * 0.46;
+    return Math.pow(norm, 1.15) * 1.15;
   }
 
   private targetDuck(): number {
-    return this.isVoiceSpeaking ? 0.76 : 1.0;
+    return this.isVoiceSpeaking ? 0.82 : 1.0;
   }
 
   setVolume(pct: number): void {
@@ -843,7 +843,7 @@ export class StudioAmbienceEngine {
 
   private customTargetVolume(): number {
     const norm = Math.max(0, Math.min(1, this.volumePct / 100));
-    return Math.min(0.65, Math.pow(norm, 1.4) * 0.55 * this.targetDuck());
+    return Math.min(0.95, Math.pow(norm, 1.15) * 0.92 * this.targetDuck());
   }
 
   private rampCustomVolume(target: number, durationMs: number, onDone?: () => void): void {
@@ -2364,10 +2364,10 @@ export class StudioAmbienceEngine {
     const ctx = this.ctx;
     if (!ctx) return;
     if (dryAmt > 0 && this.dryBus) {
-      const g = ctx.createGain(); g.gain.value = dryAmt; node.connect(g); g.connect(this.dryBus);
+      const g = ctx.createGain(); g.gain.value = dryAmt * 1.35; node.connect(g); g.connect(this.dryBus);
     }
     if (wetAmt > 0 && this.wetBus) {
-      const g = ctx.createGain(); g.gain.value = wetAmt; node.connect(g); g.connect(this.wetBus);
+      const g = ctx.createGain(); g.gain.value = wetAmt * 1.35; node.connect(g); g.connect(this.wetBus);
     }
     if (delayAmt > 0 && this.delaySend) {
       const g = ctx.createGain(); g.gain.value = delayAmt; node.connect(g); g.connect(this.delaySend);
