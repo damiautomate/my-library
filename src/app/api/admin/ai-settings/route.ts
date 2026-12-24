@@ -4,9 +4,70 @@ import {
   DEFAULT_AI_SETTINGS,
   complete,
   configuredProviders,
+  getAiRuntimeStats,
   getAiSettings,
+  invalidateAiSettingsCache,
   type AiProvider,
 } from "@/lib/ai/provider";
+
+interface OpenRouterUsageSnapshot {
+  totalCredits: number;
+  totalUsage: number;
+  remaining: number;
+  usageDaily: number;
+  usageWeekly: number;
+  usageMonthly: number;
+  freeRemaining: number | null;
+}
+
+let cachedUsage: { at: number; data: OpenRouterUsageSnapshot | null } | null = null;
+const USAGE_CACHE_TTL_MS = 60 * 1000;
+
+async function fetchOpenRouterUsage(): Promise<OpenRouterUsageSnapshot | null> {
+  if (cachedUsage && Date.now() - cachedUsage.at < USAGE_CACHE_TTL_MS) {
+    return cachedUsage.data;
+  }
+  const key = process.env.OPENROUTER_API_KEY?.trim();
+  if (!key) return null;
+  try {
+    const headers = { Authorization: `Bearer ${key}` };
+    const [credRes, keyRes] = await Promise.all([
+      fetch("https://openrouter.ai/api/v1/credits", { headers }),
+      fetch("https://openrouter.ai/api/v1/key", { headers }),
+    ]);
+    const credJson = credRes.ok
+      ? ((await credRes.json()) as { data?: { total_credits?: number; total_usage?: number } })
+      : {};
+    const keyJson = keyRes.ok
+      ? ((await keyRes.json()) as {
+          data?: {
+            usage_daily?: number;
+            usage_weekly?: number;
+            usage_monthly?: number;
+            free_model_daily_requests?: { remaining?: number };
+          };
+        })
+      : {};
+    const totalCredits = Number(credJson.data?.total_credits ?? 0);
+    const totalUsage = Number(credJson.data?.total_usage ?? 0);
+    const snap: OpenRouterUsageSnapshot = {
+      totalCredits,
+      totalUsage,
+      remaining: Math.max(0, Number((totalCredits - totalUsage).toFixed(4))),
+      usageDaily: Number(keyJson.data?.usage_daily ?? 0),
+      usageWeekly: Number(keyJson.data?.usage_weekly ?? 0),
+      usageMonthly: Number(keyJson.data?.usage_monthly ?? 0),
+      freeRemaining:
+        typeof keyJson.data?.free_model_daily_requests?.remaining === "number"
+          ? keyJson.data.free_model_daily_requests.remaining
+          : null,
+    };
+    cachedUsage = { at: Date.now(), data: snap };
+    return snap;
+  } catch {
+    return null;
+  }
+}
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -41,11 +102,18 @@ export async function GET(req: NextRequest) {
   const auth = await requireAdmin(req);
   if (auth instanceof NextResponse) return auth;
 
-  const settings = await getAiSettings();
+  const [settings, openrouterUsage] = await Promise.all([
+    getAiSettings(),
+    fetchOpenRouterUsage(),
+  ]);
   return NextResponse.json({
     settings,
     defaults: DEFAULT_AI_SETTINGS,
     configured: configuredProviders(),
+    usage: {
+      openrouter: openrouterUsage,
+      runtime: getAiRuntimeStats(),
+    },
   });
 }
 
@@ -124,6 +192,7 @@ export async function PUT(req: NextRequest) {
     { merge: true },
   );
 
+  invalidateAiSettingsCache();
   return NextResponse.json({ ok: true, settings: await getAiSettings() });
 }
 

@@ -40,6 +40,66 @@ const SETTINGS_DOC = "settings/ai";
 const exhaustedUntil = new Map<AiProvider, number>();
 const EXHAUSTED_COOLDOWN_MS = 15 * 60 * 1000;
 
+/** 5-minute in-memory cache for settings/ai so routine AI calls don't hit Firestore every time. */
+let cachedAiSettings: { at: number; value: AiSettings } | null = null;
+const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function invalidateAiSettingsCache(): void {
+  cachedAiSettings = null;
+}
+
+/** Lightweight per-instance runtime telemetry for /admin/ai */
+export interface AiRuntimeStats {
+  sinceIso: string;
+  totalCalls: number;
+  soundDirectorCalls: number;
+  lastProvider: AiProvider | null;
+  lastModel: string | null;
+  lastCallAtIso: string | null;
+  estimatedInputTokens: number;
+  estimatedOutputTokens: number;
+  estimatedCostUsd: number;
+}
+
+const runtimeStats: AiRuntimeStats = {
+  sinceIso: new Date().toISOString(),
+  totalCalls: 0,
+  soundDirectorCalls: 0,
+  lastProvider: null,
+  lastModel: null,
+  lastCallAtIso: null,
+  estimatedInputTokens: 0,
+  estimatedOutputTokens: 0,
+  estimatedCostUsd: 0,
+};
+
+function recordAiCall(
+  provider: AiProvider,
+  model: string,
+  feature: string | undefined,
+  inputChars: number,
+  outputChars: number,
+): void {
+  const inTok = Math.max(1, Math.round(inputChars / 4));
+  const outTok = Math.max(1, Math.round(outputChars / 4));
+  const isMini = /mini|haiku|flash/i.test(model);
+  const cost = isMini
+    ? (inTok / 1_000_000) * 0.15 + (outTok / 1_000_000) * 0.6
+    : (inTok / 1_000_000) * 3.0 + (outTok / 1_000_000) * 15.0;
+  runtimeStats.totalCalls += 1;
+  if (feature === "sound-director") runtimeStats.soundDirectorCalls += 1;
+  runtimeStats.lastProvider = provider;
+  runtimeStats.lastModel = model;
+  runtimeStats.lastCallAtIso = new Date().toISOString();
+  runtimeStats.estimatedInputTokens += inTok;
+  runtimeStats.estimatedOutputTokens += outTok;
+  runtimeStats.estimatedCostUsd = Number((runtimeStats.estimatedCostUsd + cost).toFixed(6));
+}
+
+export function getAiRuntimeStats(): AiRuntimeStats {
+  return { ...runtimeStats };
+}
+
 function openRouterKey(): string | undefined {
   if (process.env.OPENROUTER_API_KEY?.trim()) {
     return process.env.OPENROUTER_API_KEY.trim();
@@ -60,8 +120,11 @@ export function configuredProviders(): Record<AiProvider, boolean> {
   };
 }
 
-/** Read the saved provider settings, falling back to defaults per field. */
+/** Read the saved provider settings (cached 5 min), falling back to defaults per field. */
 export async function getAiSettings(): Promise<AiSettings> {
+  if (cachedAiSettings && Date.now() - cachedAiSettings.at < SETTINGS_CACHE_TTL_MS) {
+    return cachedAiSettings.value;
+  }
   const defaultProvider: AiProvider = configuredProviders().openrouter
     ? "openrouter"
     : configuredProviders().anthropic
@@ -75,7 +138,10 @@ export async function getAiSettings(): Promise<AiSettings> {
 
   try {
     const snap = await adminDb.doc(SETTINGS_DOC).get();
-    if (!snap.exists) return fallbackDefaults;
+    if (!snap.exists) {
+      cachedAiSettings = { at: Date.now(), value: fallbackDefaults };
+      return fallbackDefaults;
+    }
     const d = snap.data() ?? {};
 
     let provider: AiProvider = defaultProvider;
@@ -86,7 +152,7 @@ export async function getAiSettings(): Promise<AiSettings> {
     const str = (v: unknown, fallback: string) =>
       typeof v === "string" && v.trim() ? v.trim() : fallback;
 
-    return {
+    const resolved: AiSettings = {
       provider,
       openrouterSmartModel: str(
         d.openrouter_smart_model,
@@ -113,6 +179,8 @@ export async function getAiSettings(): Promise<AiSettings> {
         DEFAULT_AI_SETTINGS.openaiFastModel,
       ),
     };
+    cachedAiSettings = { at: Date.now(), value: resolved };
+    return resolved;
   } catch (err) {
     console.warn("[ai] could not read settings, using defaults", err);
     return fallbackDefaults;
@@ -242,6 +310,7 @@ async function callOpenRouter(
   user: string,
   maxTokens: number,
   jsonMode = true,
+  temperature?: number,
 ): Promise<string> {
   const headers = {
     Authorization: `Bearer ${keyFor("openrouter")}`,
@@ -262,6 +331,7 @@ async function callOpenRouter(
     model,
     messages,
     max_tokens: maxTokens,
+    ...(typeof temperature === "number" ? { temperature } : {}),
     ...(wantsJsonFormat ? { response_format: { type: "json_object" } } : {}),
   };
 
@@ -306,6 +376,7 @@ async function callAnthropic(
   system: string,
   user: string,
   maxTokens: number,
+  temperature?: number,
 ): Promise<string> {
   const res = await postWithRetry(
     ANTHROPIC_URL,
@@ -316,6 +387,7 @@ async function callAnthropic(
     {
       model,
       max_tokens: maxTokens,
+      ...(typeof temperature === "number" ? { temperature } : {}),
       system,
       messages: [{ role: "user", content: user }],
     },
@@ -347,6 +419,7 @@ async function callOpenAi(
   user: string,
   maxTokens: number,
   jsonMode = true,
+  temperature?: number,
 ): Promise<string> {
   const key = keyFor("openai");
   if (key.startsWith("sk-or-")) {
@@ -356,6 +429,7 @@ async function callOpenAi(
       user,
       maxTokens,
       jsonMode,
+      temperature,
     );
   }
 
@@ -369,6 +443,7 @@ async function callOpenAi(
     model,
     messages,
     max_tokens: maxTokens,
+    ...(typeof temperature === "number" ? { temperature } : {}),
     ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
   };
 
@@ -414,7 +489,15 @@ async function callOpenAi(
 async function runOnProvider(
   provider: AiProvider,
   settings: AiSettings,
-  opts: { system: string; user: string; maxTokens: number; tier: ModelTier; jsonMode?: boolean },
+  opts: {
+    system: string;
+    user: string;
+    maxTokens: number;
+    tier: ModelTier;
+    jsonMode?: boolean;
+    temperature?: number;
+    feature?: string;
+  },
 ): Promise<string> {
   const jsonMode = opts.jsonMode ?? true;
   if (provider === "openrouter") {
@@ -422,18 +505,24 @@ async function runOnProvider(
       opts.tier === "fast"
         ? settings.openrouterFastModel
         : settings.openrouterSmartModel;
-    return callOpenRouter(model, opts.system, opts.user, opts.maxTokens, jsonMode);
+    const out = await callOpenRouter(model, opts.system, opts.user, opts.maxTokens, jsonMode, opts.temperature);
+    recordAiCall(provider, model, opts.feature, opts.system.length + opts.user.length, out.length);
+    return out;
   }
   if (provider === "openai") {
     const model =
       opts.tier === "fast" ? settings.openaiFastModel : settings.openaiSmartModel;
-    return callOpenAi(model, opts.system, opts.user, opts.maxTokens, jsonMode);
+    const out = await callOpenAi(model, opts.system, opts.user, opts.maxTokens, jsonMode, opts.temperature);
+    recordAiCall(provider, model, opts.feature, opts.system.length + opts.user.length, out.length);
+    return out;
   }
   const model =
     opts.tier === "fast"
       ? settings.anthropicFastModel
       : settings.anthropicSmartModel;
-  return callAnthropic(model, opts.system, opts.user, opts.maxTokens);
+  const out = await callAnthropic(model, opts.system, opts.user, opts.maxTokens, opts.temperature);
+  recordAiCall(provider, model, opts.feature, opts.system.length + opts.user.length, out.length);
+  return out;
 }
 
 /**
@@ -448,6 +537,8 @@ export async function complete(opts: {
   tier: ModelTier;
   settings?: AiSettings;
   jsonMode?: boolean;
+  temperature?: number;
+  feature?: string;
 }): Promise<string> {
   const settings = opts.settings ?? (await getAiSettings());
   const configured = configuredProviders();

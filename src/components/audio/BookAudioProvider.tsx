@@ -556,6 +556,7 @@ export function BookAudioProvider({
             book={book}
             voicePlaying={playing}
             activePage={studioState?.page ?? externalPage ?? page ?? 1}
+            totalPages={book?.page_count ?? undefined}
             chapterTitle={(() => {
               const p = studioState?.page ?? externalPage ?? page ?? 1;
               if (book?.smart_outline?.length) {

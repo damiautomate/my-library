@@ -2,12 +2,14 @@
 
 /**
  * Studio Ambient Soundscape Engine
- * 35 lush, structured Web Audio generative soundscapes across 8 categories:
+ * 43 lush, structured Web Audio generative soundscapes across 8 categories:
  * Epic Cinema & Drama, Lively & Energetic, Dramatic Story Scenes,
  * Keys & Piano, Worship & Strings, Chill & Lo-Fi, Acoustic & Cozy, Nature & Focus
- * + AI Dynamic Score Director + Smooth Crossfades + Stereo Hall Reverb & Tape Delay
- * + Custom MP3 persisted in IndexedDB. Auto-ducks softly beneath speech.
+ * + Anti-Clustering AI Dynamic Score Director + AI Mix Bias + Smooth Crossfades
+ * + Stereo Hall Reverb & Tape Delay + Custom MP3 persisted in IndexedDB.
  */
+
+export type AmbienceVibeBias = "balanced" | "lively" | "cinematic" | "calm";
 
 export type AmbienceCategoryId =
   | "all"
@@ -26,15 +28,23 @@ export type ConcreteSoundscapeId =
   | "mystery_thriller"
   | "royal_fanfare"
   | "scifi_odyssey"
+  | "cinema_piano_strings"
+  | "tribal_drums"
+  | "celtic_horizon"
   | "afro_marimba"
   | "indie_strums"
   | "funky_rhodes"
   | "bright_piano_arp"
   | "adventure_quest"
+  | "gospel_organ"
+  | "whimsical_pizz"
+  | "sunset_bossa"
+  | "synthwave_drive"
   | "storm_drama"
   | "epiphany_swell"
   | "noir_detective"
   | "heartbeat_tension"
+  | "jazz_hop"
   | "grand_keys"
   | "midnight_rhodes"
   | "soaking_keys"
@@ -98,6 +108,9 @@ export const AMBIENCE_PRESETS: AmbiencePresetMeta[] = [
   { id: "mystery_thriller", cat: "cinema", label: "Suspense & Mystery", short: "Thriller", emoji: "🕵️", vibe: "Pizzicato & clockwork tension" },
   { id: "royal_fanfare", cat: "cinema", label: "Royal Triumph Fanfare", short: "Fanfare", emoji: "👑", vibe: "Majestic brass & march pulse" },
   { id: "scifi_odyssey", cat: "cinema", label: "Sci-Fi Odyssey", short: "Odyssey", emoji: "🚀", vibe: "Cosmic synth & shimmering arp" },
+  { id: "cinema_piano_strings", cat: "cinema", label: "Tender Cinema Strings", short: "Cinema Piano", emoji: "🎞️", vibe: "Emotional film piano & swelling strings" },
+  { id: "tribal_drums", cat: "cinema", label: "Epic War Drums & Horn", short: "War Drums", emoji: "🥁", vibe: "Rhythmic taiko/djembe & resonant horn" },
+  { id: "celtic_horizon", cat: "cinema", label: "Celtic Horizon Strings", short: "Celtic", emoji: "🏔️", vibe: "Soaring modal strings & frame drum" },
 
   // 2. Lively & Energetic
   { id: "afro_marimba", cat: "lively", label: "Afro-Marimba Groove", short: "Marimba", emoji: "🌞", vibe: "Joyful woody groove & shaker" },
@@ -105,12 +118,17 @@ export const AMBIENCE_PRESETS: AmbiencePresetMeta[] = [
   { id: "funky_rhodes", cat: "lively", label: "Funky Rhodes Groove", short: "Funky Rhodes", emoji: "🎹", vibe: "Playful neo-soul pocket" },
   { id: "bright_piano_arp", cat: "lively", label: "Bright Piano Arps", short: "Piano Arps", emoji: "⚡", vibe: "Fast sparkling motion" },
   { id: "adventure_quest", cat: "lively", label: "Adventure Quest Folk", short: "Quest Folk", emoji: "🧭", vibe: "Lute pluck & frame drum" },
+  { id: "gospel_organ", cat: "lively", label: "Warm Soul Organ & Keys", short: "Soul Organ", emoji: "🔥", vibe: "Rich B3 organ swell & joyful gospel turns" },
+  { id: "whimsical_pizz", cat: "lively", label: "Playful Story Pizzicato", short: "Whimsical", emoji: "🎭", vibe: "Bouncy plucked strings & marimba wink" },
+  { id: "sunset_bossa", cat: "lively", label: "Sunset Bossa Nova", short: "Bossa Nova", emoji: "🌴", vibe: "Syncopated nylon guitar & warm bass" },
+  { id: "synthwave_drive", cat: "lively", label: "Neon Synthwave Drive", short: "Synthwave", emoji: "⚡", vibe: "Pulsing retro bass & lush stereo pads" },
 
   // 3. Dramatic Story Scenes
   { id: "storm_drama", cat: "scene", label: "Storm Confrontation", short: "Storm Drama", emoji: "⛈️", vibe: "Rain & driving cello drama" },
   { id: "epiphany_swell", cat: "scene", label: "Breakthrough Epiphany", short: "Epiphany", emoji: "✨", vibe: "Piano blooming into choir" },
   { id: "noir_detective", cat: "scene", label: "Detective Noir Jazz", short: "Noir Jazz", emoji: "🎷", vibe: "Moody horn & walking bass" },
   { id: "heartbeat_tension", cat: "scene", label: "Heartbeat Countdown", short: "Heartbeat", emoji: "💓", vibe: "Deep pulse & precision ticks" },
+  { id: "jazz_hop", cat: "scene", label: "Midnight Trumpet Jazz-Hop", short: "Jazz-Hop", emoji: "🎺", vibe: "Muted horn melody & warm brushed groove" },
 
   // 4. Keys & Piano
   { id: "grand_keys", cat: "keys", label: "Grand Sustain Keys", short: "Grand Keys", emoji: "🎹", vibe: "8-bar concert piano & melody" },
@@ -158,12 +176,17 @@ export interface BookAmbienceContext {
   excerpt?: string;
   page?: number;
   previousPreset?: string | null;
+  recentPresets?: string[];
+  recentCategories?: string[];
+  vibeBias?: AmbienceVibeBias;
 }
 
 export interface DirectedSoundScore {
   id: ConcreteSoundscapeId;
+  category?: string;
   mood: string;
   reason: string;
+  sceneAnalysis?: string;
   energy: "calm" | "lively" | "dramatic";
   source: "ai" | "local";
 }
@@ -180,6 +203,7 @@ export interface AmbienceSettings {
   preset: AmbiencePresetId;
   volume: number; // 0..100
   syncWithVoice: boolean;
+  vibeBias?: AmbienceVibeBias;
 }
 
 const STORAGE_KEY = "ml.studio.ambience.v1";
@@ -187,6 +211,11 @@ const IDB_NAME = "studio-ambience-db";
 const IDB_STORE = "tracks";
 const CUSTOM_KEY = "custom-track";
 export const AMBIENCE_SYNC_EVENT = "ml:studio-ambience-change";
+
+function normalizeVibeBias(raw: unknown): AmbienceVibeBias {
+  if (raw === "lively" || raw === "cinematic" || raw === "calm") return raw;
+  return "balanced";
+}
 
 function normalizePresetId(raw: unknown): AmbiencePresetId {
   if (typeof raw !== "string") return "off";
@@ -199,7 +228,7 @@ function normalizePresetId(raw: unknown): AmbiencePresetId {
 
 export function loadAmbienceSettings(): AmbienceSettings {
   if (typeof window === "undefined") {
-    return { preset: "off", volume: 28, syncWithVoice: true };
+    return { preset: "off", volume: 28, syncWithVoice: true, vibeBias: "balanced" };
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -212,10 +241,11 @@ export function loadAmbienceSettings(): AmbienceSettings {
             ? Math.max(0, Math.min(100, Math.round(p.volume)))
             : 28,
         syncWithVoice: p.syncWithVoice !== false,
+        vibeBias: normalizeVibeBias(p.vibeBias),
       };
     }
   } catch {}
-  return { preset: "off", volume: 28, syncWithVoice: true };
+  return { preset: "off", volume: 28, syncWithVoice: true, vibeBias: "balanced" };
 }
 
 export function saveAmbienceSettings(next: AmbienceSettings): void {
@@ -308,25 +338,88 @@ const SCENE_BUCKETS: SceneBucket[] = [
     tracks: ["funky_rhodes", "midnight_rhodes", "cafe_jazz"],
   },
   {
+    re: /\b(warfare|battle|fight|combat|confront|enemy|enemies|satan|devil|sin|wicked|evil|storm|crisis|warning|danger|tempt|attack|fear|threat|darkness|destroy|rebel|prison|bondage|captive|trial|urgent|emergency)\b/g,
+    mood: "High Drama",
+    reason: "Tension & confrontation in this section",
+    energy: "dramatic",
+    tracks: ["tribal_drums", "cinema_pulse", "storm_drama", "heartbeat_tension"],
+  },
+  {
+    re: /\b(victory|triumph|glory|kingdom|throne|champion|overcome|authority|reign|crown|conquer|mighty|power|ruler|dominion|win|winner|hero|majesty|exalt|sovereign|rise|rising)\b/g,
+    mood: "Triumphant",
+    reason: "Victory & rising momentum",
+    energy: "dramatic",
+    tracks: ["royal_fanfare", "heroic_strings", "gospel_organ", "tribal_drums", "celtic_horizon"],
+  },
+  {
+    re: /\b(mystery|secret|hidden|shadow|crime|clue|investigate|detective|conspiracy|betray|trap|doubt|suspect|deception|lie|lying|mask|whisper|unknown|puzzle|riddle)\b/g,
+    mood: "Suspenseful",
+    reason: "Mystery & tension beneath the lines",
+    energy: "dramatic",
+    tracks: ["mystery_thriller", "noir_detective", "jazz_hop", "heartbeat_tension"],
+  },
+  {
+    re: /\b(breakthrough|revelation|light|awaken|miracle|transform|vision|epiphany|destiny|calling|open|heaven|glorious|realize|discover|unlock|shift|rebirth|newness|born again)\b/g,
+    mood: "Breakthrough",
+    reason: "Revelation & uplifting bloom",
+    energy: "dramatic",
+    tracks: ["epiphany_swell", "cinema_piano_strings", "heroic_strings", "gospel_organ", "bright_piano_arp"],
+  },
+  {
+    re: /\b(joy|celebrat|laugh|laughter|energy|morning|abundance|harvest|gratitude|thank|smile|fun|praise|rejoice|sing|dance|delight|blessing|cheer|happy|bright|humor|funny|joke|wit)\b/g,
+    mood: "Joyful Groove",
+    reason: "Celebratory & uplifting energy",
+    energy: "lively",
+    tracks: ["afro_marimba", "whimsical_pizz", "gospel_organ", "sunset_bossa", "indie_strums"],
+  },
+  {
+    re: /\b(action|momentum|hustle|growth|habit|sprint|execute|execution|productiv|launch|discipline|focus|build|create|work|move|fast|speed|goal|plan|step|start|drive)\b/g,
+    mood: "Forward Drive",
+    reason: "Active momentum & execution",
+    energy: "lively",
+    tracks: ["synthwave_drive", "bright_piano_arp", "funky_rhodes", "tribal_drums", "cinema_pulse"],
+  },
+  {
+    re: /\b(adventure|journey|quest|explore|travel|path|road|mountain|ocean|sea|island|legend|courage|bold|brave|eagle|fly|flight|wings|expedition|frontier)\b/g,
+    mood: "Adventure",
+    reason: "Journey & bold exploration",
+    energy: "lively",
+    tracks: ["celtic_horizon", "adventure_quest", "heroic_strings", "indie_strums", "tribal_drums"],
+  },
+  {
+    re: /\b(future|science|space|star|planet|tech|technology|digital|ai|robot|innovat|universe|cosmos|quantum|system|signal|design|network|cyber|data|code|software)\b/g,
+    mood: "Futuristic",
+    reason: "Sci-fi & big-idea horizon",
+    energy: "lively",
+    tracks: ["synthwave_drive", "scifi_odyssey", "synth_horizon", "bright_piano_arp"],
+  },
+  {
+    re: /\b(business|boardroom|finance|money|wealth|sales|marketing|startup|entrepreneur|million|offer|funnel|company|client|revenue|profit|leadership|negotiat|market|invest|hormozi|gerber|brunson|blount|rohn|hill|priestley)\b/g,
+    mood: "Sharp Groove",
+    reason: "Business strategy & playbooks",
+    energy: "lively",
+    tracks: ["funky_rhodes", "jazz_hop", "sunset_bossa", "midnight_rhodes", "cafe_jazz"],
+  },
+  {
     re: /\b(prayer|pray|worship|spirit|spiritual|faith|bible|god|jesus|christ|church|ministry|grace|anoint|mercy|holy|scripture|devotion|surrender|stillness|presence|altar|chapel|oyedepo|hagin|tozer|kenyon|munroe)\b/g,
     mood: "Devotional",
     reason: "Prayerful & spiritual atmosphere",
     energy: "calm",
-    tracks: ["soaking_keys", "dawn_choir", "cathedral_strings"],
+    tracks: ["gospel_organ", "cinema_piano_strings", "soaking_keys", "dawn_choir", "cathedral_strings"],
   },
   {
     re: /\b(story|memoir|friend|friendship|family|home|childhood|mother|father|love|heart|warm|compassion|kindness|forgiveness|village|house|letters)\b/g,
     mood: "Warm Story",
     reason: "Heartfelt & cozy storytelling",
     energy: "calm",
-    tracks: ["nylon_guitar", "indie_strums", "hearth_keys"],
+    tracks: ["sunset_bossa", "cinema_piano_strings", "whimsical_pizz", "nylon_guitar", "hearth_keys"],
   },
   {
     re: /\b(laboratory|academic|engineering|math|calculus|complex|physics|chemistry|biology|algorithm|textbook|course|study|exam|lecture|proof|theorem|equation|medicine|research)\b/g,
     mood: "Deep Study",
     reason: "Focused analytical reading",
     energy: "calm",
-    tracks: ["focus", "velvet_celesta", "rain_piano"],
+    tracks: ["lofi_groove", "focus", "velvet_celesta", "rain_piano", "synth_horizon"],
   },
 ];
 
@@ -337,6 +430,21 @@ function sceneHash(s: string): number {
     h = Math.imul(h, 16777619);
   }
   return Math.abs(h);
+}
+
+const BIAS_POOL_MAP: Record<AmbienceVibeBias, ConcreteSoundscapeId[]> = {
+  balanced: ["heroic_strings", "afro_marimba", "cinema_piano_strings", "funky_rhodes", "celtic_horizon", "sunset_bossa", "jazz_hop", "gospel_organ", "whimsical_pizz", "bright_piano_arp"],
+  lively: ["afro_marimba", "funky_rhodes", "gospel_organ", "whimsical_pizz", "sunset_bossa", "synthwave_drive", "indie_strums", "bright_piano_arp", "adventure_quest", "jazz_hop"],
+  cinematic: ["cinema_pulse", "tribal_drums", "heroic_strings", "celtic_horizon", "cinema_piano_strings", "royal_fanfare", "epiphany_swell", "storm_drama", "scifi_odyssey", "mystery_thriller"],
+  calm: ["cinema_piano_strings", "soaking_keys", "nylon_guitar", "velvet_celesta", "rain_piano", "hearth_keys", "dawn_choir", "golden_cello", "harp_kalimba", "ocean"],
+};
+
+function pickFreshTrack(pool: ConcreteSoundscapeId[], hash: number, cooldown: Set<string>, prev: string | null): ConcreteSoundscapeId {
+  const ordered = pool.map((_, i) => pool[(hash + i) % pool.length]);
+  const fresh = ordered.find((id) => !cooldown.has(id) && id !== prev);
+  if (fresh) return fresh;
+  const notPrev = ordered.find((id) => id !== prev);
+  return notPrev ?? ordered[0];
 }
 
 export function matchSoundscapeForScene(
@@ -369,17 +477,23 @@ export function matchSoundscapeForScene(
   }
 
   const prev = ctx?.previousPreset ?? null;
-  const seed = `${ctx?.title ?? ""}|${ctx?.chapterTitle ?? ""}|${Math.floor((ctx?.page ?? 1) / 4)}`;
+  const cooldown = new Set<string>(ctx?.recentPresets ?? []);
+  const bias = normalizeVibeBias(ctx?.vibeBias);
+  const seed = `${ctx?.title ?? ""}|${ctx?.chapterTitle ?? ""}|${Math.floor((ctx?.page ?? 1) / 2)}|${bias}`;
   const h = sceneHash(seed);
 
   if (bestBucket && bestScore > 0) {
-    const pool = bestBucket.tracks;
-    let pick = pool[h % pool.length];
-    if (prev && pick === prev && pool.length > 1) {
-      pick = pool[(h + 1) % pool.length];
-    }
+    const biasPool = BIAS_POOL_MAP[bias];
+    const biasedBucketTracks =
+      bias === "balanced"
+        ? bestBucket.tracks
+        : bestBucket.tracks.filter((id) => biasPool.includes(id));
+    const pool = biasedBucketTracks.length >= 2 ? biasedBucketTracks : bestBucket.tracks;
+    const pick = pickFreshTrack(pool, h, cooldown, prev);
+    const meta = AMBIENCE_PRESETS.find((p) => p.id === pick);
     return {
       id: pick,
+      category: meta?.cat,
       mood: bestBucket.mood,
       reason: bestBucket.reason,
       energy: bestBucket.energy,
@@ -388,22 +502,20 @@ export function matchSoundscapeForScene(
   }
 
   const hour = new Date().getHours();
-  if (hour >= 21 || hour < 5) {
-    const nightPool: ConcreteSoundscapeId[] = ["rain_piano", "noir_detective", "midnight_rhodes"];
-    return {
-      id: nightPool[h % nightPool.length],
-      mood: "Evening Flow",
-      reason: "Atmospheric late-night reading",
-      energy: "calm",
-      source: "local",
-    };
-  }
-  const dayPool: ConcreteSoundscapeId[] = ["bright_piano_arp", "grand_keys", "indie_strums", "heroic_strings"];
+  const fallbackPool =
+    bias !== "balanced"
+      ? BIAS_POOL_MAP[bias]
+      : hour >= 21 || hour < 5
+        ? (["jazz_hop", "rain_piano", "noir_detective", "cinema_piano_strings", "midnight_rhodes"] as ConcreteSoundscapeId[])
+        : BIAS_POOL_MAP.balanced;
+  const pick = pickFreshTrack(fallbackPool, h, cooldown, prev);
+  const meta = AMBIENCE_PRESETS.find((p) => p.id === pick);
   return {
-    id: dayPool[h % dayPool.length],
-    mood: "Dynamic Flow",
-    reason: "Lively soundtrack for this chapter",
-    energy: "lively",
+    id: pick,
+    category: meta?.cat,
+    mood: bias === "cinematic" ? "Cinematic Flow" : bias === "lively" ? "Upbeat Flow" : bias === "calm" ? "Calm Flow" : "Dynamic Flow",
+    reason: "Varied soundtrack matched to this chapter",
+    energy: bias === "cinematic" ? "dramatic" : bias === "calm" ? "calm" : "lively",
     source: "local",
   };
 }
@@ -577,6 +689,7 @@ export class StudioAmbienceEngine {
   private pianoWave: PeriodicWave | null = null;
   private rhodesWave: PeriodicWave | null = null;
   private brassWave: PeriodicWave | null = null;
+  private organWave: PeriodicWave | null = null;
   private switchGen = 0;
 
   private activeMode: ConcreteSoundscapeId | "custom" | null = null;
@@ -683,6 +796,9 @@ export class StudioAmbienceEngine {
         const bReal = new Float32Array(8);
         const bImag = new Float32Array([0, 1.0, 0.72, 0.48, 0.32, 0.2, 0.12, 0.06]);
         this.brassWave = ctx.createPeriodicWave(bReal, bImag);
+        const oReal = new Float32Array([0, 0.9, 0.65, 0.45, 0.12, 0.28, 0.06, 0.16]);
+        const oImag = new Float32Array(oReal.length);
+        this.organWave = ctx.createPeriodicWave(oReal, oImag);
       }
     }
     if (this.ctx.state === "suspended") {
@@ -859,6 +975,14 @@ export class StudioAmbienceEngine {
       case "epiphany_swell": this.buildEpiphanySwell(ctx); break;
       case "noir_detective": this.buildNoirDetective(ctx); break;
       case "heartbeat_tension": this.buildHeartbeatTension(ctx); break;
+      case "cinema_piano_strings": this.buildCinemaPianoStrings(ctx); break;
+      case "tribal_drums": this.buildTribalDrums(ctx); break;
+      case "celtic_horizon": this.buildCelticHorizon(ctx); break;
+      case "gospel_organ": this.buildGospelOrgan(ctx); break;
+      case "whimsical_pizz": this.buildWhimsicalPizz(ctx); break;
+      case "sunset_bossa": this.buildSunsetBossa(ctx); break;
+      case "synthwave_drive": this.buildSynthwaveDrive(ctx); break;
+      case "jazz_hop": this.buildJazzHop(ctx); break;
       case "grand_keys": this.buildGrandKeys(ctx); break;
       case "midnight_rhodes": this.buildMidnightRhodes(ctx); break;
       case "soaking_keys": this.buildSoakingKeys(ctx); break;
@@ -2732,6 +2856,235 @@ export class StudioAmbienceEngine {
       this.cineNoiseHit(ctx, 0.025, pos % 2 === 0 ? 0.068 : 0.038, 4200, 6.0, "bandpass", pos % 2 === 0 ? -0.25 : 0.25);
       step++;
       this.schedule(run, 360);
+    };
+    run();
+  }
+
+  // --- 8 High-Character Expressive Soundscapes (35 -> 43 Total) ---
+
+  private buildCinemaPianoStrings(ctx: AudioContext): void {
+    const chords = [
+      [45, 52, 57, 60, 64], [41, 48, 53, 57, 60],
+      [48, 55, 60, 64, 67], [43, 50, 55, 59, 62],
+    ];
+    const mel = [76, 72, 74, 71, 72, 69, 71, 67];
+    let bar = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "cinema_piano_strings") return;
+      const ch = chords[bar % chords.length];
+      this.cinePad(ctx, [ch[0], ch[1], ch[2], ch[3]], 4.0, 0.24, this.brassWave, 980);
+      ch.forEach((m, i) => {
+        this.cineTone(ctx, m + (i >= 3 ? 12 : 0), 3.1, i === 0 ? 0.14 : 0.085, {
+          when: ctx.currentTime + i * 0.28, wave: this.pianoWave, atk: 0.012, cutStart: 2200, cutEnd: 650, pan: -0.3 + i * 0.15, delay: 0.32, wet: 0.72,
+        });
+      });
+      this.cineTone(ctx, mel[(bar * 2) % mel.length], 2.2, 0.09, { when: ctx.currentTime + 1.4, wave: this.pianoWave, atk: 0.015, cutStart: 2500, cutEnd: 780, pan: 0.2, wet: 0.75 });
+      bar++;
+      this.schedule(run, 3600);
+    };
+    run();
+  }
+
+  private buildTribalDrums(ctx: AudioContext): void {
+    const drone = [38, 45, 50, 57];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "tribal_drums") return;
+      const pos = step % 8;
+      if (pos === 0 || pos === 6) this.cineKick(ctx, 0.52, 108, 34, 0.45);
+      if (pos === 3) this.cineKick(ctx, 0.38, 152, 58, 0.26);
+      if (pos === 2 || pos === 5 || pos === 7) {
+        this.cineNoiseHit(ctx, 0.09, pos === 5 ? 0.14 : 0.09, pos === 7 ? 1650 : 920, 1.8, "bandpass", pos === 2 ? -0.35 : 0.35);
+      }
+      this.cineNoiseHit(ctx, 0.04, pos % 2 === 0 ? 0.065 : 0.035, 5200, 1.2, "highpass", pos % 2 ? 0.3 : -0.3);
+      if (step % 16 === 0) {
+        this.cinePad(ctx, drone, 3.2, 0.3, this.brassWave, 760);
+      }
+      if (step % 16 === 8) {
+        this.cineTone(ctx, 50, 1.5, 0.12, { wave: this.brassWave, atk: 0.18, hold: 0.7, cutStart: 920, cutEnd: 520, wet: 0.72 });
+      }
+      step++;
+      this.schedule(run, 195);
+    };
+    run();
+  }
+
+  private buildCelticHorizon(ctx: AudioContext): void {
+    const chords = [
+      [50, 57, 62, 69], [48, 55, 60, 67],
+      [43, 50, 55, 62], [45, 52, 57, 64],
+    ];
+    const whistle = [74, 76, 79, 81, 79, 76, 74, 72];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "celtic_horizon") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) {
+        this.cinePad(ctx, ch, 2.3, 0.28, this.brassWave, 1180);
+        this.cineKick(ctx, 0.34, 112, 46, 0.28);
+      }
+      if (pos === 3 || pos === 6) this.cineNoiseHit(ctx, 0.11, 0.09, 340, 1.5, "bandpass", -0.15);
+      if (pos === 0 || pos === 4) {
+        this.cineTone(ctx, whistle[(bar * 2 + (pos === 4 ? 1 : 0)) % whistle.length], 0.95, 0.07, {
+          type: "sine", atk: 0.1, hold: 0.35, pan: pos === 0 ? -0.2 : 0.2, wet: 0.75, delay: 0.25,
+        });
+      }
+      this.cineTone(ctx, ch[pos % ch.length] + 12, 0.34, 0.085, {
+        wave: this.pianoWave, atk: 0.006, cutStart: 2300, cutEnd: 720, pan: pos % 2 ? 0.3 : -0.3, delay: 0.22,
+      });
+      step++;
+      this.schedule(run, 235);
+    };
+    run();
+  }
+
+  private buildGospelOrgan(ctx: AudioContext): void {
+    const chords = [
+      [48, 55, 60, 64, 67, 74], [45, 52, 57, 60, 64, 71],
+      [41, 48, 53, 57, 60, 67], [43, 50, 55, 59, 62, 69],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "gospel_organ") return;
+      const bar = Math.floor(step / 4) % chords.length;
+      const beat = step % 4;
+      const ch = chords[bar];
+      if (beat === 0) {
+        ch.slice(0, 4).forEach((m, i) => {
+          this.cineTone(ctx, m, 2.2, 0.075, {
+            wave: this.organWave ?? this.rhodesWave, atk: 0.04, hold: 1.5, cutStart: 1450, cutEnd: 920, detune: i % 2 ? 4 : -4, pan: (i - 1.5) * 0.2, wet: 0.58,
+          });
+        });
+        this.cineKick(ctx, 0.32, 118, 42, 0.26);
+      }
+      if (beat === 2) {
+        this.cineTone(ctx, ch[4], 0.85, 0.095, { wave: this.pianoWave, atk: 0.006, cutStart: 2400, cutEnd: 820, pan: -0.2, delay: 0.18 });
+        this.cineTone(ctx, ch[5], 0.9, 0.085, { when: ctx.currentTime + 0.09, wave: this.pianoWave, atk: 0.006, cutStart: 2500, cutEnd: 880, pan: 0.25, delay: 0.22 });
+      }
+      if (beat === 3) {
+        this.cineTone(ctx, ch[0] + 7, 0.55, 0.11, { wave: this.organWave ?? this.rhodesWave, atk: 0.02, cutStart: 1350, wet: 0.52 });
+      }
+      step++;
+      this.schedule(run, 480);
+    };
+    run();
+  }
+
+  private buildWhimsicalPizz(ctx: AudioContext): void {
+    const bass = [48, 55, 52, 57, 53, 50, 55, 59];
+    const plucks = [72, 76, 79, 84, 79, 76, 74, 79, 77, 81, 84, 81, 79, 74, 71, 74];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "whimsical_pizz") return;
+      const pos = step % 16;
+      if (pos % 2 === 0) {
+        this.cineTone(ctx, bass[(pos / 2) % bass.length], 0.22, 0.18, {
+          wave: this.pianoWave, atk: 0.004, cutStart: 1100, cutEnd: 300, pan: -0.18,
+        });
+      }
+      const p = plucks[pos];
+      this.cineTone(ctx, p, 0.19, pos % 4 === 0 ? 0.15 : 0.1, {
+        type: "triangle", atk: 0.003, cutStart: 3100, cutEnd: 900, pan: pos % 2 ? 0.35 : -0.35, delay: 0.16, wet: 0.35,
+      });
+      if (pos === 6 || pos === 14) {
+        this.cineTone(ctx, p + 12, 0.14, 0.055, { type: "sine", atk: 0.002, pan: 0.4, wet: 0.5 });
+      }
+      step++;
+      this.schedule(run, 185);
+    };
+    run();
+  }
+
+  private buildSunsetBossa(ctx: AudioContext): void {
+    const chords = [
+      { bass: 41, ch: [57, 60, 64, 67] }, { bass: 43, ch: [59, 62, 65, 69] },
+      { bass: 45, ch: [60, 64, 67, 71] }, { bass: 38, ch: [57, 60, 64, 65] },
+    ];
+    const comp = [1, 0, 0, 1, 0, 1, 1, 0];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "sunset_bossa") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const cur = chords[bar];
+      if (pos === 0 || pos === 4) {
+        this.cineTone(ctx, pos === 0 ? cur.bass : cur.bass + 7, 0.48, 0.2, { type: "triangle", atk: 0.008, cutStart: 520, cutEnd: 200 });
+      }
+      if (comp[pos]) {
+        cur.ch.forEach((m, i) => {
+          this.cineTone(ctx, m, 0.58, 0.075, { when: ctx.currentTime + i * 0.012, wave: this.pianoWave, atk: 0.006, cutStart: 2200, cutEnd: 720, pan: -0.25 + i * 0.16, wet: 0.42 });
+        });
+      }
+      if (pos === 0 || pos === 3 || pos === 6) {
+        this.cineNoiseHit(ctx, 0.03, 0.06, 2600, 3.2, "bandpass", 0.2);
+      }
+      this.cineNoiseHit(ctx, 0.04, 0.032, 6200, 1.1, "highpass", pos % 2 ? -0.3 : 0.3);
+      step++;
+      this.schedule(run, 240);
+    };
+    run();
+  }
+
+  private buildSynthwaveDrive(ctx: AudioContext): void {
+    const chords = [
+      { bass: 33, pad: [57, 60, 64, 67] }, { bass: 29, pad: [53, 57, 60, 64] },
+      { bass: 36, pad: [60, 64, 67, 71] }, { bass: 31, pad: [55, 59, 62, 67] },
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "synthwave_drive") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const cur = chords[bar];
+      if (pos === 0) this.cinePad(ctx, cur.pad, 2.2, 0.24, this.brassWave, 1450);
+      if (pos === 0 || pos === 4) this.cineKick(ctx, 0.38, 128, 38, 0.26);
+      if (pos === 2 || pos === 6) this.cineNoiseHit(ctx, 0.095, 0.09, 2400, 1.2, "bandpass");
+      // Pulsing 8th-note retro bass
+      this.cineTone(ctx, cur.bass + (pos % 2 === 1 ? 12 : 0), 0.19, 0.17, {
+        wave: this.brassWave, atk: 0.005, cutStart: 1250, cutEnd: 320, pan: 0,
+      });
+      // Shimmering high synth lead sparkle
+      if (pos === 3 || pos === 7) {
+        this.cineTone(ctx, cur.pad[pos === 3 ? 2 : 3] + 12, 0.45, 0.065, {
+          wave: this.rhodesWave, atk: 0.01, cutStart: 2800, pan: pos === 3 ? -0.35 : 0.35, delay: 0.28, wet: 0.65,
+        });
+      }
+      step++;
+      this.schedule(run, 210);
+    };
+    run();
+  }
+
+  private buildJazzHop(ctx: AudioContext): void {
+    const chords = [
+      { bass: 41, ch: [53, 57, 60, 64] }, { bass: 38, ch: [53, 57, 60, 62] },
+      { bass: 43, ch: [55, 59, 62, 65] }, { bass: 36, ch: [52, 55, 59, 62] },
+    ];
+    const horn = [69, 72, 74, 72, 69, 67, 65, 67];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "jazz_hop") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const cur = chords[bar];
+      if (pos === 0 || pos === 5) this.cineKick(ctx, 0.38, 108, 38, 0.28);
+      if (pos === 2 || pos === 6) this.cineNoiseHit(ctx, 0.08, 0.09, 1950, 1.3, "bandpass");
+      this.cineNoiseHit(ctx, 0.035, pos % 2 ? 0.055 : 0.025, 6400, 1.2, "highpass", pos % 2 ? 0.28 : -0.28);
+      if (pos === 0) {
+        cur.ch.forEach((m, i) => {
+          this.cineTone(ctx, m, 2.0, 0.075, { wave: this.rhodesWave, atk: 0.02, cutStart: 1500, pan: (i - 1.5) * 0.2, wet: 0.56 });
+        });
+        this.cineTone(ctx, cur.bass, 0.8, 0.2, { type: "triangle", atk: 0.01, cutStart: 480 });
+      }
+      if (pos === 1 || pos === 4) {
+        this.cineTone(ctx, horn[(bar * 2 + (pos === 4 ? 1 : 0)) % horn.length], 0.95, 0.08, {
+          wave: this.brassWave, atk: 0.14, hold: 0.42, cutStart: 1220, cutEnd: 680, pan: 0.2, wet: 0.68, delay: 0.26,
+        });
+      }
+      step++;
+      this.schedule(run, 255);
     };
     run();
   }

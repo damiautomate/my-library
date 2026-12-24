@@ -63,6 +63,25 @@ function AiContent() {
     anthropic: false,
     openai: false,
   });
+  const [usage, setUsage] = useState<{
+    openrouter: {
+      totalCredits: number;
+      totalUsage: number;
+      remaining: number;
+      usageDaily: number;
+      usageWeekly: number;
+      usageMonthly: number;
+      freeRemaining: number | null;
+    } | null;
+    runtime: {
+      sinceIso: string;
+      totalCalls: number;
+      soundDirectorCalls: number;
+      lastProvider: string | null;
+      lastModel: string | null;
+      estimatedCostUsd: number;
+    } | null;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -96,6 +115,7 @@ function AiContent() {
       if (!res.ok) throw new Error(data.error ?? "Could not load settings");
       setSettings(data.settings);
       setConfigured(data.configured);
+      setUsage(data.usage ?? null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not load settings");
     } finally {
@@ -197,6 +217,97 @@ function AiContent() {
         <p className="text-sm text-oxblood-700">{error}</p>
       ) : (
         <div className="space-y-8">
+          {/* Live AI Usage & Credits Card */}
+          <section className="rounded-2xl border ml-hairline bg-surface p-5 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.12em] text-ink-500">
+                Live AI Usage & Credits
+              </h2>
+              <span className="rounded-full bg-parchment-100 px-2.5 py-0.5 text-[11px] font-medium text-ink-700">
+                Sound Director cost: ~$0.0002 / scene (&lt;$0.01 / full book)
+              </span>
+            </div>
+
+            <div className="mt-4 grid gap-4 sm:grid-cols-3">
+              <div className="rounded-xl border ml-hairline bg-parchment-50 p-3.5">
+                <p className="text-[11px] font-medium text-ink-500">OpenRouter Balance</p>
+                {usage?.openrouter ? (
+                  <>
+                    <p
+                      className={`mt-1 text-2xl font-bold tabular-nums ${
+                        usage.openrouter.remaining < 1 ? "text-amber-600" : "text-ink-900"
+                      }`}
+                    >
+                      ${usage.openrouter.remaining.toFixed(2)}
+                    </p>
+                    <p className="mt-0.5 text-[11px] text-ink-500">
+                      Used ${usage.openrouter.totalUsage.toFixed(2)} of ${usage.openrouter.totalCredits.toFixed(2)}
+                    </p>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-parchment-200">
+                      <div
+                        className={`h-full rounded-full ${
+                          usage.openrouter.remaining < 1 ? "bg-amber-500" : "bg-forest-600"
+                        }`}
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            usage.openrouter.totalCredits > 0
+                              ? (usage.openrouter.totalUsage / usage.openrouter.totalCredits) * 100
+                              : 0,
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <p className="mt-1 text-sm text-ink-500">Unavailable</p>
+                )}
+              </div>
+
+              <div className="rounded-xl border ml-hairline bg-parchment-50 p-3.5">
+                <p className="text-[11px] font-medium text-ink-500">OpenRouter Spend</p>
+                {usage?.openrouter ? (
+                  <div className="mt-1.5 space-y-1 text-xs text-ink-700">
+                    <div className="flex justify-between">
+                      <span>Today</span>
+                      <span className="font-semibold tabular-nums">${usage.openrouter.usageDaily.toFixed(4)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>This Week</span>
+                      <span className="font-semibold tabular-nums">${usage.openrouter.usageWeekly.toFixed(4)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>This Month</span>
+                      <span className="font-semibold tabular-nums">${usage.openrouter.usageMonthly.toFixed(4)}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="mt-1 text-sm text-ink-500">—</p>
+                )}
+              </div>
+
+              <div className="rounded-xl border ml-hairline bg-parchment-50 p-3.5">
+                <p className="text-[11px] font-medium text-ink-500">This Server Instance</p>
+                <div className="mt-1.5 space-y-1 text-xs text-ink-700">
+                  <div className="flex justify-between">
+                    <span>Total AI calls</span>
+                    <span className="font-semibold tabular-nums">{usage?.runtime?.totalCalls ?? 0}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Sound Director calls</span>
+                    <span className="font-semibold tabular-nums">{usage?.runtime?.soundDirectorCalls ?? 0}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Est. instance spend</span>
+                    <span className="font-semibold tabular-nums">
+                      ${(usage?.runtime?.estimatedCostUsd ?? 0).toFixed(5)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
           <section>
             <h2 className="mb-3 text-xs font-semibold uppercase tracking-[0.12em] text-ink-500">
               Active Provider

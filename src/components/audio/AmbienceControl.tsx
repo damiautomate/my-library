@@ -19,10 +19,22 @@ import {
   type AmbienceCategoryId,
   type AmbiencePresetId,
   type AmbienceSettings,
+  type AmbienceVibeBias,
   type ConcreteSoundscapeId,
   type CustomTrackInfo,
   type DirectedSoundScore,
 } from "@/lib/studio-ambience";
+
+const VIBE_BIAS_OPTIONS: Array<{ id: AmbienceVibeBias; label: string }> = [
+  { id: "balanced", label: "Balanced" },
+  { id: "lively", label: "⚡ Lively" },
+  { id: "cinematic", label: "🎬 Cinema" },
+  { id: "calm", label: "🌿 Calm" },
+];
+
+const PRESET_CAT_BY_ID = new Map<string, string>(
+  AMBIENCE_PRESETS.filter((p) => p.cat !== "mode").map((p) => [p.id, p.cat]),
+);
 import type { Book } from "@/lib/types";
 import type { PdfJsDocLike } from "@/lib/studio-pdf-model";
 
@@ -67,6 +79,7 @@ export function AmbienceEngineHost({
   book,
   voicePlaying,
   activePage = 1,
+  totalPages,
   chapterTitle = "",
   sentenceText = "",
   sharedPdfDoc = null,
@@ -75,6 +88,7 @@ export function AmbienceEngineHost({
   book: Book | null;
   voicePlaying: boolean;
   activePage?: number;
+  totalPages?: number;
   chapterTitle?: string;
   sentenceText?: string;
   sharedPdfDoc?: PdfJsDocLike | null;
@@ -95,6 +109,7 @@ export function AmbienceEngineHost({
         chapterTitle,
         excerpt: sentenceText,
         page: activePage,
+        vibeBias: settings.vibeBias ?? "balanced",
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [book?.id],
@@ -102,25 +117,38 @@ export function AmbienceEngineHost({
   const [directed, setDirected] = useState<DirectedSoundScore>(initialLocal);
   const lastSwitchAtRef = useRef<number>(0);
   const lastChapRef = useRef<string>("");
+  const lastBiasRef = useRef<AmbienceVibeBias>(settings.vibeBias ?? "balanced");
   const lastPresetRef = useRef<ConcreteSoundscapeId | null>(null);
+  const lastMoodRef = useRef<string>("");
+  const recentPresetsRef = useRef<string[]>([]);
+  const recentCategoriesRef = useRef<string[]>([]);
   const abortRef = useRef<AbortController | null>(null);
 
-  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 3)}`;
+  const vibeBias: AmbienceVibeBias = settings.vibeBias ?? "balanced";
+  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 2)}|${vibeBias}`;
 
   const applyScore = useCallback((next: DirectedSoundScore, force = false) => {
     const chapChanged = (chapterTitle || "") !== lastChapRef.current;
+    const biasChanged = vibeBias !== lastBiasRef.current;
     const elapsed = Date.now() - lastSwitchAtRef.current;
-    if (!force && !chapChanged && lastPresetRef.current && next.id !== lastPresetRef.current && elapsed < 45000 && next.source === "local") {
+    if (!force && !chapChanged && !biasChanged && lastPresetRef.current && next.id !== lastPresetRef.current && elapsed < 35000 && next.source === "local") {
       return;
     }
     lastChapRef.current = chapterTitle || "";
+    lastBiasRef.current = vibeBias;
+    lastMoodRef.current = next.mood || "";
     if (next.id !== lastPresetRef.current) {
       lastPresetRef.current = next.id;
       lastSwitchAtRef.current = Date.now();
+      recentPresetsRef.current = [next.id, ...recentPresetsRef.current.filter((x) => x !== next.id)].slice(0, 6);
+      const cat = next.category || PRESET_CAT_BY_ID.get(next.id) || "";
+      if (cat) {
+        recentCategoriesRef.current = [cat, ...recentCategoriesRef.current.filter((x) => x !== cat)].slice(0, 3);
+      }
     }
     setDirected(next);
     broadcastDirectedScore(next);
-  }, [chapterTitle]);
+  }, [chapterTitle, vibeBias]);
 
   // Listen to settings/audition/manual-rescore updates from any AmbienceControl instance
   useEffect(() => {
@@ -166,12 +194,15 @@ export function AmbienceEngineHost({
       chapterTitle,
       excerpt: sentenceText,
       page: activePage,
-      previousPreset: isForced ? lastPresetRef.current : null,
+      previousPreset: lastPresetRef.current,
+      recentPresets: recentPresetsRef.current,
+      recentCategories: recentCategoriesRef.current,
+      vibeBias,
     });
 
     if (!isForced) {
       const memHit = AI_SCORE_MEM_CACHE.get(sceneKey);
-      if (memHit) {
+      if (memHit && !recentPresetsRef.current.slice(0, 3).includes(memHit.id)) {
         applyScore(memHit, true);
         return;
       }
@@ -179,11 +210,18 @@ export function AmbienceEngineHost({
         const stored = window.localStorage.getItem(`ml.aiScore.${sceneKey}`);
         if (stored) {
           const parsed = JSON.parse(stored) as DirectedSoundScore & { at?: number };
-          if (parsed?.id && VALID_ID_SET.has(parsed.id) && Date.now() - (parsed.at ?? 0) < 24 * 3600 * 1000) {
+          if (
+            parsed?.id &&
+            VALID_ID_SET.has(parsed.id) &&
+            !recentPresetsRef.current.slice(0, 3).includes(parsed.id) &&
+            Date.now() - (parsed.at ?? 0) < 24 * 3600 * 1000
+          ) {
             const hydrated: DirectedSoundScore = {
               id: parsed.id,
+              category: parsed.category || PRESET_CAT_BY_ID.get(parsed.id),
               mood: parsed.mood || "Dynamic Scene",
               reason: parsed.reason || "Matched to this chapter",
+              sceneAnalysis: parsed.sceneAnalysis,
               energy: parsed.energy || "lively",
               source: parsed.source || "ai",
             };
@@ -206,14 +244,21 @@ export function AmbienceEngineHost({
         let excerpt = sentenceText || "";
         if (sharedPdfDoc && activePage >= 1) {
           try {
-            const pg = await sharedPdfDoc.getPage(activePage);
-            const tc = await pg.getTextContent();
-            const joined = (tc.items as Array<{ str?: string }>)
-              .map((it) => it.str ?? "")
-              .join(" ")
-              .replace(/\s+/g, " ")
-              .trim();
-            if (joined) excerpt = joined.slice(0, 1100);
+            const parts: string[] = [];
+            for (const pgNo of [activePage, activePage + 1]) {
+              if (parts.join(" ").length >= 1450) break;
+              if (totalPages && pgNo > totalPages) break;
+              const pg = await sharedPdfDoc.getPage(pgNo);
+              const tc = await pg.getTextContent();
+              const joined = (tc.items as Array<{ str?: string }>)
+                .map((it) => it.str ?? "")
+                .join(" ")
+                .replace(/\s+/g, " ")
+                .trim();
+              if (joined) parts.push(joined);
+            }
+            const combined = parts.join(" ").trim();
+            if (combined) excerpt = combined.slice(0, 1500);
           } catch {}
         }
         if (ac.signal.aborted) return;
@@ -234,8 +279,13 @@ export function AmbienceEngineHost({
             category: [...(book.rooms ?? []), ...(book.life_domains ?? [])].join(" "),
             chapterTitle,
             page: activePage,
+            totalPages,
             excerpt,
             previousPreset: lastPresetRef.current,
+            recentPresets: recentPresetsRef.current,
+            recentCategories: recentCategoriesRef.current,
+            previousMood: lastMoodRef.current,
+            vibeBias,
             forceRefresh: isForced,
           }),
         });
@@ -243,16 +293,20 @@ export function AmbienceEngineHost({
         const data = (await resp.json()) as {
           ok?: boolean;
           preset?: string;
+          category?: string;
           mood?: string;
           energy?: "calm" | "lively" | "dramatic";
           reason?: string;
+          sceneAnalysis?: string;
           source?: "ai" | "local";
         };
         if (data?.ok && data.preset && VALID_ID_SET.has(data.preset)) {
           const picked: DirectedSoundScore = {
             id: data.preset as ConcreteSoundscapeId,
+            category: data.category || PRESET_CAT_BY_ID.get(data.preset),
             mood: data.mood || "Dynamic Scene",
             reason: data.reason || "Matched to this passage",
+            sceneAnalysis: data.sceneAnalysis,
             energy: data.energy || "lively",
             source: data.source || "ai",
           };
@@ -575,6 +629,45 @@ export function AmbienceControl({
               );
             })}
           </div>
+
+          {/* AI Mix Energy Bias Selector (shown when AI Dynamic Score is active) */}
+          {settings.preset === "auto" && (
+            <div className="flex shrink-0 flex-col gap-1 rounded-xl border ml-hairline bg-parchment-50/70 px-2.5 py-2">
+              {autoMatch.reason && (
+                <p className="truncate text-[10px] italic text-ink-600">
+                  “{autoMatch.reason}”
+                </p>
+              )}
+              <div className="flex items-center gap-1">
+                <span className="mr-1 text-[10px] font-bold uppercase tracking-wider text-ink-500">
+                  AI Mix
+                </span>
+                {VIBE_BIAS_OPTIONS.map((opt) => {
+                  const active = (settings.vibeBias ?? "balanced") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        const next: AmbienceSettings = { ...settings, vibeBias: opt.id };
+                        setSettings(next);
+                        saveAmbienceSettings(next);
+                        window.dispatchEvent(new CustomEvent(AMBIENCE_RESCORE_EVENT));
+                      }}
+                      className={
+                        "flex-1 whitespace-nowrap rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors " +
+                        (active
+                          ? "bg-oxblood-600 text-white shadow-xs"
+                          : "bg-surface text-ink-700 hover:bg-parchment-100")
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Category Filter Tabs */}
           <div
