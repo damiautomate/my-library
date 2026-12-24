@@ -17,7 +17,16 @@ let cachedBooksCatalog: {
   at: number;
   docs: Array<{ id: string; data: Record<string, unknown> }>;
 } | null = null;
-const BOOKS_CACHE_TTL_MS = 10 * 60 * 1000;
+const BOOKS_CACHE_TTL_MS = 30 * 60 * 1000;
+const USER_SYNC_CACHE = new Map<
+  string,
+  {
+    at: number;
+    progDocs: Array<{ id: string; data: Record<string, unknown> }>;
+    noteDocs: Array<{ id: string; data: Record<string, unknown> }>;
+  }
+>();
+const USER_SYNC_TTL_MS = 3 * 60 * 1000;
 
 function isFirestoreQuotaErr(err: unknown): boolean {
   const e = err as { code?: number | string; message?: string; details?: string } | null;
@@ -171,8 +180,8 @@ export async function POST(req: NextRequest) {
 
   // Fetch books (5-min warm cache), this owner's reading progress, and notes in parallel
   let bookDocs: Array<{ id: string; data: Record<string, unknown> }>;
-  let allProgSnap: Awaited<ReturnType<ReturnType<typeof adminDb.collection>["get"]>>;
-  let allNotesSnap: Awaited<ReturnType<ReturnType<typeof adminDb.collection>["get"]>>;
+  let progRows: Array<{ id: string; data: Record<string, unknown> }>;
+  let noteRows: Array<{ id: string; data: Record<string, unknown> }>;
   try {
     const booksPromise =
       cachedBooksCatalog && Date.now() - cachedBooksCatalog.at < BOOKS_CACHE_TTL_MS
@@ -189,17 +198,46 @@ export async function POST(req: NextRequest) {
               return rows;
             });
 
-    [bookDocs, allProgSnap, allNotesSnap] = await Promise.all([
+    const userHit = USER_SYNC_CACHE.get(ownerUid);
+    const useUserCache = Boolean(userHit && Date.now() - userHit.at < USER_SYNC_TTL_MS);
+
+    const [booksRes, progRes, notesRes] = await Promise.all([
       booksPromise,
-      adminDb
-        .collection("reading_progress")
-        .where("user_id", "==", ownerUid)
-        .get(),
-      adminDb
-        .collection("book_notes")
-        .where("user_id", "==", ownerUid)
-        .get(),
+      useUserCache
+        ? Promise.resolve(userHit!.progDocs)
+        : adminDb
+            .collection("reading_progress")
+            .where("user_id", "==", ownerUid)
+            .get()
+            .then((snap) =>
+              snap.docs.map((d) => ({
+                id: d.id,
+                data: d.data() as Record<string, unknown>,
+              })),
+            ),
+      useUserCache
+        ? Promise.resolve(userHit!.noteDocs)
+        : adminDb
+            .collection("book_notes")
+            .where("user_id", "==", ownerUid)
+            .get()
+            .then((snap) =>
+              snap.docs.map((d) => ({
+                id: d.id,
+                data: d.data() as Record<string, unknown>,
+              })),
+            ),
     ]);
+    bookDocs = booksRes;
+    progRows = progRes;
+    noteRows = notesRes;
+    if (!useUserCache) {
+      USER_SYNC_CACHE.set(ownerUid, {
+        at: Date.now(),
+        progDocs: progRows,
+        noteDocs: noteRows,
+      });
+    }
   } catch (err) {
     if (isFirestoreQuotaErr(err)) {
       return NextResponse.json(
@@ -214,8 +252,8 @@ export async function POST(req: NextRequest) {
   }
 
   const progByBookId = new Map<string, Record<string, unknown>>();
-  for (const pd of allProgSnap.docs) {
-    const pdata = pd.data() as Record<string, unknown>;
+  for (const pd of progRows) {
+    const pdata = pd.data;
     const bid =
       typeof pdata.book_id === "string" && pdata.book_id
         ? pdata.book_id
@@ -229,8 +267,8 @@ export async function POST(req: NextRequest) {
     string,
     Array<{ id: string; data: Record<string, unknown> }>
   >();
-  for (const nd of allNotesSnap.docs) {
-    const ndata = nd.data() as Record<string, unknown>;
+  for (const nd of noteRows) {
+    const ndata = nd.data;
     const bid = typeof ndata.book_id === "string" ? ndata.book_id : "";
     if (!bid) continue;
     const arr = notesByBookId.get(bid) ?? [];
@@ -806,6 +844,7 @@ export async function POST(req: NextRequest) {
 
   // Commit all accumulated Firestore writes in parallel batches of 400 (sub-second!)
   if (pendingWrites.length > 0) {
+    USER_SYNC_CACHE.delete(ownerUid);
     try {
       const CHUNK = 400;
       const commits: Promise<unknown>[] = [];

@@ -19,7 +19,8 @@ rules_version = '2';
 //   - last_active_at: timestamp | null (optional)
 //   - reading_days: list<string> (optional, <= 5000 entries)
 //   - disabled: bool (optional, immutable for non-admins)
-//   - life_profile: map | null (optional, personal growth & Studio preferences)
+//   - life_profile: map | null (optional, personal growth & Studio preferences;
+//     paper_tint: "crisp" | "warm" | "dim" | "oled")
 //   - updated_at: timestamp | null (optional)
 //
 // Collection: invitations
@@ -58,6 +59,9 @@ rules_version = '2';
 //     current_word, max_page_reached, total_minutes_spent: optional numbers/strings
 //   - studied_chapters, bookmarks, highlights: optional bounded lists
 //   - ink_annotations: optional bounded map
+//   - completion_reflection: map | null (optional, bounded completion exercise:
+//     core_thesis, lessons_learned, action_commitments, favorite_quotes,
+//     rating, draft_updated_at, completed_at)
 //   - preferred_voice, notes, rating, started_at, last_read_at, finished_at: optional
 //
 // Collection: book_notes
@@ -70,7 +74,7 @@ rules_version = '2';
 //   - color: string | null (optional, <= 40 chars)
 //   - quote: string (optional, <= 50000 chars)
 //   - body: string (optional, <= 100000 chars)
-//   - done: bool | null, starred: bool, underline: bool | null
+//   - done: bool | null, starred: bool, underline: bool | null, box: bool | null
 //   - anchor: map | null, order: number
 //   - due_date: string | null, life_domain: string | null
 //   - last_recalled_ms: number | null, recall_count: number | null
@@ -307,7 +311,7 @@ service cloud.firestore {
         && isOptionalString(lp, "preferred_voice", 120)
         && isOptionalNumberRange(lp, "preferred_speed", 0.25, 4.0)
         && isOptionalEnum(lp, "theme_preference", ["system", "light", "dark"])
-        && isOptionalEnum(lp, "paper_tint", ["crisp", "warm", "dim"])
+        && isOptionalEnum(lp, "paper_tint", ["crisp", "warm", "dim", "oled"])
         && isOptionalMinNumber(lp, "updated_at_ms", 0)
         && isOptionalTimestamp(lp, "updated_at");
     }
@@ -488,8 +492,28 @@ service cloud.firestore {
         && isOptionalTimestamp(data, "updated_at");
     }
 
+    function isValidCompletionReflection(cr) {
+      return cr is map
+        && cr.keys().hasOnly([
+          "core_thesis",
+          "lessons_learned",
+          "action_commitments",
+          "favorite_quotes",
+          "rating",
+          "draft_updated_at",
+          "completed_at"
+        ])
+        && isOptionalString(cr, "core_thesis", 20000)
+        && isOptionalString(cr, "lessons_learned", 50000)
+        && isOptionalString(cr, "action_commitments", 50000)
+        && isOptionalString(cr, "favorite_quotes", 50000)
+        && isOptionalNumberRange(cr, "rating", 0, 5)
+        && isOptionalMinNumber(cr, "draft_updated_at", 0)
+        && isOptionalMinNumber(cr, "completed_at", 0);
+    }
+
     function isValidReadingProgress(data) {
-      return data.keys().size() <= 30
+      return data.keys().size() <= 32
         && hasOnlyAllowedWriteKeys([
           "user_id",
           "book_id",
@@ -514,6 +538,7 @@ service cloud.firestore {
           "bookmarks",
           "preferred_voice",
           "ink_annotations",
+          "completion_reflection",
           "updated_at"
         ])
         && (!("user_id" in data) || (data.user_id is string && data.user_id == request.auth.uid))
@@ -545,6 +570,9 @@ service cloud.firestore {
         && isOptionalList(data, "bookmarks", 1000)
         && isOptionalString(data, "preferred_voice", 120)
         && isOptionalMap(data, "ink_annotations", 2000)
+        && (!("completion_reflection" in data)
+          || data.completion_reflection == null
+          || isValidCompletionReflection(data.completion_reflection))
         && isOptionalTimestamp(data, "updated_at");
     }
 
@@ -563,6 +591,7 @@ service cloud.firestore {
           "anchor",
           "order",
           "underline",
+          "box",
           "due_date",
           "life_domain",
           "last_recalled_ms",
@@ -593,6 +622,7 @@ service cloud.firestore {
         && isOptionalMap(data, "anchor", 20)
         && isOptionalNumber(data, "order")
         && isOptionalBool(data, "underline")
+        && isOptionalBool(data, "box")
         && isOptionalString(data, "due_date", 32)
         && isOptionalString(data, "life_domain", 64)
         && isOptionalMinNumber(data, "last_recalled_ms", 0)

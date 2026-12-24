@@ -298,9 +298,9 @@ export function AmbienceControl({
       </button>
 
       {open && (
-        <div className="absolute bottom-10 right-0 z-50 flex max-h-[82vh] w-[min(410px,92vw)] flex-col gap-2.5 rounded-2xl border ml-hairline bg-surface p-3.5 shadow-paper-lg">
+        <div className="absolute bottom-10 right-0 z-50 flex max-h-[84vh] w-[min(448px,92vw)] flex-col gap-2.5 rounded-2xl border ml-hairline bg-surface p-3.5 shadow-paper-lg">
           {/* Header */}
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <span className="flex items-center gap-1.5 text-sm font-semibold text-ink-900">
                 <Music2 size={14} className="text-oxblood-600" />
@@ -332,7 +332,7 @@ export function AmbienceControl({
           </div>
 
           {/* Quick Modes: Off | Auto-Match */}
-          <div className="grid grid-cols-[0.72fr_1.28fr] gap-1.5">
+          <div className="grid shrink-0 grid-cols-[0.72fr_1.28fr] gap-1.5">
             {modePresets.map((p) => {
               const selected = settings.preset === p.id;
               return (
@@ -369,7 +369,7 @@ export function AmbienceControl({
           <div
             role="tablist"
             aria-label="Soundscape categories"
-            className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none]"
+            className="flex shrink-0 flex-wrap items-center gap-1.5 py-0.5"
           >
             {AMBIENCE_CATEGORIES.map((c) => {
               const count =
@@ -398,7 +398,7 @@ export function AmbienceControl({
           </div>
 
           {/* Structured Scrollable Soundscape Library */}
-          <div className="max-h-64 space-y-2.5 overflow-y-auto pr-0.5">
+          <div className="max-h-64 min-h-[140px] flex-1 space-y-2.5 overflow-y-auto rounded-xl border ml-hairline bg-parchment-50/40 p-2">
             {visibleGroups.map((group) => (
               <div key={group.id} className="space-y-1">
                 <div className="flex items-center justify-between px-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-500">
@@ -451,7 +451,7 @@ export function AmbienceControl({
           </div>
 
           {/* Custom MP3 Track */}
-          <div className="rounded-xl border ml-hairline bg-parchment-50/70 p-2">
+          <div className="shrink-0 rounded-xl border ml-hairline bg-parchment-50/70 p-2">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] font-semibold text-ink-800">
                 🎵 Custom Audio Track
@@ -513,7 +513,7 @@ export function AmbienceControl({
           </div>
 
           {/* Volume Slider */}
-          <div>
+          <div className="shrink-0">
             <div className="flex items-center justify-between text-[11px]">
               <span className="inline-flex items-center gap-1 font-medium text-ink-700">
                 <Volume2 size={11} />
@@ -538,7 +538,7 @@ export function AmbienceControl({
           </div>
 
           {/* Sync Behavior Toggle */}
-          <label className="flex cursor-pointer items-center justify-between gap-2 border-t ml-hairline pt-2 text-xs text-ink-700">
+          <label className="flex shrink-0 cursor-pointer items-center justify-between gap-2 border-t ml-hairline pt-2 text-xs text-ink-700">
             <span>Only play while voice is speaking</span>
             <input
               type="checkbox"

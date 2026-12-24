@@ -93,7 +93,7 @@ export function getAppColorScheme(): "system" | "light" | "dark" {
   return "light";
 }
 
-export function setAppPaperTint(tint: "crisp" | "warm" | "dim"): void {
+export function setAppPaperTint(tint: "crisp" | "warm" | "dim" | "oled"): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem("ml-paper-tint", tint);
@@ -101,11 +101,11 @@ export function setAppPaperTint(tint: "crisp" | "warm" | "dim"): void {
   document.documentElement.dataset.paperTint = tint;
 }
 
-export function getAppPaperTint(): "crisp" | "warm" | "dim" {
+export function getAppPaperTint(): "crisp" | "warm" | "dim" | "oled" {
   if (typeof window === "undefined") return "crisp";
   try {
     const v = window.localStorage.getItem("ml-paper-tint");
-    if (v === "warm" || v === "dim" || v === "crisp") return v;
+    if (v === "warm" || v === "dim" || v === "oled" || v === "crisp") return v;
   } catch {}
   return "crisp";
 }

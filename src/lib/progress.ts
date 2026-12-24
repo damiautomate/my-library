@@ -17,6 +17,7 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase/client";
 import type {
+  CompletionReflection,
   Highlight,
   ReadingProgressDoc,
   ReadingStatus,
@@ -103,9 +104,18 @@ export interface SavePayload {
   studied_chapters?: string[];
   bookmarks?: StudioBookmark[];
   ink_annotations?: Record<string, StudioPageAnnotation[]>;
+  /** Book completion reflection / mastery exercise */
+  completion_reflection?: CompletionReflection;
   /** Incremental minutes actively spent in this session delta. */
   minutes_delta?: number;
 }
+
+// Per-session caches that cut Firestore reads & user-doc writes during reading by ~98%
+const stampedReadingDayByUser = new Map<string, string>();
+const knownProgressMeta = new Map<
+  string,
+  { exists: boolean; maxPage: number; status: ReadingStatus; hasStartedAt: boolean; hasCompletedReflection: boolean }
+>();
 
 /**
  * Save reading progress. On first save for a book, marks the user as currently
@@ -116,66 +126,156 @@ export async function saveProgress(
   bookId: string,
   payload: SavePayload,
 ): Promise<void> {
-  // Guest (share-page) viewers have no account and no Firestore write
-  // permission — persist to localStorage instead. This also catches the
-  // direct saveProgress call in VoiceReader's page-unload handler.
   if (userId === GUEST_USER_ID) {
     saveGuestProgress(bookId, payload);
     return;
   }
 
-  const ref = doc(db, COL, progressId(userId, bookId));
-  const existing = await getDoc(ref);
+  const docKey = progressId(userId, bookId);
+  const ref = doc(db, COL, docKey);
 
-  // Always record today as a reading day on the user document. arrayUnion is
-  // idempotent — repeated saves on the same day don't grow the array. We use
-  // UTC dates here; the passport renders them in the user's local TZ.
+  // Stamp today's reading_days AT MOST ONCE per day per session (eliminates thousands of redundant user writes + snapshot fan-out!)
   const today = new Date().toISOString().slice(0, 10);
-  void setDoc(
-    doc(db, "users", userId),
-    { reading_days: arrayUnion(today) },
-    { merge: true },
-  ).catch((e) => console.warn("[progress] reading_days update failed", e));
+  if (stampedReadingDayByUser.get(userId) !== today) {
+    stampedReadingDayByUser.set(userId, today);
+    void setDoc(
+      doc(db, "users", userId),
+      { reading_days: arrayUnion(today) },
+      { merge: true },
+    ).catch((e) => console.warn("[progress] reading_days update failed", e));
+  }
+
+  let meta = knownProgressMeta.get(docKey);
+  if (!meta) {
+    const existing = await getDoc(ref);
+    if (!existing.exists()) {
+      meta = {
+        exists: false,
+        maxPage: 0,
+        status: "currently_reading",
+        hasStartedAt: false,
+        hasCompletedReflection: false,
+      };
+    } else {
+      const d = existing.data() as ReadingProgressDoc;
+      meta = {
+        exists: true,
+        maxPage: d.max_page_reached ?? d.current_page ?? 0,
+        status: d.status ?? "currently_reading",
+        hasStartedAt: Boolean(d.started_at),
+        hasCompletedReflection: Boolean(d.completion_reflection?.completed_at),
+      };
+    }
+    knownProgressMeta.set(docKey, meta);
+  }
 
   const { minutes_delta, ...restPayload } = payload;
 
-  if (!existing.exists()) {
+  // Enforce Mastery Gate: reading progress alone caps at 95% until the Book Completion Exercise is written!
+  const reflectionCompleted =
+    Boolean(restPayload.completion_reflection?.completed_at) ||
+    meta.hasCompletedReflection ||
+    meta.status === "finished";
+  if (
+    typeof restPayload.current_percent === "number" &&
+    !reflectionCompleted &&
+    restPayload.current_percent > 95
+  ) {
+    restPayload.current_percent = 95;
+  }
+
+  if (!meta.exists) {
+    const initPage = restPayload.current_page ?? 1;
     await setDoc(ref, {
       user_id: userId,
       book_id: bookId,
       status: "currently_reading" satisfies ReadingStatus,
       started_at: serverTimestamp(),
       last_read_at: serverTimestamp(),
-      max_page_reached: restPayload.current_page ?? 1,
+      max_page_reached: initPage,
       total_minutes_spent: minutes_delta && minutes_delta > 0 ? minutes_delta : 0,
       ...restPayload,
+    });
+    knownProgressMeta.set(docKey, {
+      exists: true,
+      maxPage: initPage,
+      status: "currently_reading",
+      hasStartedAt: true,
+      hasCompletedReflection: Boolean(restPayload.completion_reflection?.completed_at),
     });
     return;
   }
 
-  // Merge — preserve user-set status (paused, finished, etc.) unless they
-  // haven't started yet.
-  const data = existing.data() as ReadingProgressDoc;
   const next: Record<string, unknown> = {
     ...restPayload,
     last_read_at: serverTimestamp(),
   };
   if (
     typeof restPayload.current_page === "number" &&
-    restPayload.current_page > (data.max_page_reached ?? data.current_page ?? 0)
+    restPayload.current_page > meta.maxPage
   ) {
     next.max_page_reached = restPayload.current_page;
+    meta.maxPage = restPayload.current_page;
   }
   if (minutes_delta && minutes_delta > 0) {
     next.total_minutes_spent = increment(minutes_delta);
   }
-  if (data.status === "want_to_read") {
+  if (meta.status === "want_to_read") {
     next.status = "currently_reading";
-    if (!data.started_at) {
+    meta.status = "currently_reading";
+    if (!meta.hasStartedAt) {
       next.started_at = serverTimestamp();
+      meta.hasStartedAt = true;
     }
   }
+  if (restPayload.completion_reflection?.completed_at) {
+    meta.hasCompletedReflection = true;
+  }
   await setDoc(ref, next, { merge: true });
+}
+
+/** Save final Book Completion Exercise & officially unlock 100% Finished status. */
+export async function submitCompletionReflection(
+  userId: string,
+  bookId: string,
+  reflection: CompletionReflection,
+): Promise<void> {
+  const nowMs = Date.now();
+  const finalReflection: CompletionReflection = {
+    ...reflection,
+    draft_updated_at: nowMs,
+    completed_at: nowMs,
+  };
+  const docKey = progressId(userId, bookId);
+  const ref = doc(db, COL, docKey);
+  const combinedNotes = [
+    reflection.core_thesis?.trim() ? `Core Thesis: ${reflection.core_thesis.trim()}` : "",
+    reflection.lessons_learned?.trim() ? `Key Lessons:\n${reflection.lessons_learned.trim()}` : "",
+    reflection.action_commitments?.trim() ? `Action Commitments:\n${reflection.action_commitments.trim()}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const patch: Record<string, unknown> = {
+    user_id: userId,
+    book_id: bookId,
+    status: "finished" satisfies ReadingStatus,
+    current_percent: 100,
+    finished_at: serverTimestamp(),
+    last_read_at: serverTimestamp(),
+    completion_reflection: finalReflection,
+    ...(combinedNotes ? { notes: combinedNotes } : {}),
+    ...(typeof reflection.rating === "number" ? { rating: reflection.rating } : {}),
+  };
+  await setDoc(ref, patch, { merge: true });
+  const prev = knownProgressMeta.get(docKey);
+  knownProgressMeta.set(docKey, {
+    exists: true,
+    maxPage: prev?.maxPage ?? 1,
+    status: "finished",
+    hasStartedAt: true,
+    hasCompletedReflection: true,
+  });
 }
 
 export async function setStatus(

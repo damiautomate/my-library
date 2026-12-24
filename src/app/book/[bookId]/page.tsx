@@ -30,6 +30,7 @@ import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { Textarea } from "@/components/ui/Input";
 import { ReadingProgress } from "@/components/library/ReadingProgress";
+import { BookCompletionModal } from "@/components/readers/BookCompletionModal";
 import { getBook, getCachedBook } from "@/lib/books";
 import { useAuth } from "@/contexts/AuthContext";
 import {
@@ -110,6 +111,10 @@ function BookDetailContent() {
   const handleShelf = useCallback(
     async (next: ReadingStatus) => {
       if (!firebaseUser || !bookId) return;
+      if (next === "finished") {
+        setShowFinish(true);
+        return;
+      }
       await setStatus(firebaseUser.uid, bookId, next);
     },
     [firebaseUser, bookId],
@@ -488,20 +493,27 @@ function BookDetailContent() {
         </div>
       </section>
 
-      {/* Finish modal */}
-      <FinishModal
-        open={showFinish}
-        onClose={() => {
-          setShowFinish(false);
-          if (search.get("finish")) router.replace(`/book/${bookId}`);
-        }}
-        existing={progress}
-        onSubmit={async (rating, notes) => {
-          if (!firebaseUser || !bookId) return;
-          await setStatus(firebaseUser.uid, bookId, "finished");
-          await setRatingAndNotes(firebaseUser.uid, bookId, rating, notes);
-        }}
-      />
+      {/* Book Completion Mastery Exercise Modal (Required for 100% Finished Status) */}
+      {firebaseUser && (
+        <BookCompletionModal
+          open={showFinish}
+          onClose={() => {
+            setShowFinish(false);
+            if (search.get("finish")) router.replace(`/book/${bookId}`);
+          }}
+          book={book}
+          userId={firebaseUser.uid}
+          progress={progress}
+          onCompleted={(reflection) => {
+            setProgress((prev) => ({
+              ...(prev ?? { user_id: firebaseUser.uid, book_id: book.id, status: "finished" }),
+              status: "finished",
+              current_percent: 100,
+              completion_reflection: reflection,
+            }));
+          }}
+        />
+      )}
     </main>
   );
 }

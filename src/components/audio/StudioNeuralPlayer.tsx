@@ -173,6 +173,11 @@ export function StudioNeuralPlayer({
   const lastAudioTimeRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const activeStartsRef = useRef<number[]>([]);
   const activeWordsRef = useRef<string[]>([]);
+  const wordMapRef = useRef<number[]>([]);
+  const lastFirestoreSyncRef = useRef<{ page: number; at: number }>({
+    page: -1,
+    at: 0,
+  });
   const playingRef = useRef(false);
   const jobGenRef = useRef(0);
   const curPageRef = useRef(curPage);
@@ -358,33 +363,38 @@ export function StudioNeuralPlayer({
 
     let wordRect: NormRect | null = null;
     if ((playing || showPausedCursor) && curWordIdx !== null && wordRects.length > 0) {
-      // Exact token-matched alignment so word pill NEVER drifts by ±1 word when TTS tokenizes slightly differently!
-      const approxIdx =
-        words.length === wordRects.length
-          ? Math.min(wordRects.length - 1, Math.max(0, curWordIdx))
-          : Math.min(
-              wordRects.length - 1,
-              Math.max(
-                0,
-                Math.round(
-                  (curWordIdx / Math.max(1, words.length - 1)) *
-                    (wordRects.length - 1),
+      // Exact precomputed monotonic token alignment (eliminates ±1 word drift on Edge TTS punctuation/contractions!)
+      let mappedIdx: number;
+      if (wordMapRef.current.length > 0 && curWordIdx < wordMapRef.current.length) {
+        mappedIdx = Math.min(wordRects.length - 1, Math.max(0, wordMapRef.current[curWordIdx]));
+      } else {
+        const approxIdx =
+          words.length === wordRects.length
+            ? Math.min(wordRects.length - 1, Math.max(0, curWordIdx))
+            : Math.min(
+                wordRects.length - 1,
+                Math.max(
+                  0,
+                  Math.round(
+                    (curWordIdx / Math.max(1, words.length - 1)) *
+                      (wordRects.length - 1),
+                  ),
                 ),
-              ),
-            );
-      let mappedIdx = approxIdx;
-      const targetTok = normWordTok(words[curWordIdx] ?? "");
-      if (targetTok && normWordTok(sentWords[approxIdx] ?? "") !== targetTok) {
-        let bestDist = Infinity;
-        const lo = Math.max(0, approxIdx - 3);
-        const hi = Math.min(sentWords.length - 1, approxIdx + 3);
-        for (let k = lo; k <= hi; k++) {
-          const cand = normWordTok(sentWords[k] ?? "");
-          if (cand === targetTok || (targetTok.length >= 3 && cand.includes(targetTok))) {
-            const dist = Math.abs(k - approxIdx);
-            if (dist < bestDist) {
-              bestDist = dist;
-              mappedIdx = k;
+              );
+        mappedIdx = approxIdx;
+        const targetTok = normWordTok(words[curWordIdx] ?? "");
+        if (targetTok && normWordTok(sentWords[approxIdx] ?? "") !== targetTok) {
+          let bestDist = Infinity;
+          const lo = Math.max(0, approxIdx - 3);
+          const hi = Math.min(sentWords.length - 1, approxIdx + 3);
+          for (let k = lo; k <= hi; k++) {
+            const cand = normWordTok(sentWords[k] ?? "");
+            if (cand === targetTok || (targetTok.length >= 3 && cand.includes(targetTok))) {
+              const dist = Math.abs(k - approxIdx);
+              if (dist < bestDist) {
+                bestDist = dist;
+                mappedIdx = k;
+              }
             }
           }
         }
@@ -676,6 +686,7 @@ export function StudioNeuralPlayer({
       setPageSentences(sents);
       activeStartsRef.current = [];
       activeWordsRef.current = [];
+      wordMapRef.current = [];
       const initWord = wantResumeWord ?? 0;
       setCurWordIdx(initWord);
       curWordIdxRef.current = initWord;
@@ -683,16 +694,29 @@ export function StudioNeuralPlayer({
         pausedTimeSecRef.current = 0;
       }
 
-      const pct = Math.round(((pg - 1) / Math.max(1, m.numPages - 1)) * 100);
+      const pct = Math.min(
+        95,
+        Math.round(((pg - 1) / Math.max(1, m.numPages - 1)) * 100),
+      );
+      // Always save exact local cursor (0 Firestore writes!)
       persistLocalCursor(pg, si, initWord, wantResumeSec);
-      saver.save({
-        current_page: pg,
-        current_sentence: si,
-        current_word: initWord,
-        current_voice_seconds: Number(wantResumeSec.toFixed(2)),
-        current_percent: pct,
-        preferred_voice: activeVoice,
-      });
+      // Throttle Firestore writes during active narration to page turns >= 30s apart
+      // (Full exact sentence/word/seconds still flushes immediately on pause/stop!)
+      const nowMs = Date.now();
+      if (
+        pg !== lastFirestoreSyncRef.current.page &&
+        nowMs - lastFirestoreSyncRef.current.at >= 30_000
+      ) {
+        lastFirestoreSyncRef.current = { page: pg, at: nowMs };
+        saver.save({
+          current_page: pg,
+          current_sentence: si,
+          current_word: initWord,
+          current_voice_seconds: Number(wantResumeSec.toFixed(2)),
+          current_percent: pct,
+          preferred_voice: activeVoice,
+        });
+      }
 
       const sentence = sents[si];
 
@@ -785,6 +809,43 @@ export function StudioNeuralPlayer({
         activeStartsRef.current = clip.wordStarts;
         activeWordsRef.current = clip.words;
 
+        // Precompute exact monotonic TTS-word -> PDF-word alignment table once per clip
+        const sentToks = sentence.words.map(normWordTok);
+        const aligned: number[] = [];
+        let cursorJ = 0;
+        const nClip = Math.max(1, clip.words.length);
+        const nSent = sentence.words.length;
+        for (let i = 0; i < clip.words.length; i++) {
+          if (nSent === 0) {
+            aligned.push(0);
+            continue;
+          }
+          const tTok = normWordTok(clip.words[i] ?? "");
+          let matched = -1;
+          if (tTok) {
+            const winEnd = Math.min(nSent - 1, cursorJ + 5);
+            for (let j = cursorJ; j <= winEnd; j++) {
+              const sTok = sentToks[j];
+              if (
+                sTok === tTok ||
+                (tTok.length >= 3 && sTok.length >= 3 && (sTok.includes(tTok) || tTok.includes(sTok)))
+              ) {
+                matched = j;
+                break;
+              }
+            }
+          }
+          if (matched >= 0) {
+            aligned.push(matched);
+            cursorJ = Math.min(nSent - 1, matched + 1);
+          } else {
+            const est = Math.round((i / Math.max(1, nClip - 1)) * Math.max(0, nSent - 1));
+            const mono = Math.max(aligned.length > 0 ? aligned[aligned.length - 1] : 0, Math.min(nSent - 1, est));
+            aligned.push(mono);
+          }
+        }
+        wordMapRef.current = aligned;
+
         if (blobUrlRef.current) {
           URL.revokeObjectURL(blobUrlRef.current);
         }
@@ -856,25 +917,32 @@ export function StudioNeuralPlayer({
         lastAudioTimeRef.current = { t: audio.currentTime || 0, at: Date.now() };
         await audio.play();
 
-        // Prefetch ONLY the single next sentence AFTER active audio is already playing (zero mobile bandwidth contention!)
+        // Rolling 5-sentence Advance Lookahead Buffer AFTER active audio starts playing
+        // (Matches Desktop Chapter Reader Studio — eliminates "Synthesizing..." pauses!)
         const prefAbort = new AbortController();
         prefetchAbortRef.current = prefAbort;
+        const PREFETCH_AHEAD = 5;
         void (async () => {
           try {
-            const nxt1 = await resolveAdjacentCursor(m, pg, si, 1);
-            if (nxt1 && myGen === jobGenRef.current && !prefAbort.signal.aborted) {
+            let pCur = pg;
+            let sCur = si;
+            for (let ahead = 0; ahead < PREFETCH_AHEAD; ahead++) {
+              if (myGen !== jobGenRef.current || prefAbort.signal.aborted) return;
+              const nxt = await resolveAdjacentCursor(m, pCur, sCur, 1);
+              if (!nxt) return;
+              pCur = nxt.page;
+              sCur = nxt.sent;
               const idTok = await idTokenGetter(false);
-              if (myGen === jobGenRef.current && !prefAbort.signal.aborted) {
-                await fetchOrCacheStudioTts({
-                  text: nxt1.text,
-                  voice: activeVoice,
-                  speed: activeSpeed,
-                  idToken: idTok,
-                  bookId: book.id,
-                  signal: prefAbort.signal,
-                  timeoutMs: 12_000,
-                });
-              }
+              if (myGen !== jobGenRef.current || prefAbort.signal.aborted) return;
+              await fetchOrCacheStudioTts({
+                text: nxt.text,
+                voice: activeVoice,
+                speed: activeSpeed,
+                idToken: idTok,
+                bookId: book.id,
+                signal: prefAbort.signal,
+                timeoutMs: 12_000,
+              });
             }
           } catch {}
         })();
@@ -953,8 +1021,9 @@ export function StudioNeuralPlayer({
           lastAudioTimeRef.current = { t, at: Date.now() };
         }
         let idx = 0;
+        // +0.095s lead offsets Chromium audio output pipeline latency so the amber word pill lands dead-on the spoken word
         for (let i = 0; i < starts.length; i++) {
-          if (t + 0.03 >= starts[i]) idx = i;
+          if (t + 0.095 >= starts[i]) idx = i;
           else break;
         }
         setCurWordIdx((prev) => (prev === idx ? prev : idx));

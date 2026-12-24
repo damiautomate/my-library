@@ -559,8 +559,12 @@ export class StudioPdfModel {
       chunk = [];
     };
 
+    let lineStartX = words[0]?.x0 ?? 0;
     for (let i = 0; i < words.length; i++) {
       const item = words[i];
+      if (i > 0 && item.y0 - words[i - 1].y1 > 0.002) {
+        lineStartX = item.x0;
+      }
       chunk.push(item);
       const token = item.word.replace(/["”’)\]]+$/g, "");
       const strippedRef = token.replace(
@@ -571,14 +575,26 @@ export class StudioPdfModel {
       const isEnd =
         /[.?!]$/.test(checkTok) && !ABBREVIATIONS.has(checkTok.toLowerCase());
       const nextWord = words[i + 1];
+      const isLineBreak = Boolean(nextWord && nextWord.y0 > item.y1 - 0.004 && Math.abs(nextWord.y0 - item.y0) > 0.009);
       const verticalGap = nextWord ? nextWord.y0 - item.y1 : 0;
+      const afterBreakPunct = /[:.?!;"”’]$/.test(item.word.trim());
+      const isScriptureLineEnd =
+        isLineBreak && /\b\d{1,3}:\d{1,3}(?:[-–]\d{1,3})?\)?$/.test(item.word.trim());
+      const isIndentShift =
+        isLineBreak &&
+        nextWord &&
+        verticalGap > 0.006 &&
+        Math.abs(nextWord.x0 - lineStartX) > 0.032;
       const bigVerticalGap =
         nextWord &&
-        ((verticalGap > 0.022 && chunk.length >= 3) ||
-          (verticalGap > 0.028 && chunk.length >= 1));
+        ((verticalGap > 0.014 && afterBreakPunct && chunk.length >= 2) ||
+          (verticalGap > 0.018 && chunk.length >= 2) ||
+          (verticalGap > 0.026 && chunk.length >= 1));
 
       if (
         isEnd ||
+        isScriptureLineEnd ||
+        isIndentShift ||
         bigVerticalGap ||
         (chunk.length >= 34 && /[,;:—–]$/.test(token)) ||
         chunk.length >= 52

@@ -307,7 +307,7 @@ export async function deleteCustomAmbienceTrack(): Promise<void> {
 
 // --- Acoustic Helpers ---
 
-function createReverbImpulse(ctx: AudioContext, seconds = 4.0, decay = 2.4): AudioBuffer {
+function createReverbImpulse(ctx: AudioContext, seconds = 2.2, decay = 2.3): AudioBuffer {
   const rate = ctx.sampleRate;
   const len = Math.floor(rate * seconds);
   const buf = ctx.createBuffer(2, len, rate);
@@ -318,7 +318,7 @@ function createReverbImpulse(ctx: AudioContext, seconds = 4.0, decay = 2.4): Aud
       const env = Math.pow(1 - i / len, decay);
       const white = Math.random() * 2 - 1;
       lp = lp * 0.65 + white * 0.35;
-      data[i] = lp * env * 0.52;
+      data[i] = lp * env * 0.48;
     }
   }
   return buf;
@@ -384,6 +384,8 @@ export class StudioAmbienceEngine {
   private delaySend: GainNode | null = null;
   private pinkBuf: AudioBuffer | null = null;
   private brownBuf: AudioBuffer | null = null;
+  private pianoWave: PeriodicWave | null = null;
+  private rhodesWave: PeriodicWave | null = null;
 
   private activeMode: ConcreteSoundscapeId | "custom" | null = null;
   private cleanupSet = new Set<() => void>();
@@ -405,12 +407,17 @@ export class StudioAmbienceEngine {
         (window as unknown as { webkitAudioContext?: typeof AudioContext })
           .webkitAudioContext;
       if (!AC) return null;
-      const ctx = new AC();
+      let ctx: AudioContext;
+      try {
+        ctx = new AC({ latencyHint: "playback" });
+      } catch {
+        ctx = new AC();
+      }
 
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -16;
-      comp.knee.value = 18;
-      comp.ratio.value = 3.0;
+      comp.threshold.value = -14;
+      comp.knee.value = 20;
+      comp.ratio.value = 2.4;
       comp.attack.value = 0.015;
       comp.release.value = 0.25;
 
@@ -429,10 +436,10 @@ export class StudioAmbienceEngine {
       dry.gain.value = 0.68;
 
       const wet = ctx.createGain();
-      wet.gain.value = 0.56;
+      wet.gain.value = 0.52;
 
       const reverb = ctx.createConvolver();
-      reverb.buffer = createReverbImpulse(ctx, 4.0, 2.4);
+      reverb.buffer = createReverbImpulse(ctx, 2.2, 2.3);
 
       const delaySend = ctx.createGain();
       delaySend.gain.value = 0.3;
@@ -474,6 +481,14 @@ export class StudioAmbienceEngine {
       this.delaySend = delaySend;
       this.pinkBuf = createNoiseBuffer(ctx, "pink", 6);
       this.brownBuf = createNoiseBuffer(ctx, "brown", 6);
+      if (typeof ctx.createPeriodicWave === "function") {
+        const pReal = new Float32Array([0, 1.0, 0.34, 0.14, 0.06, 0.025]);
+        const pImag = new Float32Array(pReal.length);
+        this.pianoWave = ctx.createPeriodicWave(pReal, pImag);
+        const rReal = new Float32Array([0, 1.0, 0.22, 0.08, 0.03, 0.01]);
+        const rImag = new Float32Array(rReal.length);
+        this.rhodesWave = ctx.createPeriodicWave(rReal, rImag);
+      }
     }
     if (this.ctx.state === "suspended") {
       void this.ctx.resume().catch(() => {});
@@ -720,25 +735,19 @@ export class StudioAmbienceEngine {
     env.gain.exponentialRampToValueAtTime(vel * 0.16, t0 + sustain * 0.55);
     env.gain.exponentialRampToValueAtTime(0.0001, t0 + sustain);
 
-    const partials: Array<{ mult: number; type: OscillatorType; g: number; det: number; dur: number }> = [
-      { mult: 1.0, type: "triangle", g: 0.62, det: -1.8, dur: sustain },
-      { mult: 1.0, type: "sine", g: 0.48, det: 1.8, dur: sustain },
-      { mult: 2.001, type: "sine", g: 0.22 * bright, det: 0, dur: sustain * 0.65 },
-      { mult: 3.003, type: "sine", g: 0.08 * bright, det: 0, dur: sustain * 0.35 },
-    ];
     const oscs: OscillatorNode[] = [];
-    for (const p of partials) {
+    for (const det of [-1.8, 1.8]) {
       const o = ctx.createOscillator();
-      o.type = p.type;
-      o.frequency.value = hz * p.mult;
-      o.detune.value = p.det;
+      if (this.pianoWave) o.setPeriodicWave(this.pianoWave);
+      else o.type = "triangle";
+      o.frequency.value = hz;
+      o.detune.value = det;
       const pg = ctx.createGain();
-      pg.gain.setValueAtTime(p.g, t0);
-      if (p.dur < sustain) pg.gain.exponentialRampToValueAtTime(0.0001, t0 + p.dur);
+      pg.gain.value = 0.48;
       o.connect(pg);
       pg.connect(flt);
       o.start(t0);
-      o.stop(t0 + p.dur + 0.08);
+      o.stop(t0 + sustain + 0.08);
       oscs.push(o);
     }
 
@@ -750,7 +759,7 @@ export class StudioAmbienceEngine {
       tbp.frequency.value = opts.felt ? 380 : 680;
       tbp.Q.value = 1.2;
       const tg = ctx.createGain();
-      tg.gain.setValueAtTime(vel * (opts.felt ? 0.12 : 0.08), t0);
+      tg.gain.setValueAtTime(vel * (opts.felt ? 0.1 : 0.065), t0);
       tg.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.032);
       thump.connect(tbp);
       tbp.connect(tg);
@@ -770,8 +779,7 @@ export class StudioAmbienceEngine {
     }
     this.trackCleanup(() => {
       oscs.forEach((o) => { try { o.stop(); } catch {} });
-      try { pan.disconnect(); } catch {}
-    }, (delaySec + sustain + 0.3) * 1000);
+    }, (delaySec + sustain + 0.35) * 1000);
   }
 
   private playRhodesNote(
@@ -858,7 +866,7 @@ export class StudioAmbienceEngine {
       [carrier, mod, body2, lfo, panLfo].forEach((o) => {
         if (o) { try { o.stop(); } catch {} }
       });
-      try { pan.disconnect(); } catch {}
+      
     }, (delaySec + dur + 0.3) * 1000);
   }
 
@@ -907,7 +915,7 @@ export class StudioAmbienceEngine {
     }
     this.trackCleanup(() => {
       oscs.forEach((o) => { try { o.stop(); } catch {} });
-      try { env.disconnect(); } catch {}
+      
     }, (dur + 0.3) * 1000);
   }
 
@@ -1087,7 +1095,7 @@ export class StudioAmbienceEngine {
       rg.connect(this.dryBus);
       rg.connect(this.wetBus);
       s.start();
-      this.trackCleanup(() => { try { s.stop(); rg.disconnect(); } catch {} });
+      this.trackCleanup(() => { try { s.stop(); } catch {} });
     }
     const chords = [
       [45, 52, 57, 60, 64, 71], [41, 48, 53, 57, 60, 67], [48, 55, 60, 64, 67, 74], [43, 50, 55, 59, 64, 67],
@@ -1183,7 +1191,7 @@ export class StudioAmbienceEngine {
         bg.connect(this.wetBus);
         b.start(now + 1.2);
         b.stop(now + 6.0);
-        this.trackCleanup(() => { try { b.stop(); bg.disconnect(); } catch {} }, 6200);
+        this.trackCleanup(() => { try { b.stop(); } catch {} }, 6200);
       }
       this.schedule(trigger, 7200);
     };
@@ -1252,7 +1260,7 @@ export class StudioAmbienceEngine {
       oscs.push(org);
       this.trackCleanup(() => {
         oscs.forEach((o) => { try { o.stop(); } catch {} });
-        try { env.disconnect(); } catch {}
+        
       }, (dur + 0.3) * 1000);
       this.schedule(next, 7400);
     };
@@ -1315,7 +1323,7 @@ export class StudioAmbienceEngine {
       vib.stop(t0 + dur + 0.1);
       this.trackCleanup(() => {
         [o1, o2, vib].forEach((o) => { try { o.stop(); } catch {} });
-        try { env.disconnect(); } catch {}
+        
       }, (delay + dur + 0.3) * 1000);
     };
     let step = 0;
@@ -1357,7 +1365,7 @@ export class StudioAmbienceEngine {
       s2.start(now + 1.4);
       s1.stop(now + 11.0);
       s2.stop(now + 11.0);
-      this.trackCleanup(() => { try { s1.stop(); s2.stop(); sg.disconnect(); } catch {} }, 11200);
+      this.trackCleanup(() => { try { s1.stop(); s2.stop(); } catch {} }, 11200);
       this.schedule(next, 8400);
     };
     next();
@@ -1423,7 +1431,7 @@ export class StudioAmbienceEngine {
       }
       this.trackCleanup(() => {
         oscs.forEach((o) => { try { o.stop(); } catch {} });
-        try { env.disconnect(); } catch {}
+        
       }, (dur + 0.3) * 1000);
       this.schedule(next, 7000);
     };
@@ -1437,34 +1445,16 @@ export class StudioAmbienceEngine {
       v.loop = true;
       const bp = ctx.createBiquadFilter();
       bp.type = "bandpass";
-      bp.frequency.value = 1850;
-      bp.Q.value = 0.9;
+      bp.frequency.value = 1550;
+      bp.Q.value = 0.85;
       const vg = ctx.createGain();
-      vg.gain.value = 0.042;
+      vg.gain.value = 0.028;
       v.connect(bp);
       bp.connect(vg);
       vg.connect(this.dryBus);
       v.start();
-      this.trackCleanup(() => { try { v.stop(); vg.disconnect(); } catch {} });
+      this.trackCleanup(() => { try { v.stop(); } catch {} });
     }
-    const crackle = () => {
-      if (!this.isPlaying || this.activeMode !== "lofi_groove" || !this.pinkBuf || !this.dryBus) return;
-      const now = ctx.currentTime;
-      const cs = ctx.createBufferSource();
-      cs.buffer = this.pinkBuf;
-      const cf = ctx.createBiquadFilter();
-      cf.type = "highpass";
-      cf.frequency.value = 2600;
-      const cg = ctx.createGain();
-      cg.gain.setValueAtTime(0.028 + Math.random() * 0.032, now);
-      cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.012);
-      cs.connect(cf);
-      cf.connect(cg);
-      cg.connect(this.dryBus);
-      cs.start(now, Math.random() * 4, 0.018);
-      this.schedule(crackle, 240 + Math.random() * 950);
-    };
-    crackle();
 
     const chords = [
       { bass: 38, notes: [53, 57, 60, 64] }, { bass: 43, notes: [53, 59, 62, 64] },
@@ -1555,7 +1545,7 @@ export class StudioAmbienceEngine {
       bp.connect(ng);
       ng.connect(this.dryBus);
       n.start();
-      this.trackCleanup(() => { try { n.stop(); ng.disconnect(); } catch {} });
+      this.trackCleanup(() => { try { n.stop(); } catch {} });
     }
     const chords = [[53, 57, 60, 64, 67], [52, 55, 59, 62, 67], [50, 53, 57, 60, 64], [48, 52, 55, 59, 62]];
     let step = 0;
@@ -1594,7 +1584,7 @@ export class StudioAmbienceEngine {
       g.connect(this.dryBus);
       o.start(t0);
       o.stop(t0 + 1.1);
-      this.trackCleanup(() => { try { o.stop(); g.disconnect(); } catch {} }, (delay + 1.2) * 1000);
+      this.trackCleanup(() => { try { o.stop(); } catch {} }, (delay + 1.2) * 1000);
     };
     const brush = (delay: number, dur: number, amp: number) => {
       if (!this.pinkBuf || !this.dryBus || !this.wetBus) return;
@@ -1664,7 +1654,7 @@ export class StudioAmbienceEngine {
       if (this.delaySend) p.connect(this.delaySend);
       o.start(t0);
       o.stop(t0 + 0.7);
-      this.trackCleanup(() => { try { o.stop(); p.disconnect(); } catch {} }, (delay + 0.85) * 1000);
+      this.trackCleanup(() => { try { o.stop(); } catch {} }, (delay + 0.85) * 1000);
     };
     let step = 0;
     const next = () => {
@@ -1770,7 +1760,7 @@ export class StudioAmbienceEngine {
       lp.connect(bg);
       bg.connect(this.dryBus);
       b.start();
-      this.trackCleanup(() => { try { b.stop(); bg.disconnect(); } catch {} });
+      this.trackCleanup(() => { try { b.stop(); } catch {} });
     }
     const firePop = () => {
       if (!this.isPlaying || this.activeMode !== "hearth_keys" || !this.pinkBuf || !this.dryBus) return;
@@ -1846,7 +1836,7 @@ export class StudioAmbienceEngine {
     g2.connect(this.dryBus);
     b.start();
 
-    this.trackCleanup(() => { try { s.stop(); b.stop(); g1.disconnect(); g2.disconnect(); } catch {} });
+    this.trackCleanup(() => { try { s.stop(); b.stop(); } catch {} });
 
     const drop = () => {
       if (!this.isPlaying || this.activeMode !== "rain" || !this.pinkBuf || !this.dryBus) return;
@@ -1926,7 +1916,7 @@ export class StudioAmbienceEngine {
 
     this.trackCleanup(() => {
       [r, w, wlfo, h1, h2].forEach((n) => { try { n.stop(); } catch {} });
-      [rg, wg, hg].forEach((n) => { try { n.disconnect(); } catch {} });
+      
     });
 
     const thunder = () => {
@@ -1950,7 +1940,7 @@ export class StudioAmbienceEngine {
       tg.connect(this.wetBus);
       ts.start(now);
       ts.stop(now + 5.8);
-      this.trackCleanup(() => { try { ts.stop(); tg.disconnect(); } catch {} }, 6000);
+      this.trackCleanup(() => { try { ts.stop(); } catch {} }, 6000);
       this.schedule(thunder, 9500 + Math.random() * 8500);
     };
     this.schedule(thunder, 2600);
@@ -1987,7 +1977,7 @@ export class StudioAmbienceEngine {
       s.start();
       lf.start();
       la.start();
-      this.trackCleanup(() => { try { s.stop(); lf.stop(); la.stop(); g.disconnect(); } catch {} });
+      this.trackCleanup(() => { try { s.stop(); lf.stop(); la.stop(); } catch {} });
     };
     wave(this.brownBuf, 0.095, 360, 220, 0.52);
     wave(this.pinkBuf, 0.068, 680, 380, 0.22);
@@ -2021,7 +2011,7 @@ export class StudioAmbienceEngine {
     dg.connect(this.wetBus);
     o1.start();
     o2.start();
-    this.trackCleanup(() => { try { s.stop(); o1.stop(); o2.stop(); g.disconnect(); dg.disconnect(); } catch {} });
+    this.trackCleanup(() => { try { s.stop(); o1.stop(); o2.stop(); } catch {} });
   }
 }
 

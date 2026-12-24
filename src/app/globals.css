@@ -164,11 +164,28 @@ dialog.studio-modal::backdrop {
 }
 
 /* PDF Paper Tints */
+.studio-hl-mark {
+  mix-blend-mode: multiply;
+}
 [data-paper-tint="warm"] .react-pdf__Page__canvas {
   filter: sepia(0.22) contrast(0.97) brightness(0.98);
 }
 [data-paper-tint="dim"] .react-pdf__Page__canvas {
   filter: invert(0.89) hue-rotate(180deg) sepia(0.12) contrast(0.94);
+}
+[data-paper-tint="oled"] .react-pdf__Page__canvas {
+  filter: invert(0.98) hue-rotate(180deg) contrast(1.04);
+}
+[data-paper-tint="oled"] [data-page-num] {
+  background-color: #000000 !important;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12) !important;
+}
+[data-paper-tint="oled"] .react-pdf__Document {
+  background-color: #000000;
+}
+[data-paper-tint="dim"] .studio-hl-mark,
+[data-paper-tint="oled"] .studio-hl-mark {
+  mix-blend-mode: screen;
 }
 
 /* ============================================================
@@ -315,8 +332,9 @@ dialog.studio-modal::backdrop {
   pointer-events: none;
 }
 
-[data-paper-tint="dim"] .studio-sent-band {
-  background: rgba(96, 165, 250, 0.24);
+[data-paper-tint="dim"] .studio-sent-band,
+[data-paper-tint="oled"] .studio-sent-band {
+  background: rgba(96, 165, 250, 0.25);
   mix-blend-mode: normal;
 }
 
@@ -330,7 +348,8 @@ dialog.studio-modal::backdrop {
   transition: left 55ms linear, top 55ms linear, width 55ms linear, height 55ms linear;
 }
 
-[data-paper-tint="dim"] .studio-word-pill {
+[data-paper-tint="dim"] .studio-word-pill,
+[data-paper-tint="oled"] .studio-word-pill {
   background: rgba(251, 191, 36, 0.48);
   box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.85);
   mix-blend-mode: normal;

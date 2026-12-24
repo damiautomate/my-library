@@ -853,7 +853,7 @@ export function PDFReader({
         targetClientY < vpTop + 36 ||
         targetClientY > vpBottom - 68
       ) {
-        const desiredY = vpTop + (vpBottom - vpTop) * 0.3;
+        const desiredY = vpTop + (vpBottom - vpTop) * 0.36;
         const delta = targetClientY - desiredY;
         programmaticScrollUntilRef.current = Date.now() + 750;
         if (isFullscreen && containerRef.current) {
@@ -889,13 +889,16 @@ export function PDFReader({
         persistProgressRef.current(clamped);
       }
 
-      if (viewMode === "single" && turningPage) {
-        // Defer scroll until the new page renders in React & PDF.js!
+      // Queue post-render scroll so Locate/Follow lands accurately even when jumping to a virtualized/unrendered page in Scroll OR Single mode!
+      if (turningPage || !pageSlotRefs.current.get(clamped)?.querySelector("canvas")) {
         pendingSingleScrollRef.current = {
           page: clamped,
           relY,
           forceCenter: true,
         };
+      }
+
+      if (viewMode === "single" && turningPage) {
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
             scrollSlotToRelY(clamped, relY, true, true);
@@ -904,7 +907,10 @@ export function PDFReader({
         return;
       }
 
-      scrollSlotToRelY(clamped, relY, forceCenter, false);
+      const scrolled = scrollSlotToRelY(clamped, relY, forceCenter, false);
+      if (!scrolled || turningPage) {
+        window.setTimeout(() => scrollSlotToRelY(clamped, relY, forceCenter, false), 140);
+      }
     },
     [numPages, viewMode, scrollSlotToRelY],
   );
@@ -919,18 +925,42 @@ export function PDFReader({
 
   const activeSpokenPage = spokenPage ?? currentReadingPage ?? null;
 
-  // Detect deliberate user scroll (wheel/touchmove) while listening -> detach Follow politely
+  // Detect deliberate user scroll (wheel/touchmove > 48px within 300ms) while listening -> detach Follow politely
   useEffect(() => {
     if (!voicePlaying || !followSpeech || userDetachedFollow) return;
-    const onUserScrollIntent = () => {
+    let wheelSum = 0;
+    let wheelAt = 0;
+    let touchStartY: number | null = null;
+    const onWheel = (e: WheelEvent) => {
       if (Date.now() < programmaticScrollUntilRef.current) return;
-      onUserDetachFollow?.(true);
+      const now = Date.now();
+      if (now - wheelAt > 300) wheelSum = 0;
+      wheelAt = now;
+      wheelSum += Math.abs(e.deltaY);
+      if (wheelSum >= 48) {
+        wheelSum = 0;
+        onUserDetachFollow?.(true);
+      }
     };
-    window.addEventListener("wheel", onUserScrollIntent, { passive: true });
-    window.addEventListener("touchmove", onUserScrollIntent, { passive: true });
+    const onTouchStart = (e: TouchEvent) => {
+      touchStartY = e.touches[0]?.clientY ?? null;
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (Date.now() < programmaticScrollUntilRef.current) return;
+      if (touchStartY === null) return;
+      const curY = e.touches[0]?.clientY ?? touchStartY;
+      if (Math.abs(curY - touchStartY) >= 48) {
+        touchStartY = null;
+        onUserDetachFollow?.(true);
+      }
+    };
+    window.addEventListener("wheel", onWheel, { passive: true });
+    window.addEventListener("touchstart", onTouchStart, { passive: true });
+    window.addEventListener("touchmove", onTouchMove, { passive: true });
     return () => {
-      window.removeEventListener("wheel", onUserScrollIntent);
-      window.removeEventListener("touchmove", onUserScrollIntent);
+      window.removeEventListener("wheel", onWheel);
+      window.removeEventListener("touchstart", onTouchStart);
+      window.removeEventListener("touchmove", onTouchMove);
     };
   }, [voicePlaying, followSpeech, userDetachedFollow, onUserDetachFollow]);
 
@@ -2779,7 +2809,7 @@ export function PDFReader({
                                 <span
                                   key={`${n.id}-${i}`}
                                   onClick={(e) => handleHighlightClick(pg, n, e)}
-                                  className="pointer-events-auto absolute cursor-pointer"
+                                  className="pointer-events-auto absolute cursor-pointer studio-hl-mark"
                                   style={
                                     n.box
                                       ? {
@@ -2807,7 +2837,6 @@ export function PDFReader({
                                             height: `${r.h * 100}%`,
                                             backgroundColor: n.color ?? "#E8C766",
                                             opacity: 0.36,
-                                            mixBlendMode: "multiply",
                                           }
                                   }
                                 />

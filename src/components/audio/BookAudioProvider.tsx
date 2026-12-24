@@ -932,13 +932,35 @@ export function BookAudioProvider({
                       ))}
                     </select>
 
+                    {/* Always-accessible Locate Speech button (matches Desktop Studio) */}
+                    {studioState.page > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUserDetachedFollow(false);
+                          studioRef.current?.setFollowSpeech(true);
+                          const relY =
+                            studioState.wordRect?.[1] ??
+                            studioState.lineRects[0]?.[1] ??
+                            studioState.bbox?.[1];
+                          locateHandlerRef.current?.(studioState.page, relY);
+                        }}
+                        title={`Jump straight to spoken word on page ${studioState.page}`}
+                        className="inline-flex h-7 items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-semibold text-ink-700 hover:border-oxblood-600/40 hover:bg-oxblood-50 hover:text-oxblood-700"
+                      >
+                        <Crosshair size={12} />
+                        <span className="hidden sm:inline">Locate</span>
+                      </button>
+                    )}
+
                     {/* Follow Speech Toggle */}
                     <button
                       type="button"
                       onClick={() => {
-                        const next = userDetachedFollow
-                          ? true
-                          : !studioState.followSpeech;
+                        const next =
+                          userDetachedFollow || !studioState.followSpeech
+                            ? true
+                            : false;
                         studioRef.current?.setFollowSpeech(next);
                         if (next) {
                           setUserDetachedFollow(false);

@@ -31,7 +31,7 @@ export interface UserDoc {
 }
 
 export type ThemePreference = "system" | "light" | "dark";
-export type PaperTint = "crisp" | "warm" | "dim";
+export type PaperTint = "crisp" | "warm" | "dim" | "oled";
 export type SprintCadence = "weekly" | "biweekly" | "monthly" | "custom";
 
 export interface LifeProfile {
@@ -321,6 +321,16 @@ export interface Highlight {
   created_at: Timestamp;
 }
 
+export interface CompletionReflection {
+  core_thesis: string;
+  lessons_learned: string;
+  action_commitments: string;
+  favorite_quotes?: string;
+  rating?: number | null;
+  draft_updated_at?: number;
+  completed_at?: number | null;
+}
+
 export interface ReadingProgressDoc {
   user_id: string;
   book_id: string;
@@ -364,6 +374,8 @@ export interface ReadingProgressDoc {
   preferred_voice?: string;
   /** Freehand pen/ink strokes, underlines, and direct on-page callouts keyed by 1-indexed page string. */
   ink_annotations?: Record<string, StudioPageAnnotation[]>;
+  /** Book completion mastery exercise — unlocks 100% finished status once completed. */
+  completion_reflection?: CompletionReflection;
 }
 
 export interface StudioBookmark {

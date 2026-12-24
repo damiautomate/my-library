@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import Link from "next/link";
 import {
   ArrowLeft,
+  Award,
   BookOpen,
   CheckCircle2,
   Columns2,
@@ -32,6 +33,7 @@ import {
   type AppThemeMode,
 } from "@/components/pwa/PwaRegistrar";
 import { AskBookDrawer } from "@/components/readers/AskBookDrawer";
+import { BookCompletionModal } from "@/components/readers/BookCompletionModal";
 import { SessionCheckoutModal } from "@/components/readers/SessionCheckoutModal";
 import { Button } from "@/components/ui/Button";
 import { StudioDialog } from "@/components/ui/StudioDialog";
@@ -115,13 +117,14 @@ function ReadContent() {
     requestedMinutes >= 5,
   );
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [completionOpen, setCompletionOpen] = useState(false);
 
   // Ask Book AI Companion & Appearance
   const [askOpen, setAskOpen] = useState(false);
   const [askPassage, setAskPassage] = useState<string | null>(null);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [scheme, setScheme] = useState<AppThemeMode>("light");
-  const [paperTint, setPaperTint] = useState<"crisp" | "warm" | "dim">("crisp");
+  const [paperTint, setPaperTint] = useState<"crisp" | "warm" | "dim" | "oled">("crisp");
 
   // Side-by-Side Split View (Desktop)
   const [splitOpen, setSplitOpen] = useState(false);
@@ -388,10 +391,21 @@ function ReadContent() {
     ),
   );
 
+  const isMastered =
+    progress?.status === "finished" &&
+    Boolean(progress?.completion_reflection?.completed_at);
+  const displayPct =
+    livePct === null
+      ? null
+      : isMastered || progress?.status === "finished"
+        ? livePct
+        : Math.min(95, livePct);
+
   return (
     <div
       className={
-        "min-h-screen bg-parchment-100/75 " +
+        "min-h-screen " +
+        (paperTint === "oled" ? "bg-black " : "bg-parchment-100/75 ") +
         (audio.dockMinimized ? "pb-12" : "pb-28")
       }
     >
@@ -428,17 +442,30 @@ function ReadContent() {
             <h1 className="truncate text-sm font-semibold text-ink-900 sm:text-[0.95rem]">
               {book.title}
             </h1>
-            {livePct !== null && (
+            {displayPct !== null && (
               <div className="flex items-center gap-1.5">
                 <div className="h-1 w-16 overflow-hidden rounded-full bg-parchment-200">
                   <div
-                    className="h-full bg-oxblood-600 transition-all"
-                    style={{ width: `${livePct}%` }}
+                    className={
+                      "h-full transition-all " +
+                      (isMastered ? "bg-forest-600" : "bg-oxblood-600")
+                    }
+                    style={{ width: `${displayPct}%` }}
                   />
                 </div>
                 <span className="font-mono text-[0.65rem] text-ink-500">
-                  {livePct}%
+                  {displayPct}%
                 </span>
+                {displayPct >= 95 && !isMastered && (
+                  <button
+                    type="button"
+                    onClick={() => setCompletionOpen(true)}
+                    className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
+                    title="Complete your Book Reflection to unlock 100%"
+                  >
+                    Reflect → 100%
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -758,24 +785,43 @@ function ReadContent() {
         )}
       </main>
 
-      {/* Near-Finished Banner */}
-      {livePct !== null && livePct >= 95 && progress?.status !== "finished" && (
+      {/* Near-Finished Mastery Gate Banner (95% until Reflection Exercise is completed!) */}
+      {displayPct !== null && displayPct >= 95 && !isMastered && (
         <div className="mx-auto mt-6 max-w-3xl px-4">
-          <div className="flex items-center justify-between gap-3 rounded-2xl border border-forest-600/35 bg-forest-50 px-5 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-forest-600/35 bg-forest-50 px-5 py-4">
             <div>
               <p className="text-base font-semibold text-forest-700">
-                You’re nearly finished! Mark this book complete?
+                🎓 You reached {displayPct}% — Write what you learned to unlock 100%!
               </p>
               <p className="mt-0.5 text-xs text-ink-600">
-                Capture your rating and closing takeaway for your Passport.
+                Review all your highlights &amp; notes side by side and synthesize your key lessons.
               </p>
             </div>
-            <Link href={`/book/${bookId}?finish=1`}>
-              <Button variant="primary">Mark Finished</Button>
-            </Link>
+            <Button variant="primary" onClick={() => setCompletionOpen(true)}>
+              <Award size={14} className="mr-1.5" />
+              Complete Reflection
+            </Button>
           </div>
         </div>
       )}
+
+      {/* Book Completion Mastery Exercise Modal */}
+      <BookCompletionModal
+        open={completionOpen}
+        onClose={() => setCompletionOpen(false)}
+        book={book}
+        userId={firebaseUser.uid}
+        progress={progress}
+        onCompleted={(reflection) => {
+          setLivePct(100);
+          setProgress((prev) => ({
+            ...(prev ?? { user_id: firebaseUser.uid, book_id: book.id, status: "finished" }),
+            status: "finished",
+            current_percent: 100,
+            completion_reflection: reflection,
+          }));
+        }}
+      />
 
       {/* Ask This Book Study Companion Drawer */}
       <AskBookDrawer
@@ -847,12 +893,13 @@ function ReadContent() {
             <p className="mt-0.5 text-xs text-ink-500">
               Reduces glare during evening sessions or weekend reading sprints.
             </p>
-            <div className="mt-2 grid grid-cols-3 gap-2">
+            <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
               {(
                 [
                   { id: "crisp", label: "Crisp White" },
                   { id: "warm", label: "Warm Sepia" },
                   { id: "dim", label: "Soft Night" },
+                  { id: "oled", label: "OLED Black" },
                 ] as const
               ).map((opt) => (
                 <button
