@@ -2,14 +2,18 @@
 
 /**
  * Studio Ambient Soundscape Engine
- * 21 lush, structured Web Audio generative soundscapes across 5 categories:
+ * 35 lush, structured Web Audio generative soundscapes across 8 categories:
+ * Epic Cinema & Drama, Lively & Energetic, Dramatic Story Scenes,
  * Keys & Piano, Worship & Strings, Chill & Lo-Fi, Acoustic & Cozy, Nature & Focus
- * + Stereo Hall Reverb & Ping-Pong Tape Delay + Auto-Match by book genre + Custom MP3
- * persisted in IndexedDB. Auto-ducks softly beneath speech and stays seamless across Focus Mode.
+ * + AI Dynamic Score Director + Smooth Crossfades + Stereo Hall Reverb & Tape Delay
+ * + Custom MP3 persisted in IndexedDB. Auto-ducks softly beneath speech.
  */
 
 export type AmbienceCategoryId =
   | "all"
+  | "cinema"
+  | "lively"
+  | "scene"
   | "keys"
   | "worship"
   | "chill"
@@ -17,6 +21,20 @@ export type AmbienceCategoryId =
   | "nature";
 
 export type ConcreteSoundscapeId =
+  | "cinema_pulse"
+  | "heroic_strings"
+  | "mystery_thriller"
+  | "royal_fanfare"
+  | "scifi_odyssey"
+  | "afro_marimba"
+  | "indie_strums"
+  | "funky_rhodes"
+  | "bright_piano_arp"
+  | "adventure_quest"
+  | "storm_drama"
+  | "epiphany_swell"
+  | "noir_detective"
+  | "heartbeat_tension"
   | "grand_keys"
   | "midnight_rhodes"
   | "soaking_keys"
@@ -59,6 +77,9 @@ export interface AmbiencePresetMeta {
 
 export const AMBIENCE_CATEGORIES: AmbienceCategoryMeta[] = [
   { id: "all", label: "All", emoji: "✨" },
+  { id: "cinema", label: "Cinema", full: "Epic Cinema & Drama", emoji: "🎬" },
+  { id: "lively", label: "Lively", full: "Lively & Energetic", emoji: "⚡" },
+  { id: "scene", label: "Scenes", full: "Dramatic Story Scenes", emoji: "🎭" },
   { id: "keys", label: "Keys", full: "Keys & Piano", emoji: "🎹" },
   { id: "worship", label: "Worship", full: "Worship & Strings", emoji: "🕊️" },
   { id: "chill", label: "Chill", full: "Chill & Lo-Fi", emoji: "☕" },
@@ -69,39 +90,63 @@ export const AMBIENCE_CATEGORIES: AmbienceCategoryMeta[] = [
 export const AMBIENCE_PRESETS: AmbiencePresetMeta[] = [
   // Quick modes (pinned at top)
   { id: "off", cat: "mode", label: "Off", short: "Off", emoji: "🔇", vibe: "Pure voice only" },
-  { id: "auto", cat: "mode", label: "Auto-Match", short: "Auto", emoji: "✨", vibe: "Fits this book automatically" },
+  { id: "auto", cat: "mode", label: "AI Dynamic Score", short: "AI Score", emoji: "✨", vibe: "Auto-changes mood per chapter & scene" },
 
-  // 1. Keys & Piano
+  // 1. Epic Cinema & Drama
+  { id: "cinema_pulse", cat: "cinema", label: "Epic Trailer Pulse", short: "Epic Pulse", emoji: "🎬", vibe: "Hans-style brass & 16th ostinato" },
+  { id: "heroic_strings", cat: "cinema", label: "Hero's Rising Orchestra", short: "Heroic", emoji: "🎻", vibe: "Sweeping strings & French horn" },
+  { id: "mystery_thriller", cat: "cinema", label: "Suspense & Mystery", short: "Thriller", emoji: "🕵️", vibe: "Pizzicato & clockwork tension" },
+  { id: "royal_fanfare", cat: "cinema", label: "Royal Triumph Fanfare", short: "Fanfare", emoji: "👑", vibe: "Majestic brass & march pulse" },
+  { id: "scifi_odyssey", cat: "cinema", label: "Sci-Fi Odyssey", short: "Odyssey", emoji: "🚀", vibe: "Cosmic synth & shimmering arp" },
+
+  // 2. Lively & Energetic
+  { id: "afro_marimba", cat: "lively", label: "Afro-Marimba Groove", short: "Marimba", emoji: "🌞", vibe: "Joyful woody groove & shaker" },
+  { id: "indie_strums", cat: "lively", label: "Upbeat Indie Strums", short: "Indie Strums", emoji: "🎸", vibe: "Bright feel-good montage" },
+  { id: "funky_rhodes", cat: "lively", label: "Funky Rhodes Groove", short: "Funky Rhodes", emoji: "🎹", vibe: "Playful neo-soul pocket" },
+  { id: "bright_piano_arp", cat: "lively", label: "Bright Piano Arps", short: "Piano Arps", emoji: "⚡", vibe: "Fast sparkling motion" },
+  { id: "adventure_quest", cat: "lively", label: "Adventure Quest Folk", short: "Quest Folk", emoji: "🧭", vibe: "Lute pluck & frame drum" },
+
+  // 3. Dramatic Story Scenes
+  { id: "storm_drama", cat: "scene", label: "Storm Confrontation", short: "Storm Drama", emoji: "⛈️", vibe: "Rain & driving cello drama" },
+  { id: "epiphany_swell", cat: "scene", label: "Breakthrough Epiphany", short: "Epiphany", emoji: "✨", vibe: "Piano blooming into choir" },
+  { id: "noir_detective", cat: "scene", label: "Detective Noir Jazz", short: "Noir Jazz", emoji: "🎷", vibe: "Moody horn & walking bass" },
+  { id: "heartbeat_tension", cat: "scene", label: "Heartbeat Countdown", short: "Heartbeat", emoji: "💓", vibe: "Deep pulse & precision ticks" },
+
+  // 4. Keys & Piano
   { id: "grand_keys", cat: "keys", label: "Grand Sustain Keys", short: "Grand Keys", emoji: "🎹", vibe: "8-bar concert piano & melody" },
   { id: "midnight_rhodes", cat: "keys", label: "Midnight Rhodes", short: "Rhodes", emoji: "🌙", vibe: "Warm FM electric keys & tremolo" },
   { id: "soaking_keys", cat: "keys", label: "Soaking Worship Keys", short: "Soaking Keys", emoji: "🕊️", vibe: "Long devotional piano + pad" },
   { id: "rain_piano", cat: "keys", label: "Rainy Window Piano", short: "Rain Piano", emoji: "🌧️", vibe: "Cozy rainfall + felt keys" },
   { id: "velvet_celesta", cat: "keys", label: "Velvet Keys & Celesta", short: "Celesta", emoji: "✨", vibe: "Muted keys + glass bell echo" },
 
-  // 2. Worship & Strings
+  // 5. Worship & Strings
   { id: "sanctuary", cat: "worship", label: "Sanctuary Pad", short: "Sanctuary", emoji: "⛪", vibe: "Warm contemplative pad" },
   { id: "cathedral_strings", cat: "worship", label: "Cathedral Strings", short: "Strings", emoji: "🎻", vibe: "Lush bowed strings & organ" },
   { id: "golden_cello", cat: "worship", label: "Golden Hour Cello", short: "Cello", emoji: "🌅", vibe: "Expressive low solo cello" },
   { id: "celestial_shimmer", cat: "worship", label: "Celestial Shimmer", short: "Shimmer", emoji: "🌌", vibe: "Airy octave-up ambient wash" },
   { id: "dawn_choir", cat: "worship", label: "Dawn Choir Hum", short: "Choir", emoji: "🌤️", vibe: "Soft breathing vocal pad" },
 
-  // 3. Chill & Lo-Fi
+  // 6. Chill & Lo-Fi
   { id: "lofi_groove", cat: "chill", label: "Dusty Lo-Fi Groove", short: "Lo-Fi Beat", emoji: "🎧", vibe: "Rhodes, vinyl & soft brushed beat" },
   { id: "lofi", cat: "chill", label: "Lo-Fi Keys (No Beat)", short: "Lo-Fi Keys", emoji: "☕", vibe: "Warm electric chords & vinyl" },
   { id: "cafe_jazz", cat: "chill", label: "Late-Night Cafe Jazz", short: "Cafe Jazz", emoji: "🎷", vibe: "Jazz Rhodes, upright bass & brush" },
   { id: "synth_horizon", cat: "chill", label: "Analog Horizon", short: "Horizon", emoji: "🌆", vibe: "Warm Juno synth + gentle arp" },
 
-  // 4. Acoustic & Cozy
+  // 7. Acoustic & Cozy
   { id: "nylon_guitar", cat: "acoustic", label: "Warm Nylon Guitar", short: "Guitar", emoji: "🎸", vibe: "Fingerpicked 8-bar acoustic" },
   { id: "harp_kalimba", cat: "acoustic", label: "Harp & Kalimba", short: "Harp", emoji: "🪕", vibe: "Sweeping harp & wooden chimes" },
   { id: "hearth_keys", cat: "acoustic", label: "Fireplace & Keys", short: "Fireplace", emoji: "🔥", vibe: "Crackling hearth + upright piano" },
 
-  // 5. Nature & Focus
+  // 8. Nature & Focus
   { id: "rain", cat: "nature", label: "Window Rain", short: "Rain", emoji: "💧", vibe: "Cozy soft rainfall on glass" },
   { id: "night_storm", cat: "nature", label: "Rain & Distant Thunder", short: "Thunder", emoji: "⛈️", vibe: "Night rain & far-off thunder" },
   { id: "ocean", cat: "nature", label: "Ocean Waves", short: "Ocean", emoji: "🌊", vibe: "Slow rolling shoreline tide" },
   { id: "focus", cat: "nature", label: "Brown Noise Focus", short: "Focus", emoji: "🧠", vibe: "Velvet deep focus rumble" },
 ];
+
+export const CONCRETE_SOUNDSCAPE_IDS: ConcreteSoundscapeId[] = AMBIENCE_PRESETS
+  .filter((p): p is AmbiencePresetMeta & { id: ConcreteSoundscapeId } => p.cat !== "mode")
+  .map((p) => p.id);
 
 export interface BookAmbienceContext {
   title?: string;
@@ -109,7 +154,21 @@ export interface BookAmbienceContext {
   category?: string;
   tags?: string[];
   authors?: string[];
+  chapterTitle?: string;
+  excerpt?: string;
+  page?: number;
+  previousPreset?: string | null;
 }
+
+export interface DirectedSoundScore {
+  id: ConcreteSoundscapeId;
+  mood: string;
+  reason: string;
+  energy: "calm" | "lively" | "dramatic";
+  source: "ai" | "local";
+}
+
+export const AMBIENCE_DIRECTOR_EVENT = "ml:studio-ambience-director";
 
 export interface CustomTrackInfo {
   name: string;
@@ -176,10 +235,116 @@ export function notifyAmbienceAudition(auditioning: boolean): void {
   } catch {}
 }
 
-export function matchSoundscapeForBook(
+interface SceneBucket {
+  re: RegExp;
+  mood: string;
+  reason: string;
+  energy: "calm" | "lively" | "dramatic";
+  tracks: ConcreteSoundscapeId[];
+}
+
+const SCENE_BUCKETS: SceneBucket[] = [
+  {
+    re: /\b(warfare|battle|fight|combat|confront|enemy|enemies|satan|devil|sin|wicked|evil|storm|crisis|warning|danger|tempt|attack|fear|threat|darkness|destroy|rebel|prison|bondage|captive|trial|urgent|emergency)\b/g,
+    mood: "High Drama",
+    reason: "Tension & confrontation in this section",
+    energy: "dramatic",
+    tracks: ["cinema_pulse", "storm_drama", "heartbeat_tension"],
+  },
+  {
+    re: /\b(victory|triumph|glory|kingdom|throne|champion|overcome|authority|reign|crown|conquer|mighty|power|ruler|dominion|win|winner|hero|majesty|exalt|sovereign|rise|rising)\b/g,
+    mood: "Triumphant",
+    reason: "Victory & rising momentum",
+    energy: "dramatic",
+    tracks: ["royal_fanfare", "heroic_strings", "epiphany_swell"],
+  },
+  {
+    re: /\b(mystery|secret|hidden|shadow|crime|clue|investigate|detective|conspiracy|betray|trap|doubt|suspect|deception|lie|lying|mask|whisper|unknown|puzzle|riddle)\b/g,
+    mood: "Suspenseful",
+    reason: "Mystery & tension beneath the lines",
+    energy: "dramatic",
+    tracks: ["mystery_thriller", "noir_detective", "heartbeat_tension"],
+  },
+  {
+    re: /\b(breakthrough|revelation|light|awaken|miracle|transform|vision|epiphany|destiny|calling|open|heaven|glorious|realize|discover|unlock|shift|rebirth|newness|born again)\b/g,
+    mood: "Breakthrough",
+    reason: "Revelation & uplifting bloom",
+    energy: "dramatic",
+    tracks: ["epiphany_swell", "heroic_strings", "bright_piano_arp"],
+  },
+  {
+    re: /\b(joy|celebrat|laugh|laughter|energy|morning|abundance|harvest|gratitude|thank|smile|fun|praise|rejoice|sing|dance|delight|blessing|cheer|happy|bright)\b/g,
+    mood: "Joyful Groove",
+    reason: "Celebratory & uplifting energy",
+    energy: "lively",
+    tracks: ["afro_marimba", "indie_strums", "bright_piano_arp"],
+  },
+  {
+    re: /\b(action|momentum|hustle|growth|habit|sprint|execute|execution|productiv|launch|discipline|focus|build|create|work|move|fast|speed|goal|plan|step|start|energy|drive)\b/g,
+    mood: "Forward Drive",
+    reason: "Active momentum & execution",
+    energy: "lively",
+    tracks: ["bright_piano_arp", "funky_rhodes", "cinema_pulse"],
+  },
+  {
+    re: /\b(adventure|journey|quest|explore|travel|path|road|mountain|ocean|sea|island|legend|courage|bold|brave|eagle|fly|flight|wings|expedition|frontier)\b/g,
+    mood: "Adventure",
+    reason: "Journey & bold exploration",
+    energy: "lively",
+    tracks: ["adventure_quest", "heroic_strings", "indie_strums"],
+  },
+  {
+    re: /\b(future|science|space|star|planet|tech|technology|digital|ai|robot|innovat|universe|cosmos|quantum|system|signal|design|network|cyber|data|code|software)\b/g,
+    mood: "Futuristic",
+    reason: "Sci-fi & big-idea horizon",
+    energy: "lively",
+    tracks: ["scifi_odyssey", "synth_horizon", "bright_piano_arp"],
+  },
+  {
+    re: /\b(business|boardroom|finance|money|wealth|sales|marketing|startup|entrepreneur|million|offer|funnel|company|client|revenue|profit|leadership|negotiat|market|invest|hormozi|gerber|brunson|blount|rohn|hill|priestley)\b/g,
+    mood: "Sharp Groove",
+    reason: "Business strategy & playbooks",
+    energy: "lively",
+    tracks: ["funky_rhodes", "midnight_rhodes", "cafe_jazz"],
+  },
+  {
+    re: /\b(prayer|pray|worship|spirit|spiritual|faith|bible|god|jesus|christ|church|ministry|grace|anoint|mercy|holy|scripture|devotion|surrender|stillness|presence|altar|chapel|oyedepo|hagin|tozer|kenyon|munroe)\b/g,
+    mood: "Devotional",
+    reason: "Prayerful & spiritual atmosphere",
+    energy: "calm",
+    tracks: ["soaking_keys", "dawn_choir", "cathedral_strings"],
+  },
+  {
+    re: /\b(story|memoir|friend|friendship|family|home|childhood|mother|father|love|heart|warm|compassion|kindness|forgiveness|village|house|letters)\b/g,
+    mood: "Warm Story",
+    reason: "Heartfelt & cozy storytelling",
+    energy: "calm",
+    tracks: ["nylon_guitar", "indie_strums", "hearth_keys"],
+  },
+  {
+    re: /\b(laboratory|academic|engineering|math|calculus|complex|physics|chemistry|biology|algorithm|textbook|course|study|exam|lecture|proof|theorem|equation|medicine|research)\b/g,
+    mood: "Deep Study",
+    reason: "Focused analytical reading",
+    energy: "calm",
+    tracks: ["focus", "velvet_celesta", "rain_piano"],
+  },
+];
+
+function sceneHash(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h);
+}
+
+export function matchSoundscapeForScene(
   ctx?: BookAmbienceContext | null,
-): { id: ConcreteSoundscapeId; reason: string } {
-  const hay = [
+): DirectedSoundScore {
+  const chapText = (ctx?.chapterTitle ?? "").toLowerCase();
+  const excerptText = (ctx?.excerpt ?? "").toLowerCase();
+  const bookText = [
     ctx?.room ?? "",
     ctx?.category ?? "",
     ctx?.title ?? "",
@@ -189,39 +354,64 @@ export function matchSoundscapeForBook(
     .join(" ")
     .toLowerCase();
 
-  if (
-    /\b(chapel|spirit|spiritual|faith|bible|god|jesus|christ|church|ministry|prayer|worship|grace|anoint|supernatural|sin|freedom|redemption|holy|scripture|devotion|oyedepo|hagin|tozer|kenyon|munroe)\b/.test(
-      hay,
-    )
-  ) {
-    return { id: "soaking_keys", reason: "Spiritual" };
+  let bestBucket: SceneBucket | null = null;
+  let bestScore = 0;
+
+  for (const b of SCENE_BUCKETS) {
+    const chapHits = (chapText.match(b.re) ?? []).length;
+    const excHits = (excerptText.match(b.re) ?? []).length;
+    const bookHits = (bookText.match(b.re) ?? []).length;
+    const score = chapHits * 3 + excHits * 2 + bookHits;
+    if (score > bestScore) {
+      bestScore = score;
+      bestBucket = b;
+    }
   }
-  if (
-    /\b(boardroom|workshop|business|finance|money|wealth|sales|marketing|startup|entrepreneur|million|offer|funnel|company|client|revenue|profit|leadership|management|invest|hormozi|gerber|brunson|blount|rohn|hill|priestley)\b/.test(
-      hay,
-    )
-  ) {
-    return { id: "midnight_rhodes", reason: "Business & Strategy" };
+
+  const prev = ctx?.previousPreset ?? null;
+  const seed = `${ctx?.title ?? ""}|${ctx?.chapterTitle ?? ""}|${Math.floor((ctx?.page ?? 1) / 4)}`;
+  const h = sceneHash(seed);
+
+  if (bestBucket && bestScore > 0) {
+    const pool = bestBucket.tracks;
+    let pick = pool[h % pool.length];
+    if (prev && pick === prev && pool.length > 1) {
+      pick = pool[(h + 1) % pool.length];
+    }
+    return {
+      id: pick,
+      mood: bestBucket.mood,
+      reason: bestBucket.reason,
+      energy: bestBucket.energy,
+      source: "local",
+    };
   }
-  if (
-    /\b(laboratory|academic|engineering|math|calculus|complex|signals|communication|science|physics|chemistry|biology|computer|algorithm|textbook|course|study|exam|lecture|medicine|medical|research)\b/.test(
-      hay,
-    )
-  ) {
-    return { id: "focus", reason: "Deep Study" };
-  }
+
   const hour = new Date().getHours();
   if (hour >= 21 || hour < 5) {
-    return { id: "rain_piano", reason: "Evening Reading" };
+    const nightPool: ConcreteSoundscapeId[] = ["rain_piano", "noir_detective", "midnight_rhodes"];
+    return {
+      id: nightPool[h % nightPool.length],
+      mood: "Evening Flow",
+      reason: "Atmospheric late-night reading",
+      energy: "calm",
+      source: "local",
+    };
   }
-  if (
-    /\b(health|sleep|calm|peace|mindful|habit|heal|life|biography|memoir|novel|story|fiction)\b/.test(
-      hay,
-    )
-  ) {
-    return { id: "grand_keys", reason: "Reflective" };
-  }
-  return { id: "grand_keys", reason: "Reading Flow" };
+  const dayPool: ConcreteSoundscapeId[] = ["bright_piano_arp", "grand_keys", "indie_strums", "heroic_strings"];
+  return {
+    id: dayPool[h % dayPool.length],
+    mood: "Dynamic Flow",
+    reason: "Lively soundtrack for this chapter",
+    energy: "lively",
+    source: "local",
+  };
+}
+
+export function matchSoundscapeForBook(
+  ctx?: BookAmbienceContext | null,
+): DirectedSoundScore {
+  return matchSoundscapeForScene(ctx);
 }
 
 // --- IndexedDB Persistence for Custom MP3 Tracks ---
@@ -386,6 +576,8 @@ export class StudioAmbienceEngine {
   private brownBuf: AudioBuffer | null = null;
   private pianoWave: PeriodicWave | null = null;
   private rhodesWave: PeriodicWave | null = null;
+  private brassWave: PeriodicWave | null = null;
+  private switchGen = 0;
 
   private activeMode: ConcreteSoundscapeId | "custom" | null = null;
   private cleanupSet = new Set<() => void>();
@@ -488,6 +680,9 @@ export class StudioAmbienceEngine {
         const rReal = new Float32Array([0, 1.0, 0.22, 0.08, 0.03, 0.01]);
         const rImag = new Float32Array(rReal.length);
         this.rhodesWave = ctx.createPeriodicWave(rReal, rImag);
+        const bReal = new Float32Array(8);
+        const bImag = new Float32Array([0, 1.0, 0.72, 0.48, 0.32, 0.2, 0.12, 0.06]);
+        this.brassWave = ctx.createPeriodicWave(bReal, bImag);
       }
     }
     if (this.ctx.state === "suspended") {
@@ -597,6 +792,17 @@ export class StudioAmbienceEngine {
       return;
     }
 
+    const wasPlayingWebAudio =
+      this.isPlaying && this.activeMode !== null && this.activeMode !== "custom" && mode !== "custom" && Boolean(this.ctx && this.masterGain);
+    const myGen = ++this.switchGen;
+    if (wasPlayingWebAudio && this.ctx && this.masterGain) {
+      const nowFade = this.ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(nowFade);
+      this.masterGain.gain.setTargetAtTime(0.0001, nowFade, 0.1);
+      await new Promise((r) => window.setTimeout(r, 320));
+      if (myGen !== this.switchGen) return;
+    }
+
     this.stopImmediate();
     this.activeMode = mode;
     this.isPlaying = true;
@@ -639,6 +845,20 @@ export class StudioAmbienceEngine {
     );
 
     switch (mode) {
+      case "cinema_pulse": this.buildCinemaPulse(ctx); break;
+      case "heroic_strings": this.buildHeroicStrings(ctx); break;
+      case "mystery_thriller": this.buildMysteryThriller(ctx); break;
+      case "royal_fanfare": this.buildRoyalFanfare(ctx); break;
+      case "scifi_odyssey": this.buildSciFiOdyssey(ctx); break;
+      case "afro_marimba": this.buildAfroMarimba(ctx); break;
+      case "indie_strums": this.buildIndieStrums(ctx); break;
+      case "funky_rhodes": this.buildFunkyRhodes(ctx); break;
+      case "bright_piano_arp": this.buildBrightPianoArp(ctx); break;
+      case "adventure_quest": this.buildAdventureQuest(ctx); break;
+      case "storm_drama": this.buildStormDrama(ctx); break;
+      case "epiphany_swell": this.buildEpiphanySwell(ctx); break;
+      case "noir_detective": this.buildNoirDetective(ctx); break;
+      case "heartbeat_tension": this.buildHeartbeatTension(ctx); break;
       case "grand_keys": this.buildGrandKeys(ctx); break;
       case "midnight_rhodes": this.buildMidnightRhodes(ctx); break;
       case "soaking_keys": this.buildSoakingKeys(ctx); break;
@@ -2012,6 +2232,508 @@ export class StudioAmbienceEngine {
     o1.start();
     o2.start();
     this.trackCleanup(() => { try { s.stop(); o1.stop(); o2.stop(); } catch {} });
+  }
+
+  // --- Cinematic, Lively & Dramatic Scene Soundscapes (14 new tracks) ---
+
+  private cineConnect(node: AudioNode, dryAmt: number, wetAmt: number, delayAmt = 0): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    if (dryAmt > 0 && this.dryBus) {
+      const g = ctx.createGain(); g.gain.value = dryAmt; node.connect(g); g.connect(this.dryBus);
+    }
+    if (wetAmt > 0 && this.wetBus) {
+      const g = ctx.createGain(); g.gain.value = wetAmt; node.connect(g); g.connect(this.wetBus);
+    }
+    if (delayAmt > 0 && this.delaySend) {
+      const g = ctx.createGain(); g.gain.value = delayAmt; node.connect(g); g.connect(this.delaySend);
+    }
+  }
+
+  private cineTone(
+    ctx: AudioContext,
+    midi: number,
+    dur: number,
+    amp: number,
+    opts: {
+      when?: number;
+      wave?: PeriodicWave | null;
+      type?: OscillatorType;
+      detune?: number;
+      cutStart?: number;
+      cutEnd?: number;
+      q?: number;
+      atk?: number;
+      hold?: number;
+      pan?: number;
+      dry?: number;
+      wet?: number;
+      delay?: number;
+    } = {},
+  ): void {
+    const now = opts.when ?? ctx.currentTime;
+    const osc = ctx.createOscillator();
+    if (opts.wave) osc.setPeriodicWave(opts.wave);
+    else osc.type = opts.type ?? "triangle";
+    osc.frequency.setValueAtTime(midiToHz(midi), now);
+    if (opts.detune) osc.detune.value = opts.detune;
+
+    const flt = ctx.createBiquadFilter();
+    flt.type = "lowpass";
+    flt.frequency.setValueAtTime(opts.cutStart ?? 2400, now);
+    if (opts.cutEnd) flt.frequency.exponentialRampToValueAtTime(Math.max(80, opts.cutEnd), now + dur);
+    flt.Q.value = opts.q ?? 0.7;
+
+    const env = ctx.createGain();
+    const atk = opts.atk ?? 0.015;
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(amp, now + atk);
+    if (opts.hold) env.gain.setValueAtTime(amp * 0.92, now + Math.max(atk + 0.02, opts.hold));
+    env.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+    const pan = makePanner(ctx, opts.pan ?? 0);
+    osc.connect(flt); flt.connect(env); env.connect(pan);
+    this.cineConnect(pan, opts.dry ?? 0.65, opts.wet ?? 0.45, opts.delay ?? 0);
+    osc.start(now);
+    osc.stop(now + dur + 0.06);
+  }
+
+  private cineKick(ctx: AudioContext, amp = 0.42, freqStart = 128, freqEnd = 36, dur = 0.42, when?: number): void {
+    const now = when ?? ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(freqStart, now);
+    osc.frequency.exponentialRampToValueAtTime(freqEnd, now + Math.min(0.18, dur * 0.5));
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(amp, now + 0.006);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    osc.connect(g);
+    this.cineConnect(g, 0.85, 0.25, 0);
+    osc.start(now);
+    osc.stop(now + dur + 0.05);
+  }
+
+  private cineNoiseHit(
+    ctx: AudioContext,
+    dur: number,
+    amp: number,
+    freq: number,
+    q = 1.4,
+    filterType: BiquadFilterType = "bandpass",
+    panVal = 0,
+  ): void {
+    if (!this.pinkBuf) return;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.pinkBuf;
+    src.loop = true;
+    const flt = ctx.createBiquadFilter();
+    flt.type = filterType;
+    flt.frequency.setValueAtTime(freq, now);
+    flt.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.linearRampToValueAtTime(amp, now + 0.005);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    const pan = makePanner(ctx, panVal);
+    src.connect(flt); flt.connect(g); g.connect(pan);
+    this.cineConnect(pan, 0.72, 0.35, 0);
+    src.start(now, Math.random() * 2.5);
+    src.stop(now + dur + 0.05);
+  }
+
+  private cineNoiseBed(ctx: AudioContext, buf: AudioBuffer | null, freq: number, q: number, amp: number): void {
+    if (!buf) return;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const flt = ctx.createBiquadFilter();
+    flt.type = "lowpass";
+    flt.frequency.value = freq;
+    flt.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, ctx.currentTime);
+    g.gain.linearRampToValueAtTime(amp, ctx.currentTime + 1.0);
+    src.connect(flt); flt.connect(g);
+    this.cineConnect(g, 0.75, 0.35, 0);
+    src.start();
+    this.trackCleanup(() => { try { src.stop(); } catch {} });
+  }
+
+  private cinePad(ctx: AudioContext, midis: number[], dur: number, amp: number, wave: PeriodicWave | null, cut = 1100): void {
+    midis.forEach((m, i) => {
+      this.cineTone(ctx, m, dur, amp / midis.length, {
+        wave,
+        atk: Math.min(1.1, dur * 0.28),
+        hold: dur * 0.58,
+        cutStart: cut * 0.7,
+        cutEnd: cut * 1.15,
+        detune: i % 2 === 0 ? -4 : 4,
+        pan: (i - (midis.length - 1) / 2) * 0.25,
+        dry: 0.35,
+        wet: 0.78,
+      });
+    });
+  }
+
+  private buildCinemaPulse(ctx: AudioContext): void {
+    const chords = [
+      [38, 50, 57, 62, 65], [34, 46, 53, 58, 62],
+      [41, 53, 57, 60, 65], [36, 48, 55, 60, 64],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "cinema_pulse") return;
+      const bar = Math.floor(step / 16) % chords.length;
+      const pos = step % 16;
+      const ch = chords[bar];
+      if (pos === 0) {
+        this.cinePad(ctx, [ch[0], ch[1], ch[2]], 2.6, 0.34, this.brassWave, 780);
+        this.cineKick(ctx, 0.52, 92, 32, 0.65);
+      }
+      if (pos === 8) this.cineKick(ctx, 0.36, 84, 34, 0.45);
+      if (pos === 12 || pos === 14) this.cineNoiseHit(ctx, 0.18, 0.15, 420, 1.2, "bandpass", pos === 12 ? -0.2 : 0.2);
+      const ost = pos % 4 === 0 ? ch[1] : pos % 2 === 0 ? ch[2] : ch[3];
+      this.cineTone(ctx, ost, 0.18, pos % 4 === 0 ? 0.14 : 0.08, {
+        wave: this.brassWave, atk: 0.008, cutStart: pos % 4 === 0 ? 1500 : 1050, cutEnd: 420,
+        pan: pos % 2 === 0 ? -0.28 : 0.28, dry: 0.72, wet: 0.4,
+      });
+      step++;
+      this.schedule(run, 155);
+    };
+    run();
+  }
+
+  private buildHeroicStrings(ctx: AudioContext): void {
+    const chords = [
+      [50, 57, 62, 66, 69], [49, 57, 61, 64, 69],
+      [47, 54, 59, 62, 66], [43, 50, 55, 59, 67],
+    ];
+    const melody = [74, 76, 78, 81, 78, 76, 74, 73];
+    let bar = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "heroic_strings") return;
+      const ch = chords[bar % chords.length];
+      this.cinePad(ctx, ch, 3.6, 0.36, this.brassWave, 1300);
+      this.cineTone(ctx, ch[0] - 12, 3.4, 0.18, { wave: this.brassWave, atk: 0.45, hold: 2.0, cutStart: 500, cutEnd: 700, dry: 0.5, wet: 0.65 });
+      this.cineKick(ctx, 0.3, 72, 34, 0.6);
+      this.cineTone(ctx, melody[(bar * 2) % melody.length], 1.8, 0.1, { wave: this.brassWave, atk: 0.28, hold: 0.9, cutStart: 1200, cutEnd: 850, pan: -0.15, wet: 0.7 });
+      this.cineTone(ctx, melody[(bar * 2 + 1) % melody.length], 2.0, 0.1, { when: ctx.currentTime + 1.65, wave: this.brassWave, atk: 0.28, hold: 1.0, cutStart: 1350, cutEnd: 900, pan: 0.15, wet: 0.7 });
+      bar++;
+      this.schedule(run, 3200);
+    };
+    run();
+  }
+
+  private buildMysteryThriller(ctx: AudioContext): void {
+    const patterns = [
+      [48, 55, 60, 62], [44, 51, 56, 63],
+      [41, 48, 53, 56], [43, 50, 55, 59],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "mystery_thriller") return;
+      const bar = Math.floor(step / 8) % patterns.length;
+      const pos = step % 8;
+      const ch = patterns[bar];
+      if (pos === 0) {
+        this.cineTone(ctx, ch[0] - 12, 2.6, 0.17, { type: "sine", atk: 0.35, hold: 1.6, cutStart: 300, wet: 0.6 });
+        this.cineTone(ctx, ch[3] + 12, 2.4, 0.045, { type: "triangle", atk: 0.6, detune: 9, pan: 0.35, wet: 0.85 });
+      }
+      this.cineTone(ctx, ch[pos % 3], 0.24, pos % 2 === 0 ? 0.18 : 0.11, {
+        wave: this.pianoWave, atk: 0.004, cutStart: 1200, cutEnd: 320, pan: pos % 2 === 0 ? -0.22 : 0.22, delay: 0.12,
+      });
+      this.cineNoiseHit(ctx, 0.032, pos % 2 === 0 ? 0.075 : 0.045, 3400, 5.0, "bandpass", pos % 2 === 0 ? 0.3 : -0.3);
+      step++;
+      this.schedule(run, 310);
+    };
+    run();
+  }
+
+  private buildRoyalFanfare(ctx: AudioContext): void {
+    const chords = [
+      [51, 58, 63, 67], [46, 53, 58, 62],
+      [48, 55, 60, 63], [44, 51, 56, 60],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "royal_fanfare") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) {
+        this.cinePad(ctx, ch, 2.4, 0.34, this.brassWave, 1550);
+        this.cineKick(ctx, 0.36, 90, 36, 0.45);
+        this.cineTone(ctx, ch[3] + 12, 1.4, 0.06, { type: "sine", atk: 0.01, delay: 0.3, wet: 0.8 });
+      }
+      if (pos === 4) {
+        this.cineTone(ctx, ch[2] + 12, 0.85, 0.11, { wave: this.brassWave, atk: 0.08, hold: 0.35, cutStart: 1500, cutEnd: 900, wet: 0.65 });
+        this.cineNoiseHit(ctx, 0.14, 0.08, 1800, 1.2, "bandpass", 0.1);
+      }
+      if (pos === 6 || pos === 7) this.cineNoiseHit(ctx, 0.08, pos === 6 ? 0.05 : 0.08, 1900, 1.4, "bandpass", -0.1);
+      step++;
+      this.schedule(run, 320);
+    };
+    run();
+  }
+
+  private buildSciFiOdyssey(ctx: AudioContext): void {
+    const chords = [
+      [45, 52, 59, 64, 67], [41, 48, 55, 60, 64],
+      [48, 55, 59, 62, 67], [40, 47, 52, 55, 62],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "scifi_odyssey") return;
+      const bar = Math.floor(step / 12) % chords.length;
+      const pos = step % 12;
+      const ch = chords[bar];
+      if (pos === 0) {
+        this.cinePad(ctx, ch, 3.6, 0.34, this.brassWave, 1050);
+        this.cineKick(ctx, 0.32, 64, 28, 0.9);
+      }
+      const arpNote = ch[pos % ch.length] + (pos >= 6 ? 12 : 0);
+      this.cineTone(ctx, arpNote, 0.45, 0.08, {
+        wave: this.rhodesWave, atk: 0.015, cutStart: 2200, cutEnd: 700,
+        pan: Math.sin(pos * 0.9) * 0.5, delay: 0.32, wet: 0.65,
+      });
+      step++;
+      this.schedule(run, 260);
+    };
+    run();
+  }
+
+  private buildAfroMarimba(ctx: AudioContext): void {
+    const chords = [
+      { bass: 43, m: [67, 71, 74, 79, 81] }, { bass: 40, m: [64, 67, 71, 74, 79] },
+      { bass: 48, m: [67, 72, 76, 79, 83] }, { bass: 50, m: [69, 74, 78, 81, 86] },
+    ];
+    const pat = [0, 2, 1, 3, 2, 4, 1, 0];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "afro_marimba") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) this.cineKick(ctx, 0.4, 130, 42, 0.3);
+      if (pos === 3 || pos === 6) this.cineKick(ctx, 0.26, 120, 44, 0.22);
+      const note = ch.m[pat[pos] % ch.m.length];
+      this.cineTone(ctx, note, 0.28, pos % 2 === 0 ? 0.2 : 0.14, { type: "sine", atk: 0.004, cutStart: 3200, pan: pos % 2 === 0 ? -0.35 : 0.35, delay: 0.22, wet: 0.38 });
+      this.cineTone(ctx, note + 12, 0.11, 0.045, { type: "triangle", atk: 0.003, pan: pos % 2 === 0 ? -0.35 : 0.35 });
+      if (pos === 0 || pos === 3 || pos === 5) this.cineTone(ctx, ch.bass, 0.28, 0.2, { wave: this.rhodesWave, atk: 0.008, cutStart: 620, cutEnd: 260 });
+      this.cineNoiseHit(ctx, 0.05, pos % 2 === 0 ? 0.075 : 0.04, 5800, 1.4, "highpass", pos % 2 === 0 ? 0.35 : -0.35);
+      step++;
+      this.schedule(run, 195);
+    };
+    run();
+  }
+
+  private buildIndieStrums(ctx: AudioContext): void {
+    const chords = [
+      [48, 55, 60, 64, 67], [43, 50, 55, 59, 67],
+      [45, 52, 57, 60, 64], [41, 48, 53, 57, 60],
+    ];
+    const pat = [1, 0, 1, 1, 0, 1, 1, 0];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "indie_strums") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) this.cineKick(ctx, 0.3, 118, 42, 0.26);
+      if (pos === 4) this.cineNoiseHit(ctx, 0.09, 0.085, 2100, 1.0, "bandpass", 0.05);
+      if (pat[pos]) {
+        ch.forEach((m, i) => {
+          this.cineTone(ctx, m, 0.55, 0.08, {
+            when: ctx.currentTime + i * 0.014, wave: this.pianoWave, atk: 0.006, cutStart: 2800, cutEnd: 780, pan: -0.25 + i * 0.12, wet: 0.34,
+          });
+        });
+      }
+      step++;
+      this.schedule(run, 225);
+    };
+    run();
+  }
+
+  private buildFunkyRhodes(ctx: AudioContext): void {
+    const chords = [
+      { bass: 39, stab: [58, 62, 65, 70] }, { bass: 36, stab: [55, 58, 62, 67] },
+      { bass: 41, stab: [56, 60, 63, 67] }, { bass: 46, stab: [56, 62, 67, 70] },
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "funky_rhodes") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0 || pos === 5) this.cineKick(ctx, 0.36, 120, 40, 0.26);
+      if (pos === 2 || pos === 6) this.cineNoiseHit(ctx, 0.075, 0.09, 2200, 1.4, "bandpass");
+      this.cineNoiseHit(ctx, 0.035, pos % 2 === 1 ? 0.055 : 0.028, 6800, 1.2, "highpass", pos % 2 ? 0.3 : -0.3);
+      if (pos === 0 || pos === 3 || pos === 6) {
+        ch.stab.forEach((m, i) => {
+          this.cineTone(ctx, m, 0.42, 0.085, { wave: this.rhodesWave, atk: 0.008, cutStart: 2200, cutEnd: 900, pan: (i - 1.5) * 0.2, delay: 0.18, wet: 0.38 });
+        });
+      }
+      if (pos === 0 || pos === 2 || pos === 4 || pos === 7) {
+        this.cineTone(ctx, pos === 7 ? ch.bass + 7 : ch.bass, 0.26, 0.2, { wave: this.brassWave, atk: 0.006, cutStart: 780, cutEnd: 240 });
+      }
+      step++;
+      this.schedule(run, 215);
+    };
+    run();
+  }
+
+  private buildBrightPianoArp(ctx: AudioContext): void {
+    const chords = [
+      [53, 60, 65, 69, 72, 76], [45, 52, 57, 60, 64, 72],
+      [50, 57, 62, 65, 69, 74], [46, 53, 58, 62, 65, 70],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "bright_piano_arp") return;
+      const bar = Math.floor(step / 12) % chords.length;
+      const pos = step % 12;
+      const ch = chords[bar];
+      if (pos === 0) this.cineTone(ctx, ch[0] - 12, 1.8, 0.18, { wave: this.brassWave, atk: 0.08, cutStart: 620, wet: 0.55 });
+      if (pos === 6) this.cineTone(ctx, ch[0], 0.9, 0.13, { wave: this.brassWave, atk: 0.04, cutStart: 680, wet: 0.5 });
+      const idx = pos < 6 ? pos : 11 - pos;
+      this.cineTone(ctx, ch[idx], 0.72, pos % 3 === 0 ? 0.15 : 0.1, {
+        wave: this.pianoWave, atk: 0.008, cutStart: 2800, cutEnd: 950, pan: (idx - 2.5) * 0.18, delay: 0.25, wet: 0.52,
+      });
+      step++;
+      this.schedule(run, 165);
+    };
+    run();
+  }
+
+  private buildAdventureQuest(ctx: AudioContext): void {
+    const chords = [
+      [50, 57, 62, 65, 69], [48, 55, 60, 64, 67],
+      [46, 53, 58, 62, 65], [48, 55, 60, 67, 72],
+    ];
+    const flute = [74, 76, 77, 76, 74, 72, 74, 69];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "adventure_quest") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) {
+        this.cineKick(ctx, 0.3, 108, 48, 0.28);
+        this.cineTone(ctx, flute[(bar * 2) % flute.length], 0.9, 0.06, { type: "sine", atk: 0.09, pan: 0.2, wet: 0.65 });
+      }
+      if (pos === 3 || pos === 6) this.cineNoiseHit(ctx, 0.11, 0.095, 320, 1.5, "bandpass", -0.15);
+      if (pos === 4) this.cineTone(ctx, flute[(bar * 2 + 1) % flute.length], 0.9, 0.06, { type: "sine", atk: 0.09, pan: -0.2, wet: 0.65 });
+      this.cineTone(ctx, ch[pos % ch.length] + (pos % 4 === 2 ? 12 : 0), 0.38, 0.13, {
+        wave: this.pianoWave, atk: 0.005, cutStart: 2400, cutEnd: 650, pan: pos % 2 ? 0.3 : -0.3, delay: 0.22, wet: 0.48,
+      });
+      step++;
+      this.schedule(run, 235);
+    };
+    run();
+  }
+
+  private buildStormDrama(ctx: AudioContext): void {
+    this.cineNoiseBed(ctx, this.pinkBuf, 1450, 0.55, 0.2);
+    const chords = [
+      [40, 47, 52, 55], [36, 43, 48, 52],
+      [33, 40, 45, 48], [35, 42, 47, 51],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "storm_drama") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) {
+        this.cinePad(ctx, ch, 2.5, 0.34, this.brassWave, 720);
+        if (bar % 2 === 0) this.cineNoiseHit(ctx, 2.4, 0.22, 150, 0.7, "lowpass", Math.random() * 0.6 - 0.3);
+      }
+      this.cineTone(ctx, ch[pos % 2 === 0 ? 0 : 1], 0.24, pos % 4 === 0 ? 0.18 : 0.11, {
+        wave: this.brassWave, atk: 0.012, cutStart: 920, cutEnd: 320, pan: pos % 2 ? -0.22 : 0.22,
+      });
+      step++;
+      this.schedule(run, 260);
+    };
+    run();
+  }
+
+  private buildEpiphanySwell(ctx: AudioContext): void {
+    const chords = [
+      [55, 62, 67, 71, 74], [54, 62, 66, 69, 74],
+      [52, 59, 64, 67, 74], [48, 55, 60, 64, 71],
+    ];
+    let bar = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "epiphany_swell") return;
+      const ch = chords[bar % chords.length];
+      this.cinePad(ctx, ch, 4.2, 0.32, this.brassWave, 1450);
+      ch.forEach((m, i) => {
+        this.cineTone(ctx, m + 12, 2.4, 0.09, {
+          when: ctx.currentTime + i * 0.36, wave: this.pianoWave, atk: 0.012, cutStart: 3000, cutEnd: 850, pan: -0.4 + i * 0.2, delay: 0.36, wet: 0.72,
+        });
+      });
+      this.cineTone(ctx, ch[4] + 12, 2.6, 0.055, { type: "sine", atk: 0.02, wet: 0.88, delay: 0.38 });
+      bar++;
+      this.schedule(run, 3800);
+    };
+    run();
+  }
+
+  private buildNoirDetective(ctx: AudioContext): void {
+    this.cineNoiseBed(ctx, this.pinkBuf, 1100, 0.6, 0.14);
+    const chords = [
+      { bass: [38, 41, 43, 44], rh: [53, 57, 60, 64] },
+      { bass: [43, 41, 38, 40], rh: [53, 58, 62, 65] },
+      { bass: [40, 43, 46, 44], rh: [52, 55, 58, 62] },
+      { bass: [45, 43, 41, 40], rh: [55, 58, 61, 67] },
+    ];
+    const lead = [69, 72, 70, 67, 65, 67, 64, 62];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "noir_detective") return;
+      const bar = Math.floor(step / 4) % chords.length;
+      const beat = step % 4;
+      const ch = chords[bar];
+      if (beat === 0) {
+        ch.rh.forEach((m, i) => {
+          this.cineTone(ctx, m, 2.4, 0.075, { wave: this.rhodesWave, atk: 0.04, cutStart: 1350, pan: (i - 1.5) * 0.2, wet: 0.68 });
+        });
+      }
+      this.cineTone(ctx, ch.bass[beat], 0.65, 0.18, { type: "triangle", atk: 0.012, cutStart: 560, cutEnd: 220, wet: 0.35 });
+      if (beat === 1 || beat === 3) {
+        this.cineTone(ctx, lead[(bar * 2 + (beat === 3 ? 1 : 0)) % lead.length], 1.25, 0.075, {
+          wave: this.brassWave, atk: 0.18, hold: 0.5, cutStart: 1050, cutEnd: 650, pan: 0.22, wet: 0.72,
+        });
+      }
+      step++;
+      this.schedule(run, 660);
+    };
+    run();
+  }
+
+  private buildHeartbeatTension(ctx: AudioContext): void {
+    const chords = [
+      [36, 48, 55, 63], [32, 44, 51, 56],
+      [29, 41, 48, 53], [31, 43, 50, 55],
+    ];
+    let step = 0;
+    const run = () => {
+      if (!this.isPlaying || this.activeMode !== "heartbeat_tension") return;
+      const bar = Math.floor(step / 8) % chords.length;
+      const pos = step % 8;
+      const ch = chords[bar];
+      if (pos === 0) this.cinePad(ctx, ch, 2.8, 0.28, this.brassWave, 640);
+      if (pos === 0 || pos === 4) {
+        this.cineKick(ctx, 0.4, 68, 30, 0.28);
+        this.cineKick(ctx, 0.26, 60, 28, 0.24, ctx.currentTime + 0.19);
+      }
+      this.cineNoiseHit(ctx, 0.025, pos % 2 === 0 ? 0.068 : 0.038, 4200, 6.0, "bandpass", pos % 2 === 0 ? -0.25 : 0.25);
+      step++;
+      this.schedule(run, 360);
+    };
+    run();
   }
 }
 

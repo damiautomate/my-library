@@ -550,8 +550,32 @@ export function BookAudioProvider({
       <KaraokeCtx.Provider value={karaokeValue}>
         {children}
 
-        {/* Always-mounted headless Studio Ambience Engine (persists across Focus Mode & dock collapse!) */}
-        {canMount && <AmbienceEngineHost book={book} voicePlaying={playing} />}
+        {/* Always-mounted headless Studio Ambience Engine + AI Dynamic Score Director */}
+        {canMount && (
+          <AmbienceEngineHost
+            book={book}
+            voicePlaying={playing}
+            activePage={studioState?.page ?? externalPage ?? page ?? 1}
+            chapterTitle={(() => {
+              const p = studioState?.page ?? externalPage ?? page ?? 1;
+              if (book?.smart_outline?.length) {
+                let bestTitle = "";
+                let bestPg = -1;
+                for (const item of book.smart_outline) {
+                  if (item.page <= p && item.page >= bestPg) {
+                    bestPg = item.page;
+                    bestTitle = item.title;
+                  }
+                }
+                if (bestTitle) return bestTitle;
+              }
+              return chap?.title ?? "";
+            })()}
+            sentenceText={studioState?.sentenceText ?? ""}
+            sharedPdfDoc={sharedPdfDoc}
+            idTokenGetter={idTokenGetter}
+          />
+        )}
 
         {/* Always-mounted headless Studio Neural engine while inside /book/[bookId]/* */}
         {canMount && hasStudio && (

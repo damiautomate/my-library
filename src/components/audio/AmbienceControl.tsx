@@ -1,25 +1,34 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Music2, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Music2, RefreshCw, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
 import {
   AMBIENCE_CATEGORIES,
+  AMBIENCE_DIRECTOR_EVENT,
   AMBIENCE_PRESETS,
   AMBIENCE_SYNC_EVENT,
+  CONCRETE_SOUNDSCAPE_IDS,
   deleteCustomAmbienceTrack,
   getStudioAmbienceEngine,
   loadAmbienceSettings,
   loadCustomAmbienceTrack,
-  matchSoundscapeForBook,
+  matchSoundscapeForScene,
   notifyAmbienceAudition,
   saveAmbienceSettings,
   saveCustomAmbienceTrack,
   type AmbienceCategoryId,
   type AmbiencePresetId,
   type AmbienceSettings,
+  type ConcreteSoundscapeId,
   type CustomTrackInfo,
+  type DirectedSoundScore,
 } from "@/lib/studio-ambience";
 import type { Book } from "@/lib/types";
+import type { PdfJsDocLike } from "@/lib/studio-pdf-model";
+
+const AMBIENCE_RESCORE_EVENT = "ml:studio-ambience-rescore";
+const VALID_ID_SET = new Set<string>(CONCRETE_SOUNDSCAPE_IDS);
+const AI_SCORE_MEM_CACHE = new Map<string, DirectedSoundScore>();
 
 function getBookCtx(book: Book | null) {
   return book
@@ -33,18 +42,43 @@ function getBookCtx(book: Book | null) {
     : null;
 }
 
+function broadcastDirectedScore(score: DirectedSoundScore | null) {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(AMBIENCE_DIRECTOR_EVENT, { detail: score }),
+    );
+  } catch {}
+}
+
+function energyBadge(energy: DirectedSoundScore["energy"]): string {
+  if (energy === "dramatic") return "🎭 Drama";
+  if (energy === "lively") return "⚡ Lively";
+  return "🌿 Calm";
+}
+
 /**
  * Always-mounted headless engine lifecycle host inside BookAudioProvider.
- * Keeping this mounted at provider level guarantees entering Focus Mode,
- * minimizing the Voice Dock, or switching between /read and /notes NEVER stops
- * or interrupts the background soundscape.
+ * Includes the live AI Dynamic Score Director: extracts the current chapter &
+ * page excerpt and smoothly crossfades to the AI-chosen dramatic, lively, or
+ * contemplative soundscape automatically — zero manual picking required.
  */
 export function AmbienceEngineHost({
   book,
   voicePlaying,
+  activePage = 1,
+  chapterTitle = "",
+  sentenceText = "",
+  sharedPdfDoc = null,
+  idTokenGetter,
 }: {
   book: Book | null;
   voicePlaying: boolean;
+  activePage?: number;
+  chapterTitle?: string;
+  sentenceText?: string;
+  sharedPdfDoc?: PdfJsDocLike | null;
+  idTokenGetter?: () => Promise<string | null>;
 }) {
   const [settings, setSettings] = useState<AmbienceSettings>(() =>
     loadAmbienceSettings(),
@@ -52,10 +86,43 @@ export function AmbienceEngineHost({
   const [auditioning, setAuditioning] = useState(false);
   const [customBlob, setCustomBlob] = useState<Blob | null>(null);
   const [hasCustom, setHasCustom] = useState(false);
+  const [rescoreTick, setRescoreTick] = useState(0);
 
-  const autoMatch = useMemo(() => matchSoundscapeForBook(getBookCtx(book)), [book]);
+  const initialLocal = useMemo(
+    () =>
+      matchSoundscapeForScene({
+        ...getBookCtx(book),
+        chapterTitle,
+        excerpt: sentenceText,
+        page: activePage,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [book?.id],
+  );
+  const [directed, setDirected] = useState<DirectedSoundScore>(initialLocal);
+  const lastSwitchAtRef = useRef<number>(0);
+  const lastChapRef = useRef<string>("");
+  const lastPresetRef = useRef<ConcreteSoundscapeId | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  // Listen to settings/audition updates from any AmbienceControl instance
+  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 3)}`;
+
+  const applyScore = useCallback((next: DirectedSoundScore, force = false) => {
+    const chapChanged = (chapterTitle || "") !== lastChapRef.current;
+    const elapsed = Date.now() - lastSwitchAtRef.current;
+    if (!force && !chapChanged && lastPresetRef.current && next.id !== lastPresetRef.current && elapsed < 45000 && next.source === "local") {
+      return;
+    }
+    lastChapRef.current = chapterTitle || "";
+    if (next.id !== lastPresetRef.current) {
+      lastPresetRef.current = next.id;
+      lastSwitchAtRef.current = Date.now();
+    }
+    setDirected(next);
+    broadcastDirectedScore(next);
+  }, [chapterTitle]);
+
+  // Listen to settings/audition/manual-rescore updates from any AmbienceControl instance
   useEffect(() => {
     const refreshCustom = () => {
       void loadCustomAmbienceTrack().then((res) => {
@@ -78,16 +145,135 @@ export function AmbienceEngineHost({
       }
       setSettings(loadAmbienceSettings());
     };
-    const onFs = () => {
-      getStudioAmbienceEngine().ensureContext();
-    };
+    const onRescore = () => setRescoreTick((t) => t + 1);
+    const onFs = () => getStudioAmbienceEngine().ensureContext();
     window.addEventListener(AMBIENCE_SYNC_EVENT, onSync);
+    window.addEventListener(AMBIENCE_RESCORE_EVENT, onRescore);
     document.addEventListener("fullscreenchange", onFs);
     return () => {
       window.removeEventListener(AMBIENCE_SYNC_EVENT, onSync);
+      window.removeEventListener(AMBIENCE_RESCORE_EVENT, onRescore);
       document.removeEventListener("fullscreenchange", onFs);
     };
   }, []);
+
+  // Live AI Dynamic Score Director: runs automatically whenever Auto mode is active and chapter/scene changes
+  useEffect(() => {
+    if (settings.preset !== "auto" || !book) return;
+    const isForced = rescoreTick > 0;
+    const localPick = matchSoundscapeForScene({
+      ...getBookCtx(book),
+      chapterTitle,
+      excerpt: sentenceText,
+      page: activePage,
+      previousPreset: isForced ? lastPresetRef.current : null,
+    });
+
+    if (!isForced) {
+      const memHit = AI_SCORE_MEM_CACHE.get(sceneKey);
+      if (memHit) {
+        applyScore(memHit, true);
+        return;
+      }
+      try {
+        const stored = window.localStorage.getItem(`ml.aiScore.${sceneKey}`);
+        if (stored) {
+          const parsed = JSON.parse(stored) as DirectedSoundScore & { at?: number };
+          if (parsed?.id && VALID_ID_SET.has(parsed.id) && Date.now() - (parsed.at ?? 0) < 24 * 3600 * 1000) {
+            const hydrated: DirectedSoundScore = {
+              id: parsed.id,
+              mood: parsed.mood || "Dynamic Scene",
+              reason: parsed.reason || "Matched to this chapter",
+              energy: parsed.energy || "lively",
+              source: parsed.source || "ai",
+            };
+            AI_SCORE_MEM_CACHE.set(sceneKey, hydrated);
+            applyScore(hydrated, true);
+            return;
+          }
+        }
+      } catch {}
+    }
+
+    // Immediate local score so there is zero silence while AI composes the scene choice
+    applyScore(localPick, isForced);
+
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        let excerpt = sentenceText || "";
+        if (sharedPdfDoc && activePage >= 1) {
+          try {
+            const pg = await sharedPdfDoc.getPage(activePage);
+            const tc = await pg.getTextContent();
+            const joined = (tc.items as Array<{ str?: string }>)
+              .map((it) => it.str ?? "")
+              .join(" ")
+              .replace(/\s+/g, " ")
+              .trim();
+            if (joined) excerpt = joined.slice(0, 1100);
+          } catch {}
+        }
+        if (ac.signal.aborted) return;
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (idTokenGetter) {
+          try {
+            const tok = await idTokenGetter();
+            if (tok) headers.Authorization = `Bearer ${tok}`;
+          } catch {}
+        }
+        const resp = await fetch("/api/ai/sound-director", {
+          method: "POST",
+          headers,
+          signal: ac.signal,
+          body: JSON.stringify({
+            bookTitle: book.title,
+            authors: book.authors ?? [],
+            category: [...(book.rooms ?? []), ...(book.life_domains ?? [])].join(" "),
+            chapterTitle,
+            page: activePage,
+            excerpt,
+            previousPreset: lastPresetRef.current,
+            forceRefresh: isForced,
+          }),
+        });
+        if (!resp.ok || ac.signal.aborted) return;
+        const data = (await resp.json()) as {
+          ok?: boolean;
+          preset?: string;
+          mood?: string;
+          energy?: "calm" | "lively" | "dramatic";
+          reason?: string;
+          source?: "ai" | "local";
+        };
+        if (data?.ok && data.preset && VALID_ID_SET.has(data.preset)) {
+          const picked: DirectedSoundScore = {
+            id: data.preset as ConcreteSoundscapeId,
+            mood: data.mood || "Dynamic Scene",
+            reason: data.reason || "Matched to this passage",
+            energy: data.energy || "lively",
+            source: data.source || "ai",
+          };
+          AI_SCORE_MEM_CACHE.set(sceneKey, picked);
+          try {
+            window.localStorage.setItem(
+              `ml.aiScore.${sceneKey}`,
+              JSON.stringify({ ...picked, at: Date.now() }),
+            );
+          } catch {}
+          applyScore(picked, true);
+        }
+      })().catch(() => {});
+    }, isForced ? 50 : 650);
+
+    return () => {
+      window.clearTimeout(timer);
+      ac.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.preset, book?.id, sceneKey, rescoreTick]);
 
   // Synchronize Web Audio engine smoothly
   useEffect(() => {
@@ -116,7 +302,7 @@ export function AmbienceEngineHost({
     }
 
     const resolvedMode =
-      settings.preset === "auto" ? autoMatch.id : settings.preset;
+      settings.preset === "auto" ? directed.id : settings.preset;
     void engine.start(resolvedMode);
   }, [
     settings.preset,
@@ -124,7 +310,7 @@ export function AmbienceEngineHost({
     settings.syncWithVoice,
     voicePlaying,
     auditioning,
-    autoMatch.id,
+    directed.id,
     customBlob,
     hasCustom,
   ]);
@@ -158,23 +344,31 @@ export function AmbienceControl({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const autoMatch = useMemo(() => matchSoundscapeForBook(getBookCtx(book)), [book]);
+  const fallbackMatch = useMemo(() => matchSoundscapeForScene(getBookCtx(book)), [book]);
+  const [directorScore, setDirectorScore] = useState<DirectedSoundScore>(fallbackMatch);
+  const autoMatch = directorScore;
   const autoMeta = useMemo(
     () => AMBIENCE_PRESETS.find((p) => p.id === autoMatch.id) ?? AMBIENCE_PRESETS[2],
     [autoMatch.id],
   );
 
-  // Keep local UI synced with persisted settings & custom track
+  // Keep local UI synced with persisted settings, live AI director & custom track
   useEffect(() => {
     let cancelled = false;
     void loadCustomAmbienceTrack().then((res) => {
       if (!cancelled) setCustomTrack(res?.info ?? null);
     });
     const onSync = () => setSettings(loadAmbienceSettings());
+    const onDir = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as DirectedSoundScore | null;
+      if (detail?.id) setDirectorScore(detail);
+    };
     window.addEventListener(AMBIENCE_SYNC_EVENT, onSync);
+    window.addEventListener(AMBIENCE_DIRECTOR_EVENT, onDir);
     return () => {
       cancelled = true;
       window.removeEventListener(AMBIENCE_SYNC_EVENT, onSync);
+      window.removeEventListener(AMBIENCE_DIRECTOR_EVENT, onDir);
     };
   }, []);
 
@@ -331,36 +525,53 @@ export function AmbienceControl({
             </button>
           </div>
 
-          {/* Quick Modes: Off | Auto-Match */}
-          <div className="grid shrink-0 grid-cols-[0.72fr_1.28fr] gap-1.5">
+          {/* Quick Modes: Off | AI Dynamic Score */}
+          <div className="grid shrink-0 grid-cols-[0.68fr_1.32fr] gap-1.5">
             {modePresets.map((p) => {
               const selected = settings.preset === p.id;
               return (
-                <button
+                <div
                   key={p.id}
-                  type="button"
-                  onClick={() => handleSelectPreset(p.id)}
                   className={
-                    "flex flex-col items-start rounded-xl border px-2.5 py-1.5 text-left transition-colors " +
+                    "flex items-center justify-between gap-1 rounded-xl border px-2.5 py-1.5 text-left transition-colors " +
                     (selected
                       ? "border-transparent bg-oxblood-600 text-white shadow-sm"
                       : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
                   }
                 >
-                  <span className="text-xs font-semibold">
-                    {p.emoji} {p.label}
-                  </span>
-                  <span
-                    className={
-                      "line-clamp-1 text-[10px] leading-tight " +
-                      (selected ? "text-white/85" : "text-ink-500")
-                    }
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPreset(p.id)}
+                    className="flex min-w-0 flex-1 flex-col items-start text-left"
                   >
-                    {p.id === "auto"
-                      ? `${autoMeta.emoji} ${autoMeta.short} · ${autoMatch.reason}`
-                      : p.vibe}
-                  </span>
-                </button>
+                    <span className="truncate text-xs font-semibold">
+                      {p.emoji} {p.label}
+                    </span>
+                    <span
+                      className={
+                        "line-clamp-1 text-[10px] leading-tight " +
+                        (selected ? "text-white/85" : "text-ink-500")
+                      }
+                    >
+                      {p.id === "auto"
+                        ? `${autoMeta.emoji} ${autoMeta.short} · ${autoMatch.source === "ai" ? "AI: " : ""}${autoMatch.mood} (${energyBadge(autoMatch.energy)})`
+                        : p.vibe}
+                    </span>
+                  </button>
+                  {p.id === "auto" && selected && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        window.dispatchEvent(new CustomEvent(AMBIENCE_RESCORE_EVENT));
+                      }}
+                      title="Ask AI to pick a fresh soundscape for this scene"
+                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-white/15 text-white hover:bg-white/25"
+                    >
+                      <RefreshCw size={11} />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
