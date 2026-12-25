@@ -88,8 +88,18 @@ const BIAS_ALLOWED_CATS: Record<VibeBias, Set<string>> = {
   calm: new Set(["keys", "worship", "acoustic", "nature", "cinema", "chill"]),
 };
 
+interface ContinuityEntry {
+  chapter?: string;
+  page?: number;
+  preset: string;
+  category?: string;
+  mood?: string;
+  reason?: string;
+}
+
 interface CachedDirection {
   at: number;
+  decision: "stay" | "transition";
   preset: string;
   category: string;
   mood: string;
@@ -102,12 +112,26 @@ const SCORE_CACHE = new Map<string, CachedDirection>();
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const CACHE_MAX = 500;
 
-const DIRECTOR_SYSTEM = `You are a world-class film composer and audiobook Sound Director scoring a live book scene by scene.
+const DIRECTOR_SYSTEM = `You are a master film composer and audiobook Sound Director scoring a live reading session with restraint, narrative memory, and musical cohesion.
 
-CRITICAL RULE: Score the SPECIFIC emotional action happening in THIS passage RIGHT NOW — NOT the book's general shelf genre!
-A spiritual book has fierce battle warnings, humorous testimonies, joyful praise, quiet prayer, practical checklists, and tender family stories.
-A business book has crisis stories, bold wins, playful anecdotes, negotiation suspense, and deep focus frameworks.
-NEVER repeat the same 2-3 tracks! Use the FULL palette of 43 soundscapes with genuine movie-like variety and emotional contrast.
+CORE SCORING PHILOSOPHY:
+1. LET GREAT SCORES BREATHE — DO NOT PACK SOUNDS TOGETHER!
+   Real cinema composers hold a single score cue across an entire scene or chapter while its emotional arc stays unified. Rapidly flipping songs every 1-2 pages feels jarring and disjointed.
+2. REMEMBER YOUR SESSION CONTINUITY LOG:
+   You will be given the currently playing track (currentPreset), how long it has been playing (playedSeconds & pagesHeld), whether a new chapter started (chapterChanged), and the session's Continuity Log of earlier picks.
+   Always build a coherent musical journey that respects what you have already established!
+3. MAKE AN EXPLICIT EDITORIAL DECISION: "stay" OR "transition"
+   - Choose "decision": "stay" (and set "preset" = currentPreset) whenever currentPreset ALREADY fits the current passage well — especially if the same chapter/theme is continuing, or the shift is only minor. Long chapters with a steady mood should comfortably stay on one fitting score for 6-15+ minutes!
+   - Choose "decision": "transition" when:
+     (a) No track is playing yet (session start), OR
+     (b) A new chapter starts with a genuinely different topic or emotional energy (short chapters can naturally transition when the next chapter feels different!), OR
+     (c) A long chapter hits a REAL dramatic turning point (e.g., quiet reflection pivots into fierce confrontation, somber tension blooms into breakthrough victory, deep teaching shifts into a lively joyful story), OR
+     (d) The listener explicitly requested a fresh score (forceRefresh = true).
+   - When you choose "transition", pick a fresh soundscape that flows musically from the previous cue (check continuityLog so you don't ping-pong back to a track played 1-2 transitions ago, and avoid repeating tracks in recentPresets).
+
+Score the SPECIFIC emotional action happening in THIS passage RIGHT NOW — NOT just the book's shelf label.
+A spiritual book has fierce warfare warnings, joyful testimonies, quiet prayer, practical checklists, and tender family stories.
+A business book has crisis moments, bold wins, playful stories, sharp strategy, and deep reflection.
 
 Available soundscape IDs (43 total across 8 categories):
 
@@ -170,17 +194,15 @@ Available soundscape IDs (43 total across 8 categories):
 - ocean: Rolling shoreline tide (calm pacing, rest)
 - focus: Velvet brown noise (equations, math, heavy textbooks)
 
-COOLDOWN RULE: You will be given recentPresets (already played recently) and recentCategories.
-You MUST NOT choose any ID inside recentPresets unless literally zero other soundscapes fit, and you should strongly prefer a DIFFERENT category from the last 2 categories to give the listener fresh musical contrast!
-
 Respond ONLY with strict JSON:
 {
-  "scene_analysis": "<1 concise sentence describing what happens in THIS passage>",
+  "decision": "stay|transition",
+  "scene_analysis": "<1 concise sentence describing what happens in THIS passage and how it relates to the previous cue>",
   "tone": "conflict|triumph|mystery|breakthrough|joy|momentum|adventure|futuristic|strategy|prayer|tender|study",
   "energy": "calm|lively|dramatic",
-  "preset": "<exact_id>",
+  "preset": "<exact_id — MUST equal currentPreset when decision is stay>",
   "mood": "<2-3 vivid words>",
-  "reason": "<5-9 word reason specific to this passage>"
+  "reason": "<6-11 word note explaining why we stay or transition here>"
 }`;
 
 function pickNonRepeating(
@@ -208,6 +230,10 @@ function localFallback(
   recentCategories: string[],
   vibeBias: VibeBias,
   page: number,
+  currentPreset?: string,
+  chapterChanged?: boolean,
+  playedSeconds?: number,
+  forceRefresh?: boolean,
 ): CachedDirection {
   const weighted = `${chapterTitle} ${chapterTitle} ${chapterTitle} ${excerpt} ${excerpt} ${bookTitle}`.toLowerCase();
   const rules: Array<{ re: RegExp; tone: string; mood: string; energy: EnergyLevel; reason: string }> = [
@@ -230,17 +256,36 @@ function localFallback(
     const sc = (weighted.match(r.re) ?? []).length;
     if (sc > bestScore) { bestScore = sc; best = r; }
   }
+  const pool = TONE_FAMILIES[best.tone] ?? TONE_FAMILIES.momentum;
+  // Hold the current score smoothly if it still fits this tone or we haven't hit a clear chapter/mood pivot
+  if (
+    !forceRefresh &&
+    currentPreset &&
+    VALID_SOUNDSCAPES.has(currentPreset) &&
+    (pool.includes(currentPreset) || (!chapterChanged && (playedSeconds ?? 0) < 240))
+  ) {
+    return {
+      at: Date.now(),
+      decision: "stay",
+      preset: currentPreset,
+      category: PRESET_CATEGORY[currentPreset] ?? "lively",
+      mood: best.mood,
+      energy: best.energy,
+      reason: `Holding current score — ${best.reason.toLowerCase()}`,
+      sceneAnalysis: best.reason,
+    };
+  }
   const h = Math.abs(
-    Array.from(`${bookTitle}|${chapterTitle}|${Math.floor(page / 2)}|${vibeBias}`).reduce(
+    Array.from(`${bookTitle}|${chapterTitle}|${Math.floor(page / 4)}|${vibeBias}`).reduce(
       (acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0,
       11,
     ),
   );
   const cooldown = new Set(recentPresets);
-  const pool = TONE_FAMILIES[best.tone] ?? TONE_FAMILIES.momentum;
   const pick = pickNonRepeating(pool, cooldown, recentCategories[0] ?? null, h, vibeBias);
   return {
     at: Date.now(),
+    decision: "transition",
     preset: pick,
     category: PRESET_CATEGORY[pick] ?? "lively",
     mood: best.mood,
@@ -267,6 +312,12 @@ export async function POST(req: NextRequest) {
     page?: number;
     totalPages?: number;
     excerpt?: string;
+    currentPreset?: string;
+    currentChapter?: string;
+    playedSeconds?: number;
+    pagesHeld?: number;
+    chapterChanged?: boolean;
+    continuityLog?: ContinuityEntry[];
     previousPreset?: string;
     recentPresets?: string[];
     recentCategories?: string[];
@@ -291,11 +342,32 @@ export async function POST(req: NextRequest) {
       ? body.vibeBias
       : "balanced";
   const forceRefresh = Boolean(body.forceRefresh);
+  const rawCurrent = String(body.currentPreset ?? body.previousPreset ?? "").trim();
+  const currentPreset = VALID_SOUNDSCAPES.has(rawCurrent) ? rawCurrent : "";
+  const currentChapter = String(body.currentChapter ?? "").trim().slice(0, 160);
+  const playedSeconds = Math.max(0, Math.round(Number(body.playedSeconds ?? 0) || 0));
+  const pagesHeld = Math.max(0, Math.round(Number(body.pagesHeld ?? 0) || 0));
+  const chapterChanged = Boolean(body.chapterChanged);
+  const continuityLog: ContinuityEntry[] = Array.isArray(body.continuityLog)
+    ? body.continuityLog
+        .filter((e) => e && typeof e.preset === "string" && VALID_SOUNDSCAPES.has(e.preset.trim()))
+        .slice(-6)
+        .map((e) => ({
+          chapter: String(e.chapter ?? "").trim().slice(0, 80),
+          page: Number(e.page ?? 0) || undefined,
+          preset: e.preset.trim(),
+          category: PRESET_CATEGORY[e.preset.trim()] ?? String(e.category ?? ""),
+          mood: String(e.mood ?? "").trim().slice(0, 40),
+          reason: String(e.reason ?? "").trim().slice(0, 80),
+        }))
+    : [];
+
   const recentPresets = Array.from(
     new Set(
       [
         ...(Array.isArray(body.recentPresets) ? body.recentPresets : []),
-        ...(body.previousPreset ? [body.previousPreset] : []),
+        ...continuityLog.map((c) => c.preset).reverse(),
+        ...(currentPreset ? [currentPreset] : []),
       ]
         .map((x) => String(x || "").trim())
         .filter((x) => VALID_SOUNDSCAPES.has(x)),
@@ -309,13 +381,13 @@ export async function POST(req: NextRequest) {
     .slice(0, 3);
   const previousMood = String(body.previousMood ?? "").trim().slice(0, 60);
 
-  const cacheKey = `${bookTitle.toLowerCase()}|${chapterTitle.toLowerCase()}|${Math.floor((page - 1) / 2)}|${vibeBias}`;
+  const cacheKey = `${bookTitle.toLowerCase()}|${chapterTitle.toLowerCase()}|${Math.floor((page - 1) / 4)}|${vibeBias}|${currentPreset || "init"}|${chapterChanged ? "ch" : "same"}`;
   if (!forceRefresh) {
     const hit = SCORE_CACHE.get(cacheKey);
-    const hitIsStaleRecent = hit ? recentPresets.slice(0, 3).includes(hit.preset) : false;
-    if (hit && !hitIsStaleRecent && Date.now() - hit.at < CACHE_TTL_MS) {
+    if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
       return NextResponse.json({
         ok: true,
+        decision: hit.decision,
         preset: hit.preset,
         category: hit.category,
         mood: hit.mood,
@@ -330,15 +402,32 @@ export async function POST(req: NextRequest) {
 
   const biasInstruction =
     vibeBias === "lively"
-      ? "MIX PREFERENCE: LIVELY — strongly favor upbeat, rhythmic, joyful, energetic grooves (lively, rhythmic cinema, jazz_hop)."
+      ? "MIX PREFERENCE: LIVELY — favor upbeat, rhythmic, joyful, energetic grooves (lively, rhythmic cinema, jazz_hop)."
       : vibeBias === "cinematic"
-        ? "MIX PREFERENCE: CINEMATIC — strongly favor movie-score drama, orchestral swells, war drums, suspense, and epic transitions (cinema, scene)."
+        ? "MIX PREFERENCE: CINEMATIC — favor movie-score drama, orchestral swells, war drums, suspense, and epic transitions (cinema, scene)."
         : vibeBias === "calm"
           ? "MIX PREFERENCE: CALM — favor gentle, reflective, acoustic, keys, tender cinema piano, and serene atmospheres."
-          : "MIX PREFERENCE: BALANCED — dynamically mix lively grooves, cinematic drama, witty storytelling, and warm calm moments!";
+          : "MIX PREFERENCE: BALANCED — blend cinematic drama, lively grooves, witty storytelling, and warm calm moments naturally as the book unfolds.";
 
   const positionHint =
     totalPages > 0 ? `Position: Page ${page} of ${totalPages} (${Math.round((page / totalPages) * 100)}% through book)` : `Page: ${page}`;
+
+  const playedMinLabel = playedSeconds >= 60
+    ? `${Math.floor(playedSeconds / 60)}m ${playedSeconds % 60}s`
+    : `${playedSeconds}s`;
+
+  const continuityBlock = continuityLog.length
+    ? `SESSION CONTINUITY LOG (oldest -> newest):\n${continuityLog
+        .map(
+          (c, i) =>
+            `  ${i + 1}. [${c.chapter || "Section"}${c.page ? ` p.${c.page}` : ""}] -> ${c.preset} (${c.category}, "${c.mood}")${c.reason ? ` — ${c.reason}` : ""}`,
+        )
+        .join("\n")}`
+    : null;
+
+  const currentPlaybackBlock = currentPreset
+    ? `CURRENTLY PLAYING: "${currentPreset}" (${PRESET_CATEGORY[currentPreset] ?? "unknown"})${previousMood ? ` · Mood: "${previousMood}"` : ""} · Playing for ${playedMinLabel} across ${pagesHeld} page(s)${currentChapter ? ` (started in "${currentChapter}")` : ""} · Chapter changed just now: ${chapterChanged ? "YES" : "NO"}.`
+    : "CURRENTLY PLAYING: None (session start — choose an ideal opening score with decision: \"transition\").";
 
   const userPrompt = [
     `Book: "${bookTitle || "Untitled"}"${body.authors?.length ? ` by ${body.authors.slice(0, 3).join(", ")}` : ""}`,
@@ -346,14 +435,16 @@ export async function POST(req: NextRequest) {
     chapterTitle ? `Current chapter/section: ${chapterTitle}` : null,
     positionHint,
     biasInstruction,
+    currentPlaybackBlock,
+    continuityBlock,
     recentPresets.length
-      ? `DO NOT REPEAT (recentPresets): ${recentPresets.join(", ")}`
+      ? `Avoid repeating if transitioning (recentPresets): ${recentPresets.join(", ")}`
       : null,
-    recentCategories.length
-      ? `Recently used categories (try a fresh contrast!): ${recentCategories.join(" -> ")}`
-      : null,
-    previousMood ? `Previous scene mood: ${previousMood}` : null,
-    forceRefresh ? "Listener tapped RE-SCORE: pick a noticeably fresh, creative alternative fitting this passage!" : null,
+    forceRefresh
+      ? "LISTENER TAPPED RE-SCORE: You MUST set decision=\"transition\" and pick a noticeably fresh, coherent alternative (NOT currentPreset)!"
+      : currentPreset
+        ? "Remember: If currentPreset still genuinely fits this passage and mood, choose decision=\"stay\" (let the score breathe!). Only choose decision=\"transition\" if the chapter or emotional scene truly shifted."
+        : null,
     excerpt ? `Passage excerpt right now:\n"""\n${excerpt}\n"""` : null,
   ]
     .filter(Boolean)
@@ -363,14 +454,15 @@ export async function POST(req: NextRequest) {
     const raw = await complete({
       system: DIRECTOR_SYSTEM,
       user: userPrompt,
-      maxTokens: 240,
+      maxTokens: 280,
       tier: "fast",
       jsonMode: true,
-      temperature: 0.85,
+      temperature: forceRefresh ? 0.85 : 0.62,
       feature: "sound-director",
     });
     const cleaned = raw.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
     const parsed = JSON.parse(cleaned) as {
+      decision?: string;
       scene_analysis?: string;
       tone?: string;
       energy?: string;
@@ -379,23 +471,35 @@ export async function POST(req: NextRequest) {
       reason?: string;
     };
 
+    const rawDecision = String(parsed.decision ?? "").trim().toLowerCase();
+    let decision: "stay" | "transition" =
+      !forceRefresh && currentPreset && rawDecision === "stay" ? "stay" : "transition";
+
     let preset = String(parsed.preset ?? "").trim();
     const tone = String(parsed.tone ?? "momentum").trim().toLowerCase();
-    if (!VALID_SOUNDSCAPES.has(preset)) {
-      throw new Error(`Invalid preset returned: ${preset}`);
-    }
 
-    // Hard server-side anti-clustering guard: if the LLM still repeated a recent track, rotate cleanly within the same emotional tone family!
-    const cooldownSet = new Set(recentPresets.slice(0, 5));
-    if (cooldownSet.has(preset)) {
-      const pool = TONE_FAMILIES[tone] ?? TONE_FAMILIES.momentum;
-      const hash = Math.abs(
-        Array.from(`${bookTitle}|${chapterTitle}|${page}|${Date.now()}`).reduce(
-          (a, c) => (a * 31 + c.charCodeAt(0)) | 0,
-          17,
-        ),
-      );
-      preset = pickNonRepeating(pool, cooldownSet, recentCategories[0] ?? null, hash, vibeBias);
+    if (decision === "stay" && currentPreset) {
+      preset = currentPreset;
+    } else {
+      if (!VALID_SOUNDSCAPES.has(preset)) {
+        throw new Error(`Invalid preset returned: ${preset}`);
+      }
+      if (!forceRefresh && currentPreset && preset === currentPreset) {
+        decision = "stay";
+      } else {
+        // Only apply anti-clustering rotation when actually transitioning to a new cue!
+        const cooldownSet = new Set(recentPresets.slice(0, 4));
+        if (cooldownSet.has(preset)) {
+          const pool = TONE_FAMILIES[tone] ?? TONE_FAMILIES.momentum;
+          const hash = Math.abs(
+            Array.from(`${bookTitle}|${chapterTitle}|${page}|${Date.now()}`).reduce(
+              (a, c) => (a * 31 + c.charCodeAt(0)) | 0,
+              17,
+            ),
+          );
+          preset = pickNonRepeating(pool, cooldownSet, recentCategories[0] ?? null, hash, vibeBias);
+        }
+      }
     }
 
     const energy: EnergyLevel =
@@ -404,12 +508,13 @@ export async function POST(req: NextRequest) {
         : "lively";
     const entry: CachedDirection = {
       at: Date.now(),
+      decision,
       preset,
       category: PRESET_CATEGORY[preset] ?? "cinema",
       mood: String(parsed.mood ?? "Dynamic Scene").trim().slice(0, 40) || "Dynamic Scene",
       energy,
-      reason: String(parsed.reason ?? "Matched to current reading scene").trim().slice(0, 95),
-      sceneAnalysis: String(parsed.scene_analysis ?? "").trim().slice(0, 180),
+      reason: String(parsed.reason ?? (decision === "stay" ? "Holding score for scene continuity" : "Matched to current reading scene")).trim().slice(0, 110),
+      sceneAnalysis: String(parsed.scene_analysis ?? "").trim().slice(0, 200),
     };
     if (SCORE_CACHE.size >= CACHE_MAX) {
       const oldest = SCORE_CACHE.keys().next().value;
@@ -418,6 +523,7 @@ export async function POST(req: NextRequest) {
     SCORE_CACHE.set(cacheKey, entry);
     return NextResponse.json({
       ok: true,
+      decision: entry.decision,
       preset: entry.preset,
       category: entry.category,
       mood: entry.mood,
@@ -428,9 +534,22 @@ export async function POST(req: NextRequest) {
     });
   } catch (err) {
     console.warn("[sound-director] falling back to local scene matcher:", err);
-    const fb = localFallback(bookTitle, chapterTitle, excerpt, recentPresets, recentCategories, vibeBias, page);
+    const fb = localFallback(
+      bookTitle,
+      chapterTitle,
+      excerpt,
+      recentPresets,
+      recentCategories,
+      vibeBias,
+      page,
+      currentPreset,
+      chapterChanged,
+      playedSeconds,
+      forceRefresh,
+    );
     return NextResponse.json({
       ok: true,
+      decision: fb.decision,
       preset: fb.preset,
       category: fb.category,
       mood: fb.mood,

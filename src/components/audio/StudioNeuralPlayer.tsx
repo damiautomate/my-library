@@ -40,6 +40,8 @@ export interface StudioNeuralHandle {
   stepSentence: (dir: 1 | -1) => void;
   nudgeSeconds: (delta: number) => void;
   playFromPage: (page: number, snippet?: string) => Promise<void>;
+  seekToSentence: (page: number, sentenceIndex: number) => Promise<void>;
+  getPageSentences: (page: number) => Promise<Array<{ index: number; text: string }>>;
   setVoice: (voiceId: string) => void;
   setSpeed: (speed: number) => void;
   setFollowSpeech: (v: boolean) => void;
@@ -1339,6 +1341,27 @@ export function StudioNeuralPlayer({
         pausedTimeSecRef.current = 0;
         loadedClipKeyRef.current = null;
         await playCursor(page, bestIdx);
+      },
+      async seekToSentence(page: number, sentenceIndex: number) {
+        unlockAudio();
+        const m = await ensureModel();
+        if (!m) return;
+        const sents = await m.getPageSentences(page);
+        if (!sents.length) return;
+        const idx = Math.max(0, Math.min(sents.length - 1, sentenceIndex));
+        pausedTimeSecRef.current = 0;
+        loadedClipKeyRef.current = null;
+        await playCursor(page, idx);
+      },
+      async getPageSentences(page: number) {
+        const m = await ensureModel();
+        if (!m) return [];
+        try {
+          const sents = await m.getPageSentences(page);
+          return sents.map((s, idx) => ({ index: idx, text: s.text }));
+        } catch {
+          return [];
+        }
       },
       setVoice(newVoice: string) {
         const normalized = normalizeStudioVoice(newVoice).id;

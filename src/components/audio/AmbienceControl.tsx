@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Music2, RefreshCw, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
+import { Music2, Pin, PinOff, RefreshCw, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
 import {
   AMBIENCE_CATEGORIES,
   AMBIENCE_DIRECTOR_EVENT,
@@ -38,9 +38,46 @@ const PRESET_CAT_BY_ID = new Map<string, string>(
 import type { Book } from "@/lib/types";
 import type { PdfJsDocLike } from "@/lib/studio-pdf-model";
 
-const AMBIENCE_RESCORE_EVENT = "ml:studio-ambience-rescore";
+export const AMBIENCE_RESCORE_EVENT = "ml:studio-ambience-rescore";
 const VALID_ID_SET = new Set<string>(CONCRETE_SOUNDSCAPE_IDS);
 const AI_SCORE_MEM_CACHE = new Map<string, DirectedSoundScore>();
+
+interface ContinuityLogItem {
+  chapter: string;
+  page: number;
+  preset: string;
+  category: string;
+  mood: string;
+  reason: string;
+}
+
+export function triggerAmbienceRescore(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(AMBIENCE_RESCORE_EVENT));
+}
+
+export function toggleAmbiencePin(activeId?: ConcreteSoundscapeId | null): AmbienceSettings {
+  const cur = loadAmbienceSettings();
+  if (cur.pinned) {
+    const next: AmbienceSettings = { ...cur, pinned: false, pinnedPreset: null };
+    saveAmbienceSettings(next);
+    return next;
+  }
+  const target: ConcreteSoundscapeId =
+    activeId && VALID_ID_SET.has(activeId)
+      ? activeId
+      : cur.preset !== "off" && cur.preset !== "auto" && cur.preset !== "custom"
+        ? cur.preset
+        : "grand_keys";
+  const next: AmbienceSettings = {
+    ...cur,
+    preset: cur.preset === "off" ? "auto" : cur.preset,
+    pinned: true,
+    pinnedPreset: target,
+  };
+  saveAmbienceSettings(next);
+  return next;
+}
 
 function getBookCtx(book: Book | null) {
   return book
@@ -115,40 +152,66 @@ export function AmbienceEngineHost({
     [book?.id],
   );
   const [directed, setDirected] = useState<DirectedSoundScore>(initialLocal);
-  const lastSwitchAtRef = useRef<number>(0);
-  const lastChapRef = useRef<string>("");
+  const lastSwitchAtRef = useRef<number>(Date.now());
+  const lastSwitchPageRef = useRef<number>(activePage);
+  const lastChapRef = useRef<string>(chapterTitle || "");
+  const trackStartChapRef = useRef<string>(chapterTitle || "");
   const lastBiasRef = useRef<AmbienceVibeBias>(settings.vibeBias ?? "balanced");
   const lastPresetRef = useRef<ConcreteSoundscapeId | null>(null);
   const lastMoodRef = useRef<string>("");
   const recentPresetsRef = useRef<string[]>([]);
   const recentCategoriesRef = useRef<string[]>([]);
+  const continuityLogRef = useRef<ContinuityLogItem[]>([]);
   const abortRef = useRef<AbortController | null>(null);
 
   const vibeBias: AmbienceVibeBias = settings.vibeBias ?? "balanced";
-  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 2)}|${vibeBias}`;
+  const isPinned = Boolean(settings.pinned && settings.pinnedPreset);
+  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 4)}|${vibeBias}`;
 
   const applyScore = useCallback((next: DirectedSoundScore, force = false) => {
     const chapChanged = (chapterTitle || "") !== lastChapRef.current;
     const biasChanged = vibeBias !== lastBiasRef.current;
     const elapsed = Date.now() - lastSwitchAtRef.current;
-    if (!force && !chapChanged && !biasChanged && lastPresetRef.current && next.id !== lastPresetRef.current && elapsed < 35000 && next.source === "local") {
+    if (
+      !force &&
+      !chapChanged &&
+      !biasChanged &&
+      lastPresetRef.current &&
+      next.id !== lastPresetRef.current &&
+      elapsed < 90000 &&
+      next.source === "local"
+    ) {
       return;
     }
+    const prevId = lastPresetRef.current;
     lastChapRef.current = chapterTitle || "";
     lastBiasRef.current = vibeBias;
     lastMoodRef.current = next.mood || "";
-    if (next.id !== lastPresetRef.current) {
+    if (next.id !== prevId) {
       lastPresetRef.current = next.id;
       lastSwitchAtRef.current = Date.now();
+      lastSwitchPageRef.current = activePage;
+      trackStartChapRef.current = chapterTitle || "";
       recentPresetsRef.current = [next.id, ...recentPresetsRef.current.filter((x) => x !== next.id)].slice(0, 6);
       const cat = next.category || PRESET_CAT_BY_ID.get(next.id) || "";
       if (cat) {
         recentCategoriesRef.current = [cat, ...recentCategoriesRef.current.filter((x) => x !== cat)].slice(0, 3);
       }
+      continuityLogRef.current = [
+        ...continuityLogRef.current,
+        {
+          chapter: chapterTitle || "",
+          page: activePage,
+          preset: next.id,
+          category: cat,
+          mood: next.mood || "",
+          reason: next.reason || "",
+        },
+      ].slice(-6);
     }
     setDirected(next);
     broadcastDirectedScore(next);
-  }, [chapterTitle, vibeBias]);
+  }, [activePage, chapterTitle, vibeBias]);
 
   // Listen to settings/audition/manual-rescore updates from any AmbienceControl instance
   useEffect(() => {
@@ -185,56 +248,41 @@ export function AmbienceEngineHost({
     };
   }, []);
 
-  // Live AI Dynamic Score Director: runs automatically whenever Auto mode is active and chapter/scene changes
+  // Live AI Dynamic Score Director: evaluates at chapter turns & periodic checkpoints with full continuity memory
   useEffect(() => {
-    if (settings.preset !== "auto" || !book) return;
+    if (settings.preset !== "auto" || !book || isPinned) return;
     const isForced = rescoreTick > 0;
-    const localPick = matchSoundscapeForScene({
-      ...getBookCtx(book),
-      chapterTitle,
-      excerpt: sentenceText,
-      page: activePage,
-      previousPreset: lastPresetRef.current,
-      recentPresets: recentPresetsRef.current,
-      recentCategories: recentCategoriesRef.current,
-      vibeBias,
-    });
+    const chapChanged = Boolean(lastChapRef.current) && (chapterTitle || "") !== lastChapRef.current;
+    const playedSeconds = lastPresetRef.current
+      ? Math.max(0, Math.round((Date.now() - lastSwitchAtRef.current) / 1000))
+      : 0;
+    const pagesHeld = lastPresetRef.current
+      ? Math.max(0, Math.abs(activePage - lastSwitchPageRef.current))
+      : 0;
 
+    // Only use an instant local pick if nothing is playing yet (session start) — NEVER prematurely switch tracks while waiting for AI!
+    if (!lastPresetRef.current) {
+      const localPick = matchSoundscapeForScene({
+        ...getBookCtx(book),
+        chapterTitle,
+        excerpt: sentenceText,
+        page: activePage,
+        previousPreset: lastPresetRef.current,
+        recentPresets: recentPresetsRef.current,
+        recentCategories: recentCategoriesRef.current,
+        vibeBias,
+      });
+      applyScore(localPick, true);
+    }
+
+    const memKey = `${sceneKey}|${lastPresetRef.current || "init"}|${chapChanged ? "ch" : "same"}`;
     if (!isForced) {
-      const memHit = AI_SCORE_MEM_CACHE.get(sceneKey);
-      if (memHit && !recentPresetsRef.current.slice(0, 3).includes(memHit.id)) {
+      const memHit = AI_SCORE_MEM_CACHE.get(memKey);
+      if (memHit) {
         applyScore(memHit, true);
         return;
       }
-      try {
-        const stored = window.localStorage.getItem(`ml.aiScore.${sceneKey}`);
-        if (stored) {
-          const parsed = JSON.parse(stored) as DirectedSoundScore & { at?: number };
-          if (
-            parsed?.id &&
-            VALID_ID_SET.has(parsed.id) &&
-            !recentPresetsRef.current.slice(0, 3).includes(parsed.id) &&
-            Date.now() - (parsed.at ?? 0) < 24 * 3600 * 1000
-          ) {
-            const hydrated: DirectedSoundScore = {
-              id: parsed.id,
-              category: parsed.category || PRESET_CAT_BY_ID.get(parsed.id),
-              mood: parsed.mood || "Dynamic Scene",
-              reason: parsed.reason || "Matched to this chapter",
-              sceneAnalysis: parsed.sceneAnalysis,
-              energy: parsed.energy || "lively",
-              source: parsed.source || "ai",
-            };
-            AI_SCORE_MEM_CACHE.set(sceneKey, hydrated);
-            applyScore(hydrated, true);
-            return;
-          }
-        }
-      } catch {}
     }
-
-    // Immediate local score so there is zero silence while AI composes the scene choice
-    applyScore(localPick, isForced);
 
     abortRef.current?.abort();
     const ac = new AbortController();
@@ -281,6 +329,12 @@ export function AmbienceEngineHost({
             page: activePage,
             totalPages,
             excerpt,
+            currentPreset: lastPresetRef.current,
+            currentChapter: trackStartChapRef.current,
+            playedSeconds,
+            pagesHeld,
+            chapterChanged: chapChanged,
+            continuityLog: continuityLogRef.current,
             previousPreset: lastPresetRef.current,
             recentPresets: recentPresetsRef.current,
             recentCategories: recentCategoriesRef.current,
@@ -292,6 +346,7 @@ export function AmbienceEngineHost({
         if (!resp.ok || ac.signal.aborted) return;
         const data = (await resp.json()) as {
           ok?: boolean;
+          decision?: "stay" | "transition";
           preset?: string;
           category?: string;
           mood?: string;
@@ -303,6 +358,7 @@ export function AmbienceEngineHost({
         if (data?.ok && data.preset && VALID_ID_SET.has(data.preset)) {
           const picked: DirectedSoundScore = {
             id: data.preset as ConcreteSoundscapeId,
+            decision: data.decision ?? (data.preset === lastPresetRef.current ? "stay" : "transition"),
             category: data.category || PRESET_CAT_BY_ID.get(data.preset),
             mood: data.mood || "Dynamic Scene",
             reason: data.reason || "Matched to this passage",
@@ -310,24 +366,18 @@ export function AmbienceEngineHost({
             energy: data.energy || "lively",
             source: data.source || "ai",
           };
-          AI_SCORE_MEM_CACHE.set(sceneKey, picked);
-          try {
-            window.localStorage.setItem(
-              `ml.aiScore.${sceneKey}`,
-              JSON.stringify({ ...picked, at: Date.now() }),
-            );
-          } catch {}
+          AI_SCORE_MEM_CACHE.set(memKey, picked);
           applyScore(picked, true);
         }
       })().catch(() => {});
-    }, isForced ? 50 : 650);
+    }, isForced ? 50 : 750);
 
     return () => {
       window.clearTimeout(timer);
       ac.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.preset, book?.id, sceneKey, rescoreTick]);
+  }, [settings.preset, isPinned, book?.id, sceneKey, rescoreTick]);
 
   // Synchronize Web Audio engine smoothly
   useEffect(() => {
@@ -356,10 +406,14 @@ export function AmbienceEngineHost({
     }
 
     const resolvedMode =
-      settings.preset === "auto" ? directed.id : settings.preset;
+      settings.preset === "auto"
+        ? (settings.pinned && settings.pinnedPreset ? settings.pinnedPreset : directed.id)
+        : settings.preset;
     void engine.start(resolvedMode);
   }, [
     settings.preset,
+    settings.pinned,
+    settings.pinnedPreset,
     settings.volume,
     settings.syncWithVoice,
     voicePlaying,
@@ -456,7 +510,20 @@ export function AmbienceControl({
 
   const handleSelectPreset = (id: AmbiencePresetId) => {
     setUploadError(null);
-    updateSettings({ preset: id });
+    updateSettings({ preset: id, pinned: false, pinnedPreset: null });
+  };
+
+  const handleTogglePin = () => {
+    const activeId: ConcreteSoundscapeId =
+      settings.pinned && settings.pinnedPreset
+        ? settings.pinnedPreset
+        : settings.preset === "auto"
+          ? autoMatch.id
+          : settings.preset !== "off" && settings.preset !== "custom"
+            ? settings.preset
+            : autoMatch.id;
+    const next = toggleAmbiencePin(activeId);
+    setSettings(next);
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -492,11 +559,18 @@ export function AmbienceControl({
   };
 
   const isActive = settings.preset !== "off";
+  const isPinned = Boolean(settings.pinned && settings.pinnedPreset);
+  const pinnedMeta = useMemo(
+    () => (settings.pinnedPreset ? AMBIENCE_PRESETS.find((p) => p.id === settings.pinnedPreset) : null) ?? autoMeta,
+    [settings.pinnedPreset, autoMeta],
+  );
   const activeMeta =
     settings.preset === "custom"
       ? { short: "Custom", emoji: "🎵" }
       : settings.preset === "auto"
-        ? { short: autoMeta.short, emoji: "✨" }
+        ? isPinned
+          ? { short: `📌 ${pinnedMeta.short}`, emoji: "📌" }
+          : { short: autoMeta.short, emoji: "✨" }
         : (AMBIENCE_PRESETS.find((p) => p.id === settings.preset) ?? {
             short: "Ambience",
             emoji: "🎵",
@@ -557,16 +631,20 @@ export function AmbienceControl({
               <span
                 className={
                   "truncate rounded-full px-2 py-0.5 text-[10px] font-semibold " +
-                  (isActive
-                    ? "bg-oxblood-50 text-oxblood-700"
-                    : "bg-parchment-100 text-ink-500")
+                  (isPinned
+                    ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                    : isActive
+                      ? "bg-oxblood-50 text-oxblood-700"
+                      : "bg-parchment-100 text-ink-500")
                 }
               >
                 {!isActive
                   ? "Off"
-                  : settings.preset === "auto"
-                    ? `Auto · ${autoMeta.short}`
-                    : activeMeta.short}
+                  : isPinned
+                    ? `📌 Pinned · ${pinnedMeta.short}`
+                    : settings.preset === "auto"
+                      ? `Auto · ${autoMeta.short}`
+                      : activeMeta.short}
               </span>
             </div>
             <button
@@ -608,22 +686,45 @@ export function AmbienceControl({
                       }
                     >
                       {p.id === "auto"
-                        ? `${autoMeta.emoji} ${autoMeta.short} · ${autoMatch.source === "ai" ? "AI: " : ""}${autoMatch.mood} (${energyBadge(autoMatch.energy)})`
+                        ? isPinned
+                          ? `📌 Pinned on ${pinnedMeta.emoji} ${pinnedMeta.short} — AI paused`
+                          : `${autoMeta.emoji} ${autoMeta.short} · ${autoMatch.source === "ai" ? "AI: " : ""}${autoMatch.mood} (${energyBadge(autoMatch.energy)})`
                         : p.vibe}
                     </span>
                   </button>
                   {p.id === "auto" && selected && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        window.dispatchEvent(new CustomEvent(AMBIENCE_RESCORE_EVENT));
-                      }}
-                      title="Ask AI to pick a fresh soundscape for this scene"
-                      className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-white/15 text-white hover:bg-white/25"
-                    >
-                      <RefreshCw size={11} />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleTogglePin();
+                        }}
+                        title={isPinned ? "Release pin so AI resumes scoring" : "Pin this soundscape until you release it"}
+                        className={
+                          "inline-flex h-6 items-center gap-0.5 rounded-lg px-1.5 text-[10px] font-semibold transition-colors " +
+                          (isPinned
+                            ? "bg-amber-400 text-slate-950 hover:bg-amber-300"
+                            : "bg-white/15 text-white hover:bg-white/25")
+                        }
+                      >
+                        {isPinned ? <PinOff size={10} /> : <Pin size={10} />}
+                        <span>{isPinned ? "Release" : "Pin"}</span>
+                      </button>
+                      {!isPinned && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            window.dispatchEvent(new CustomEvent(AMBIENCE_RESCORE_EVENT));
+                          }}
+                          title="Ask AI to pick a fresh soundscape for this scene"
+                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-white/15 text-white hover:bg-white/25"
+                        >
+                          <RefreshCw size={11} />
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               );

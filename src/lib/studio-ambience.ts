@@ -189,6 +189,7 @@ export interface DirectedSoundScore {
   sceneAnalysis?: string;
   energy: "calm" | "lively" | "dramatic";
   source: "ai" | "local";
+  decision?: "stay" | "transition";
 }
 
 export const AMBIENCE_DIRECTOR_EVENT = "ml:studio-ambience-director";
@@ -204,6 +205,8 @@ export interface AmbienceSettings {
   volume: number; // 0..100
   syncWithVoice: boolean;
   vibeBias?: AmbienceVibeBias;
+  pinned?: boolean;
+  pinnedPreset?: ConcreteSoundscapeId | null;
 }
 
 const STORAGE_KEY = "ml.studio.ambience.v1";
@@ -228,12 +231,15 @@ function normalizePresetId(raw: unknown): AmbiencePresetId {
 
 export function loadAmbienceSettings(): AmbienceSettings {
   if (typeof window === "undefined") {
-    return { preset: "off", volume: 50, syncWithVoice: true, vibeBias: "balanced" };
+    return { preset: "off", volume: 50, syncWithVoice: true, vibeBias: "balanced", pinned: false, pinnedPreset: null };
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const p = JSON.parse(raw) as Partial<AmbienceSettings>;
+      const pinnedRaw = typeof p.pinnedPreset === "string" && CONCRETE_SOUNDSCAPE_IDS.includes(p.pinnedPreset as ConcreteSoundscapeId)
+        ? (p.pinnedPreset as ConcreteSoundscapeId)
+        : null;
       return {
         preset: normalizePresetId(p.preset),
         volume:
@@ -242,10 +248,12 @@ export function loadAmbienceSettings(): AmbienceSettings {
             : 50,
         syncWithVoice: p.syncWithVoice !== false,
         vibeBias: normalizeVibeBias(p.vibeBias),
+        pinned: Boolean(p.pinned && pinnedRaw),
+        pinnedPreset: pinnedRaw,
       };
     }
   } catch {}
-  return { preset: "off", volume: 50, syncWithVoice: true, vibeBias: "balanced" };
+  return { preset: "off", volume: 50, syncWithVoice: true, vibeBias: "balanced", pinned: false, pinnedPreset: null };
 }
 
 export function saveAmbienceSettings(next: AmbienceSettings): void {
@@ -680,6 +688,8 @@ function makePanner(ctx: AudioContext, val = 0): StereoPannerNode | GainNode {
 export class StudioAmbienceEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private analyser: AnalyserNode | null = null;
+  private analyserBins: Uint8Array<ArrayBuffer> | null = null;
   private duckGain: GainNode | null = null;
   private dryBus: GainNode | null = null;
   private wetBus: GainNode | null = null;
@@ -776,10 +786,17 @@ export class StudioAmbienceEngine {
       warmth.connect(comp);
       comp.connect(duck);
       duck.connect(master);
-      master.connect(ctx.destination);
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.82;
+      master.connect(analyser);
+      analyser.connect(ctx.destination);
 
       this.ctx = ctx;
       this.masterGain = master;
+      this.analyser = analyser;
+      this.analyserBins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
       this.duckGain = duck;
       this.dryBus = dry;
       this.wetBus = wet;
@@ -839,6 +856,33 @@ export class StudioAmbienceEngine {
     if (this.customAudio && this.isPlaying && this.activeMode === "custom") {
       this.rampCustomVolume(this.customTargetVolume(), 380);
     }
+  }
+
+  getAudioLevel(): number {
+    if (!this.isPlaying || !this.analyser || !this.analyserBins) return 0;
+    try {
+      this.analyser.getByteFrequencyData(this.analyserBins);
+      let sum = 0;
+      const n = Math.min(32, this.analyserBins.length);
+      for (let i = 0; i < n; i++) sum += this.analyserBins[i];
+      return Math.min(1, (sum / (n * 255)) * 2.2);
+    } catch {
+      return 0;
+    }
+  }
+
+  getFrequencyBars(count = 28): number[] {
+    const out = new Array<number>(count).fill(0);
+    if (!this.isPlaying || !this.analyser || !this.analyserBins) return out;
+    try {
+      this.analyser.getByteFrequencyData(this.analyserBins);
+      const len = Math.min(44, this.analyserBins.length);
+      for (let i = 0; i < count; i++) {
+        const idx = Math.min(len - 1, Math.floor((i / count) * len));
+        out[i] = Math.min(1, (this.analyserBins[idx] / 255) * 1.85);
+      }
+    } catch {}
+    return out;
   }
 
   private customTargetVolume(): number {

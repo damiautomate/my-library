@@ -45,6 +45,7 @@ import type {
   StudioNeuralHandle,
 } from "./StudioNeuralPlayer";
 import { AmbienceControl, AmbienceEngineHost } from "./AmbienceControl";
+import { ImmersiveListeningModal } from "./ImmersiveListeningModal";
 
 const VoiceReader = dynamic(
   () => import("@/components/readers/VoiceReader").then((m) => m.VoiceReader),
@@ -120,6 +121,8 @@ interface BookAudioValue {
   setUserDetachedFollow: (v: boolean) => void;
   dockMinimized: boolean;
   setDockMinimized: (v: boolean) => void;
+  immersiveOpen: boolean;
+  setImmersiveOpen: (v: boolean) => void;
   expanded: boolean;
   setExpanded: (v: boolean) => void;
   currentSeed: () => NoteSeed;
@@ -145,6 +148,8 @@ const inert: BookAudioValue = {
   setUserDetachedFollow: () => {},
   dockMinimized: false,
   setDockMinimized: () => {},
+  immersiveOpen: false,
+  setImmersiveOpen: () => {},
   expanded: false,
   setExpanded: () => {},
   currentSeed: () => ({ type: "reflection" }),
@@ -191,6 +196,7 @@ export function BookAudioProvider({
   const [externalPage, setExternalPageState] = useState<number | null>(null);
   const [userDetachedFollow, setUserDetachedFollow] = useState(false);
   const [dockMinimized, setDockMinimized] = useState(false);
+  const [immersiveOpen, setImmersiveOpen] = useState(false);
   const [showTeleprompter, setShowTeleprompter] = useState(true);
   const [sleepPopoverOpen, setSleepPopoverOpen] = useState(false);
   const [customSleepMin, setCustomSleepMin] = useState("");
@@ -490,6 +496,8 @@ export function BookAudioProvider({
       setUserDetachedFollow,
       dockMinimized,
       setDockMinimized,
+      immersiveOpen,
+      setImmersiveOpen,
       expanded: sleepPopoverOpen,
       setExpanded: setSleepPopoverOpen,
       currentSeed,
@@ -512,6 +520,7 @@ export function BookAudioProvider({
       registerLocateHandler,
       userDetachedFollow,
       dockMinimized,
+      immersiveOpen,
       sleepPopoverOpen,
       currentSeed,
     ],
@@ -537,6 +546,21 @@ export function BookAudioProvider({
 
   const canMount = Boolean(book && firebaseUser && resume && hasVoice);
   const chap = book ? chapterForPage(book.epub_chapter_map, page) : null;
+  const activeChapterTitle = (() => {
+    const p = studioState?.page ?? externalPage ?? page ?? 1;
+    if (book?.smart_outline?.length) {
+      let bestTitle = "";
+      let bestPg = -1;
+      for (const item of book.smart_outline) {
+        if (item.page <= p && item.page >= bestPg) {
+          bestPg = item.page;
+          bestTitle = item.title;
+        }
+      }
+      if (bestTitle) return bestTitle;
+    }
+    return chap?.title ?? "";
+  })();
   const showLocateSpeech =
     (playing || paused) &&
     activeEngine === "studio" &&
@@ -557,21 +581,7 @@ export function BookAudioProvider({
             voicePlaying={playing}
             activePage={studioState?.page ?? externalPage ?? page ?? 1}
             totalPages={book?.page_count ?? undefined}
-            chapterTitle={(() => {
-              const p = studioState?.page ?? externalPage ?? page ?? 1;
-              if (book?.smart_outline?.length) {
-                let bestTitle = "";
-                let bestPg = -1;
-                for (const item of book.smart_outline) {
-                  if (item.page <= p && item.page >= bestPg) {
-                    bestPg = item.page;
-                    bestTitle = item.title;
-                  }
-                }
-                if (bestTitle) return bestTitle;
-              }
-              return chap?.title ?? "";
-            })()}
+            chapterTitle={activeChapterTitle}
             sentenceText={studioState?.sentenceText ?? ""}
             sharedPdfDoc={sharedPdfDoc}
             idTokenGetter={idTokenGetter}
@@ -688,6 +698,15 @@ export function BookAudioProvider({
               </button>
             )}
             <AmbienceControl book={book} voicePlaying={playing} compact />
+            <button
+              type="button"
+              onClick={() => setImmersiveOpen(true)}
+              title="Immersive Listening Mode (L)"
+              aria-label="Immersive Listening Mode"
+              className="inline-flex h-7 items-center gap-1 rounded-full bg-indigo-500/15 px-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-500/25 dark:text-indigo-300"
+            >
+              <Headphones size={12} />
+            </button>
             <button
               type="button"
               onClick={() => setDockMinimized(false)}
@@ -1017,6 +1036,17 @@ export function BookAudioProvider({
                       Follow
                     </button>
 
+                    {/* Immersive Audio-First Listening Mode */}
+                    <button
+                      type="button"
+                      onClick={() => setImmersiveOpen(true)}
+                      title="Immersive Listening Mode — Audio-reactive visuals & synced captions (L)"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2 text-xs font-semibold text-indigo-700 transition-colors hover:bg-indigo-500/20 dark:text-indigo-300"
+                    >
+                      <Headphones size={12} />
+                      <span className="hidden sm:inline">Listen</span>
+                    </button>
+
                     {/* Background Music & Soundscapes */}
                     <AmbienceControl book={book} voicePlaying={playing} />
 
@@ -1254,6 +1284,27 @@ export function BookAudioProvider({
               </div>
             </div>
           </footer>
+        )}
+
+        {/* Full-Viewport 5-Style Immersive Listening Mode */}
+        {canMount && (
+          <ImmersiveListeningModal
+            open={immersiveOpen}
+            onClose={() => setImmersiveOpen(false)}
+            book={book}
+            userId={firebaseUser?.uid ?? null}
+            chapterTitle={activeChapterTitle}
+            studioState={studioState}
+            studioHandle={studioRef.current}
+            playing={playing}
+            onTogglePlay={toggle}
+            onStepSentence={stepParagraph}
+            onOpenSleep={() => {
+              setImmersiveOpen(false);
+              setDockMinimized(false);
+              setSleepPopoverOpen(true);
+            }}
+          />
         )}
 
         {/* Compact Floating Mini-Player on /book/[id] & /book/[id]/notes ONLY while actively playing */}

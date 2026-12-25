@@ -15,6 +15,7 @@ import {
   FileText,
   Headphones,
   Loader2,
+  Maximize2,
   NotebookPen,
   Palette,
   Pause,
@@ -224,7 +225,42 @@ function ReadContent() {
     };
   }, [splitOpen, splitBookId, book, proxyUrls.pdf]);
 
-  // Ctrl+\ toggles Split View, Z toggles Zen Focus Mode
+  // Toggle True Full-Screen Pure Book Mode (hides all chrome + enters native Fullscreen without stopping sound)
+  const setFullBookMode = useCallback(
+    (next: boolean) => {
+      setZenMode(next);
+      audio.setDockMinimized(next);
+      if (next) {
+        setSplitOpen(false);
+        try {
+          if (!document.fullscreenElement) {
+            void document.documentElement.requestFullscreen?.().catch(() => {});
+          }
+        } catch {}
+      } else {
+        try {
+          if (document.fullscreenElement) {
+            void document.exitFullscreen?.().catch(() => {});
+          }
+        } catch {}
+      }
+    },
+    [audio],
+  );
+
+  // Keep Zen Full-Book cleanly synced when user presses Esc to exit native Fullscreen
+  useEffect(() => {
+    const onFs = () => {
+      if (!document.fullscreenElement && zenMode) {
+        setZenMode(false);
+        audio.setDockMinimized(false);
+      }
+    };
+    document.addEventListener("fullscreenchange", onFs);
+    return () => document.removeEventListener("fullscreenchange", onFs);
+  }, [zenMode, audio]);
+
+  // Ctrl+\ toggles Split View, Z / Shift+F toggles Full-Screen Pure Book Mode, L toggles Immersive Listening Mode
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (
@@ -237,18 +273,20 @@ function ReadContent() {
       if ((e.ctrlKey || e.metaKey) && e.key === "\\") {
         e.preventDefault();
         setSplitOpen((v) => !v);
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "z") {
+      } else if (
+        (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "z") ||
+        (e.shiftKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "f")
+      ) {
         e.preventDefault();
-        setZenMode((prev) => {
-          const next = !prev;
-          audio.setDockMinimized(next);
-          return next;
-        });
+        setFullBookMode(!zenMode);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        audio.setImmersiveOpen(!audio.immersiveOpen);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [audio]);
+  }, [audio, zenMode, setFullBookMode]);
 
   useEffect(() => {
     if (!bookId) return;
@@ -407,20 +445,30 @@ function ReadContent() {
         (audio.dockMinimized ? "pb-12" : "pb-28")
       }
     >
-      {/* Floating Exit-Focus Pill when Zen Mode hides all top chrome */}
+      {/* Floating Exit-Full-Book Pill when Full-Screen Pure Book Mode hides all chrome */}
       {zenMode && (
-        <button
-          type="button"
-          onClick={() => {
-            setZenMode(false);
-            audio.setDockMinimized(false);
-          }}
-          className="fixed right-4 top-3 z-40 inline-flex items-center gap-1.5 rounded-full border ml-hairline bg-surface/90 px-3 py-1.5 text-xs font-semibold text-ink-800 shadow-paper-lg backdrop-blur-md hover:bg-surface"
-          title="Exit Focus Mode (Z)"
-        >
-          <Eye size={13} className="text-oxblood-600" />
-          Show Controls
-        </button>
+        <div className="fixed right-4 top-3 z-40 flex items-center gap-1.5 rounded-full border ml-hairline bg-surface/90 p-1 shadow-paper-lg backdrop-blur-md">
+          {hasVoice && (
+            <button
+              type="button"
+              onClick={() => audio.setImmersiveOpen(true)}
+              className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2.5 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-500/25 dark:text-indigo-300"
+              title="Switch to Immersive Listening Mode (L)"
+            >
+              <Headphones size={12} />
+              Listen
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setFullBookMode(false)}
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold text-ink-800 hover:bg-parchment-100"
+            title="Exit Full-Screen Book Mode (Esc / Z)"
+          >
+            <Eye size={13} className="text-oxblood-600" />
+            Exit Full
+          </button>
+        </div>
       )}
 
       {/* ONE Sleek Persistent Top Workspace Bar (48px — hidden in Zen Mode) */}
@@ -590,17 +638,26 @@ function ReadContent() {
             <span>Aa</span>
           </button>
 
+          {hasVoice && (
+            <button
+              type="button"
+              onClick={() => audio.setImmersiveOpen(true)}
+              className="inline-flex h-8 items-center gap-1 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-2.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-500/20 dark:text-indigo-300"
+              title="Immersive Listening Mode — Audio-reactive visuals & synced captions (L)"
+            >
+              <Headphones size={13} />
+              <span className="hidden lg:inline">Listen</span>
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => {
-              setZenMode(true);
-              audio.setDockMinimized(true);
-            }}
+            onClick={() => setFullBookMode(true)}
             className="inline-flex h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-700 hover:bg-parchment-100"
-            title="Focus / Hide Bars for full reading space (Z)"
+            title="Full-Screen Book Mode — Pure book on screen (Z / Shift+F)"
           >
-            <EyeOff size={13} />
-            <span className="hidden xl:inline">Focus</span>
+            <Maximize2 size={13} />
+            <span className="hidden xl:inline">Full Book</span>
           </button>
 
           <Link
