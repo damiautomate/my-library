@@ -54,7 +54,10 @@ import {
   CULTURAL_CONTEXTS,
   LANGUAGES,
   ROOMS,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_SUBCATEGORIES,
 } from "@/lib/taxonomy";
+import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
 import type {
   Book,
   Highlight,
@@ -404,6 +407,51 @@ function BookDetailContent() {
               </Tag>
             ))}
           </ClassRow>
+          {(() => {
+            const sp = resolveBookSpiritualClassification(book);
+            if (!sp.isSpiritualBook || sp.pillars.length === 0) return null;
+            return (
+              <>
+                <ClassRow label="Spiritual Pillar (7-Pillar Framework)">
+                  {sp.pillars.map((pKey) => {
+                    const p = SPIRITUAL_PILLARS[pKey];
+                    return (
+                      <Link
+                        key={pKey}
+                        href={`/library/browse?pillar=${pKey}`}
+                        className="inline-flex"
+                      >
+                        <Tag tone="gold">
+                          P{p.order} · {p.label}
+                        </Tag>
+                      </Link>
+                    );
+                  })}
+                  {sp.isCrossover && (
+                    <Tag tone="neutral">Christian Crossover</Tag>
+                  )}
+                </ClassRow>
+                {sp.subcategories.length > 0 && (
+                  <ClassRow label="Spiritual Sub-shelf">
+                    {sp.subcategories.map((sKey) => {
+                      const sub = SPIRITUAL_SUBCATEGORIES[sKey];
+                      return (
+                        <Link
+                          key={sKey}
+                          href={`/library/browse?pillar=${sub.pillar}&sub=${sKey}`}
+                          className="inline-flex"
+                        >
+                          <Tag>
+                            {sub.code} · {sub.label}
+                          </Tag>
+                        </Link>
+                      );
+                    })}
+                  </ClassRow>
+                )}
+              </>
+            );
+          })()}
           <ClassRow label="Life Domains">
             {book.life_domains?.map((d) => (
               <Tag key={d}>{LIFE_DOMAINS[d] ?? d}</Tag>

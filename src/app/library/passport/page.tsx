@@ -13,6 +13,7 @@ import { listBooks } from "@/lib/books";
 import { watchUserProgress } from "@/lib/progress";
 import { buildCalendar, computeStats, localYmd } from "@/lib/passport";
 import { computeRoomBalance, DEFAULT_LIFE_PROFILE } from "@/lib/planning";
+import { computeSpiritualBalance } from "@/lib/spiritual-framework";
 import type {
   Book,
   ReadingProgressDoc,
@@ -91,6 +92,18 @@ function PassportContent() {
   );
   const exploredRoomsCount = roomBalance.filter((r) => !r.isNeglected).length;
   const unexploredRooms = roomBalance.filter((r) => r.isNeglected);
+
+  const spiritualBalance = useMemo(
+    () =>
+      computeSpiritualBalance(
+        Array.from(books.values()),
+        progressDocs,
+        liveUser?.life_profile?.active_spiritual_pillar_index ??
+          userDoc?.life_profile?.active_spiritual_pillar_index ??
+          0,
+      ),
+    [books, progressDocs, liveUser, userDoc],
+  );
 
   const displayName = (() => {
     const raw = userDoc?.display_name ?? firebaseUser?.email ?? "";
@@ -199,10 +212,16 @@ function PassportContent() {
                 </div>
                 <div className="flex flex-wrap gap-2">
                   <Link
-                    href="/library/plan"
+                    href="/library/plan?tab=balance"
                     className="rounded-xl bg-oxblood-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-oxblood-700"
                   >
                     View Life-Balance Radar →
+                  </Link>
+                  <Link
+                    href="/library/plan?tab=balance&focus=spiritual"
+                    className="rounded-xl border border-amber-500/35 bg-gold-50 px-3.5 py-2 text-xs font-semibold text-amber-700 hover:opacity-90 dark:text-amber-300"
+                  >
+                    Spiritual Pillars ({spiritualBalance.activePillarsCount}/7) →
                   </Link>
                   <Link
                     href="/library/coach"

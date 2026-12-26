@@ -15,13 +15,18 @@ import {
   READER_LEVEL_KEYS,
   READING_MODE_KEYS,
   ROOM_KEYS,
+  SPIRITUAL_PILLAR_KEYS,
+  SPIRITUAL_SUBCATEGORY_KEYS,
   type CulturalContext,
   type LifeDomain,
   type LifeStage,
   type ReaderLevel,
   type ReadingMode,
   type Room,
+  type SpiritualPillar,
+  type SpiritualSubcategory,
 } from "@/lib/taxonomy";
+import { matchFrameworkCatalog } from "@/lib/spiritual-framework";
 
 function filterKeys<T extends string>(
   values: string[] | undefined,
@@ -186,8 +191,38 @@ export async function handleDesktopUpload(
       CULTURAL_CONTEXT_KEYS,
     );
     const level = pickOne<ReaderLevel>(ai.reader_level, READER_LEVEL_KEYS);
+    const aiSpiritualPillars = filterKeys<SpiritualPillar>(
+      ai.spiritual_pillars,
+      SPIRITUAL_PILLAR_KEYS,
+    );
+    const aiSpiritualSubs = filterKeys<SpiritualSubcategory>(
+      ai.spiritual_subcategories,
+      SPIRITUAL_SUBCATEGORY_KEYS,
+    );
 
     bookFields.title = ai.title ?? isbnResult?.title ?? rawTitle;
+    const matchedFramework = matchFrameworkCatalog(
+      String(bookFields.title),
+      ai.authors?.length ? ai.authors : isbnResult?.authors,
+    );
+    const finalSpiritualPillars =
+      aiSpiritualPillars.length > 0
+        ? aiSpiritualPillars
+        : matchedFramework
+          ? [matchedFramework.pillar]
+          : [];
+    const finalSpiritualSubs =
+      aiSpiritualSubs.length > 0
+        ? aiSpiritualSubs
+        : matchedFramework
+          ? [matchedFramework.subcategory]
+          : [];
+    if (finalSpiritualPillars.length > 0) {
+      bookFields.spiritual_pillars = finalSpiritualPillars;
+    }
+    if (finalSpiritualSubs.length > 0) {
+      bookFields.spiritual_subcategories = finalSpiritualSubs;
+    }
     if (ai.subtitle ?? isbnResult?.subtitle) {
       bookFields.subtitle = ai.subtitle ?? isbnResult?.subtitle;
     }

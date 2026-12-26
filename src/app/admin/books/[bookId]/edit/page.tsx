@@ -49,7 +49,7 @@ function EditBookContent() {
     setError(null);
     setSaving(true);
     try {
-      await updateBook(bookId, { ...toBookDoc(value), status });
+      await updateBook(bookId, { ...toBookDoc(value, book), status });
       router.push(`/book/${bookId}`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Update failed");

@@ -10,6 +10,7 @@ import {
   CalendarPlus,
   Check,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Compass,
   Download,
@@ -28,6 +29,7 @@ import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
 import { LifeBalanceRadar } from "@/components/planning/LifeBalanceRadar";
+import { SpiritualBalanceView } from "@/components/planning/SpiritualBalanceView";
 import { Button } from "@/components/ui/Button";
 import { SearchableBookPicker } from "@/components/ui/SearchableBookPicker";
 import { StudioDialog } from "@/components/ui/StudioDialog";
@@ -58,10 +60,20 @@ import {
   whatsappDeepLink,
 } from "@/lib/planning";
 import {
+  addWishlistItem,
+  watchUserWishlist,
+} from "@/lib/prescriptions";
+import {
+  computeSpiritualBalance,
+  type OutsideGapFiller,
+} from "@/lib/spiritual-framework";
+import {
   CULTURAL_CONTEXTS,
   LIFE_STAGES,
   ROOMS,
   ROOM_KEYS,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_PILLAR_KEYS,
   roomLabel,
   stageLabel,
   type CulturalContext,
@@ -70,6 +82,7 @@ import {
 } from "@/lib/taxonomy";
 import type {
   Book,
+  BookWishlistItem,
   LifeProfile,
   ReadingProgressDoc,
   ReadingSprint,
@@ -112,8 +125,24 @@ function ReadingPlanWorkspace() {
   const { firebaseUser, userDoc } = useAuth();
   const searchParams = useSearchParams();
   const preselectBookId = searchParams.get("bookId") ?? "";
+  const urlTab = searchParams.get("tab");
+  const urlFocus = searchParams.get("focus");
 
-  const [tab, setTab] = useState<PlanTab>("timetable");
+  const [tab, setTab] = useState<PlanTab>(() =>
+    urlTab === "balance" || urlTab === "sprints" || urlTab === "profile"
+      ? urlTab
+      : urlFocus === "spiritual"
+        ? "balance"
+        : "timetable",
+  );
+  const [balanceFocus, setBalanceFocus] = useState<"all" | "spiritual">(() =>
+    urlFocus === "spiritual" ? "spiritual" : "all",
+  );
+  const [localSpiritualIdx, setLocalSpiritualIdx] = useState<number | null>(
+    null,
+  );
+  const [wishlist, setWishlist] = useState<BookWishlistItem[]>([]);
+  const [wishlistBusyId, setWishlistBusyId] = useState<string | null>(null);
   const [books, setBooks] = useState<Book[]>([]);
   const [progressDocs, setProgressDocs] = useState<ReadingProgressDoc[]>([]);
   const [slots, setSlots] = useState<TimetableSlot[]>([]);
@@ -176,12 +205,41 @@ function ReadingPlanWorkspace() {
       watchUserProgress(firebaseUser.uid, setProgressDocs),
       watchTimetableSlots(firebaseUser.uid, setSlots),
       watchReadingSprints(firebaseUser.uid, setSprints),
+      watchUserWishlist(firebaseUser.uid, setWishlist),
       onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
         if (snap.exists()) setLiveUser(snap.data() as UserDoc);
       }),
     ];
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser]);
+
+  // Hydrate local fallback for active Spiritual Pillar rotation index
+  useEffect(() => {
+    if (!firebaseUser || typeof window === "undefined") return;
+    try {
+      const saved = window.localStorage.getItem(
+        `ml.spiritualPillarIdx.${firebaseUser.uid}`,
+      );
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed < 7) {
+          setLocalSpiritualIdx(parsed);
+        }
+      }
+    } catch {}
+  }, [firebaseUser]);
+
+  // React to URL deep links (?tab=balance&focus=spiritual)
+  useEffect(() => {
+    if (urlTab === "balance" || urlTab === "sprints" || urlTab === "profile" || urlTab === "timetable") {
+      setTab(urlTab);
+    } else if (urlFocus === "spiritual") {
+      setTab("balance");
+    }
+    if (urlFocus === "spiritual") {
+      setBalanceFocus("spiritual");
+    }
+  }, [urlTab, urlFocus]);
 
   const effectiveProfile: LifeProfile = useMemo(() => {
     const src = liveUser?.life_profile ?? userDoc?.life_profile;
@@ -242,6 +300,14 @@ function ReadingPlanWorkspace() {
         effectiveProfile.daily_anchor_room,
       ),
     [books, progressDocs, effectiveProfile.daily_anchor_room],
+  );
+
+  const activeSpiritualIndex =
+    effectiveProfile.active_spiritual_pillar_index ?? localSpiritualIdx ?? 0;
+
+  const spiritualSummary = useMemo(
+    () => computeSpiritualBalance(books, progressDocs, activeSpiritualIndex),
+    [books, progressDocs, activeSpiritualIndex],
   );
 
   const balancedActiveRoomsCount = balanceMetrics.filter(
@@ -514,6 +580,54 @@ function ReadingPlanWorkspace() {
         nextProfile.rotating_pillars[nextIdx],
       )}.`,
     );
+  }
+
+  async function handleRotateSpiritualPillar(nextIndex: number) {
+    if (!firebaseUser) return;
+    const safeIdx =
+      ((nextIndex % SPIRITUAL_PILLAR_KEYS.length) +
+        SPIRITUAL_PILLAR_KEYS.length) %
+      SPIRITUAL_PILLAR_KEYS.length;
+    setLocalSpiritualIdx(safeIdx);
+    try {
+      window.localStorage.setItem(
+        `ml.spiritualPillarIdx.${firebaseUser.uid}`,
+        String(safeIdx),
+      );
+    } catch {}
+    const nextProfile: LifeProfile = {
+      ...effectiveProfile,
+      active_spiritual_pillar_index: safeIdx,
+    };
+    setProfileDraft(nextProfile);
+    try {
+      await saveLifeProfile(firebaseUser.uid, nextProfile);
+    } catch {
+      // Local state still persists cleanly
+    }
+    const pillarKey = SPIRITUAL_PILLAR_KEYS[safeIdx];
+    const p = SPIRITUAL_PILLARS[pillarKey];
+    flash(`Spiritual rotation set to Pillar ${p.order}: ${p.shortLabel}.`);
+  }
+
+  async function handleAddGapFillerToWishlist(gf: OutsideGapFiller) {
+    if (!firebaseUser || wishlistBusyId) return;
+    setWishlistBusyId(gf.id);
+    try {
+      const p = SPIRITUAL_PILLARS[gf.pillar];
+      await addWishlistItem(firebaseUser.uid, {
+        title: gf.title,
+        authors: gf.authors,
+        why_needed: `[Spiritual Pillar ${p.order} · ${p.shortLabel} — ${gf.gapTag}] ${gf.whyNeeded}`,
+        source: "balanced_plan",
+        suggested_room: "chapel",
+        suggested_domain: "spiritual_development",
+        priority: gf.priority,
+      });
+      flash(`Added "${gf.title}" to your Acquisition Wishlist!`);
+    } finally {
+      setWishlistBusyId(null);
+    }
   }
 
   async function handleSaveProfile(e: React.FormEvent) {
@@ -1136,186 +1250,318 @@ function ReadingPlanWorkspace() {
       {/* TAB 3: LIFE-BALANCE RADAR & ROTATION                              */}
       {/* ================================================================= */}
       {tab === "balance" && (
-        <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="ml-card p-6 space-y-4 lg:col-span-5">
-            <div>
-              <h2 className="font-sans text-lg font-bold text-ink-900">
-                Wholesome Growth Radar
-              </h2>
-              <p className="mt-0.5 text-xs text-ink-500">
-                Pages and books engaged across 10 core life areas so your growth
-                stays balanced.
+        <section className="space-y-5">
+          {/* Clean Top Scope Switcher: All 10 Life Areas <-> Spiritual 7 Pillars */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="inline-flex rounded-xl bg-parchment-100 p-1">
+              <button
+                type="button"
+                onClick={() => setBalanceFocus("all")}
+                className={
+                  "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
+                  (balanceFocus === "all"
+                    ? "bg-surface text-ink-900 shadow-2xs"
+                    : "text-ink-500 hover:text-ink-800")
+                }
+              >
+                <Compass
+                  size={13}
+                  className={balanceFocus === "all" ? "text-oxblood-600" : ""}
+                />
+                All 10 Life Areas
+                <span className="text-[11px] opacity-65">
+                  {balancedActiveRoomsCount}/10
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setBalanceFocus("spiritual")}
+                className={
+                  "inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all " +
+                  (balanceFocus === "spiritual"
+                    ? "bg-surface text-ink-900 shadow-2xs"
+                    : "text-ink-500 hover:text-ink-800")
+                }
+              >
+                <Sparkles
+                  size={13}
+                  className={
+                    balanceFocus === "spiritual"
+                      ? "text-amber-500"
+                      : "text-amber-500/75"
+                  }
+                />
+                Spiritual · 7 Pillars
+                <span className="text-[11px] opacity-70">
+                  {spiritualSummary.activePillarsCount}/7
+                </span>
+              </button>
+            </div>
+
+            {balanceFocus === "all" && (
+              <p className="text-xs text-ink-500">
+                Tip: Click <strong className="text-ink-800">Spiritual</strong>{" "}
+                on the radar or breakdown to inspect your 7-Pillar balance.
               </p>
-            </div>
-
-            <LifeBalanceRadar metrics={balanceMetrics} />
-
-            <div className="rounded-xl bg-parchment-50 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <p className="text-[11px] font-medium text-ink-500">
-                    Daily Anchor
-                  </p>
-                  <p className="font-sans text-sm font-bold text-ink-900">
-                    {roomLabel(effectiveProfile.daily_anchor_room)}
-                  </p>
-                </div>
-                <span className="ml-chip ml-chip--gold">Daily</span>
-              </div>
-
-              <div className="flex items-center justify-between gap-2 border-t ml-hairline pt-3">
-                <div>
-                  <p className="text-[11px] font-medium text-oxblood-700">
-                    Active Rotating Pillar
-                  </p>
-                  <p className="font-sans text-sm font-bold text-ink-900">
-                    {roomLabel(activePillarRoom)}
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={handleAdvancePillar}
-                >
-                  <RefreshCw size={13} />
-                  Rotate
-                </Button>
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-5 lg:col-span-7">
-            {neglectedMetrics.length > 0 && (
-              <div className="rounded-2xl border border-amber-500/30 bg-gold-50 p-4">
-                <p className="flex items-center gap-2 text-sm font-semibold text-ink-900">
-                  <AlertCircle size={16} className="text-amber-600" />
-                  {neglectedMetrics.length} life area
-                  {neglectedMetrics.length === 1 ? "" : "s"} untouched so far
-                </p>
-                <p className="mt-1 text-xs leading-relaxed text-ink-600">
-                  No reading logged yet in{" "}
-                  <strong className="font-semibold text-ink-800">
-                    {neglectedMetrics.map((m) => m.shortLabel).join(", ")}
-                  </strong>
-                  . Pick one of the stage-matched books below to round out your
-                  growth.
-                </p>
-              </div>
             )}
+          </div>
 
-            <div className="ml-card p-5 space-y-4">
-              <div className="flex items-center justify-between">
+          {balanceFocus === "spiritual" ? (
+            <SpiritualBalanceView
+              books={books}
+              progressDocs={progressDocs}
+              activeSpiritualIndex={activeSpiritualIndex}
+              onRotateSpiritualPillar={handleRotateSpiritualPillar}
+              onBackToMainRadar={() => setBalanceFocus("all")}
+              onScheduleBook={(book) => {
+                setSlotBookId(book.id);
+                setSlotRoom(book.rooms?.[0] ?? "chapel");
+                setSlotStream("anchor");
+                setSlotLabel(book.title.slice(0, 38));
+                setSlotModalOpen(true);
+              }}
+              wishlist={wishlist}
+              onAddGapFillerToWishlist={handleAddGapFillerToWishlist}
+              wishlistBusyId={wishlistBusyId}
+            />
+          ) : (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+              <div className="ml-card p-6 space-y-4 lg:col-span-5">
                 <div>
-                  <h3 className="font-sans text-base font-bold text-ink-900">
-                    Recommended Next to Balance You
-                  </h3>
-                  <p className="text-xs text-ink-500">
-                    Matched to {stageLabel(effectiveProfile.current_stage)}
+                  <h2 className="font-sans text-lg font-bold text-ink-900">
+                    Wholesome Growth Radar
+                  </h2>
+                  <p className="mt-0.5 text-xs text-ink-500">
+                    Pages and books engaged across 10 core life areas so your
+                    growth stays balanced.
                   </p>
                 </div>
-                <Link
-                  href="/library/prescriber"
-                  className="text-xs font-semibold text-oxblood-700 hover:underline"
-                >
-                  Ask Prescriber →
-                </Link>
-              </div>
 
-              {recommendedNextBooks.length === 0 ? (
-                <p className="text-xs text-ink-500">
-                  Ask The Book Prescriber to discover the best books for your
-                  unexplored rooms.
-                </p>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {recommendedNextBooks.map(({ book, reason, room }) => (
-                    <div
-                      key={book.id}
-                      className="flex gap-3 rounded-xl border ml-hairline bg-parchment-50/60 p-3"
-                    >
-                      <Link
-                        href={`/book/${book.id}`}
-                        className="h-20 w-14 flex-shrink-0 overflow-hidden rounded-lg bg-parchment-200 shadow-2xs"
+                <LifeBalanceRadar
+                  metrics={balanceMetrics}
+                  onRoomClick={(room) => {
+                    if (room === "chapel") setBalanceFocus("spiritual");
+                  }}
+                />
+
+                <div className="rounded-xl bg-parchment-50 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-[11px] font-medium text-ink-500">
+                        Daily Anchor
+                      </p>
+                      <p className="font-sans text-sm font-bold text-ink-900">
+                        {roomLabel(effectiveProfile.daily_anchor_room)}
+                      </p>
+                    </div>
+                    {effectiveProfile.daily_anchor_room === "chapel" ? (
+                      <button
+                        type="button"
+                        onClick={() => setBalanceFocus("spiritual")}
+                        className="ml-chip ml-chip--gold cursor-pointer transition-opacity hover:opacity-85"
                       >
-                        <BookCover
-                          url={book.cover_url}
-                          alt={book.title}
-                          title={book.title}
-                          authors={book.authors}
-                          room={book.rooms?.[0]}
-                        />
-                      </Link>
-                      <div className="flex min-w-0 flex-1 flex-col justify-between">
-                        <div>
-                          <span className="text-[10.5px] font-semibold text-oxblood-700">
-                            {reason}
-                          </span>
-                          <h4 className="line-clamp-1 font-sans text-sm font-bold text-ink-900">
-                            {book.title}
-                          </h4>
-                          <p className="line-clamp-1 text-xs text-ink-500">
-                            {book.authors?.join(", ")}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-1.5 pt-1.5">
-                          <Link
-                            href={`/book/${book.id}/read`}
-                            className="rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-oxblood-700"
-                          >
-                            Read
-                          </Link>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSlotBookId(book.id);
-                              setSlotRoom(room);
-                              setSlotStream("rotating_pillar");
-                              setSlotLabel(book.title.slice(0, 38));
-                              setSlotModalOpen(true);
-                            }}
-                            className="rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-700 hover:bg-parchment-100"
-                          >
-                            Schedule
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="ml-card p-5 space-y-3">
-              <h3 className="font-sans text-sm font-bold text-ink-900">
-                Room-by-Room Breakdown
-              </h3>
-              <div className="space-y-2.5">
-                {balanceMetrics.map((m) => (
-                  <div key={m.room}>
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-ink-800">
-                        {m.shortLabel}{" "}
-                        <span className="text-ink-400">({m.label})</span>
-                      </span>
-                      <span className="text-ink-500">
-                        {m.pagesRead} pp. · {m.libraryCount} books
-                      </span>
-                    </div>
-                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-100">
-                      <div
-                        className={
-                          "h-full rounded-full transition-all " +
-                          (m.isAnchor ? "bg-amber-500" : "bg-oxblood-600")
-                        }
-                        style={{ width: `${m.score}%` }}
-                      />
-                    </div>
+                        7 Pillars ({spiritualSummary.activePillarsCount}/7) →
+                      </button>
+                    ) : (
+                      <span className="ml-chip ml-chip--gold">Daily</span>
+                    )}
                   </div>
-                ))}
+
+                  <div className="flex items-center justify-between gap-2 border-t ml-hairline pt-3">
+                    <div>
+                      <p className="text-[11px] font-medium text-oxblood-700">
+                        Active Rotating Pillar
+                      </p>
+                      <p className="font-sans text-sm font-bold text-ink-900">
+                        {roomLabel(activePillarRoom)}
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleAdvancePillar}
+                    >
+                      <RefreshCw size={13} />
+                      Rotate
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-5 lg:col-span-7">
+                {neglectedMetrics.length > 0 && (
+                  <div className="rounded-2xl border border-amber-500/30 bg-gold-50 p-4">
+                    <p className="flex items-center gap-2 text-sm font-semibold text-ink-900">
+                      <AlertCircle size={16} className="text-amber-600" />
+                      {neglectedMetrics.length} life area
+                      {neglectedMetrics.length === 1 ? "" : "s"} untouched so
+                      far
+                    </p>
+                    <p className="mt-1 text-xs leading-relaxed text-ink-600">
+                      No reading logged yet in{" "}
+                      <strong className="font-semibold text-ink-800">
+                        {neglectedMetrics.map((m) => m.shortLabel).join(", ")}
+                      </strong>
+                      . Pick one of the stage-matched books below to round out
+                      your growth.
+                    </p>
+                  </div>
+                )}
+
+                <div className="ml-card p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="font-sans text-base font-bold text-ink-900">
+                        Recommended Next to Balance You
+                      </h3>
+                      <p className="text-xs text-ink-500">
+                        Matched to {stageLabel(effectiveProfile.current_stage)}
+                      </p>
+                    </div>
+                    <Link
+                      href="/library/prescriber"
+                      className="text-xs font-semibold text-oxblood-700 hover:underline"
+                    >
+                      Ask Prescriber →
+                    </Link>
+                  </div>
+
+                  {recommendedNextBooks.length === 0 ? (
+                    <p className="text-xs text-ink-500">
+                      Ask The Book Prescriber to discover the best books for
+                      your unexplored rooms.
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {recommendedNextBooks.map(({ book, reason, room }) => (
+                        <div
+                          key={book.id}
+                          className="flex gap-3 rounded-xl border ml-hairline bg-parchment-50/60 p-3"
+                        >
+                          <Link
+                            href={`/book/${book.id}`}
+                            className="h-20 w-14 flex-shrink-0 overflow-hidden rounded-lg bg-parchment-200 shadow-2xs"
+                          >
+                            <BookCover
+                              url={book.cover_url}
+                              alt={book.title}
+                              title={book.title}
+                              authors={book.authors}
+                              room={book.rooms?.[0]}
+                            />
+                          </Link>
+                          <div className="flex min-w-0 flex-1 flex-col justify-between">
+                            <div>
+                              <span className="text-[10.5px] font-semibold text-oxblood-700">
+                                {reason}
+                              </span>
+                              <h4 className="line-clamp-1 font-sans text-sm font-bold text-ink-900">
+                                {book.title}
+                              </h4>
+                              <p className="line-clamp-1 text-xs text-ink-500">
+                                {book.authors?.join(", ")}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 pt-1.5">
+                              <Link
+                                href={`/book/${book.id}/read`}
+                                className="rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-oxblood-700"
+                              >
+                                Read
+                              </Link>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSlotBookId(book.id);
+                                  setSlotRoom(room);
+                                  setSlotStream("rotating_pillar");
+                                  setSlotLabel(book.title.slice(0, 38));
+                                  setSlotModalOpen(true);
+                                }}
+                                className="rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-700 hover:bg-parchment-100"
+                              >
+                                Schedule
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="ml-card p-5 space-y-3">
+                  <h3 className="font-sans text-sm font-bold text-ink-900">
+                    Room-by-Room Breakdown
+                  </h3>
+                  <div className="space-y-2.5">
+                    {balanceMetrics.map((m) => {
+                      const isSpiritual = m.room === "chapel";
+                      if (isSpiritual) {
+                        return (
+                          <button
+                            key={m.room}
+                            type="button"
+                            onClick={() => setBalanceFocus("spiritual")}
+                            className="group block w-full rounded-xl border border-amber-500/25 bg-amber-500/[0.04] px-3 py-2.5 text-left transition-colors hover:border-amber-500/50 hover:bg-amber-500/[0.08]"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="flex items-center gap-1.5 font-semibold text-ink-900">
+                                {m.shortLabel}{" "}
+                                <span className="font-normal text-ink-400">
+                                  ({m.label})
+                                </span>
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 transition-colors group-hover:bg-amber-500/25 dark:text-amber-300">
+                                  7 Pillars ·{" "}
+                                  {spiritualSummary.activePillarsCount}/7
+                                  <ChevronRight size={11} />
+                                </span>
+                              </span>
+                              <span className="text-ink-500">
+                                {m.pagesRead} pp. · {m.libraryCount} books
+                              </span>
+                            </div>
+                            <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-parchment-100">
+                              <div
+                                className="h-full rounded-full bg-amber-500 transition-all"
+                                style={{ width: `${m.score}%` }}
+                              />
+                            </div>
+                          </button>
+                        );
+                      }
+
+                      return (
+                        <div key={m.room} className="px-1">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-medium text-ink-800">
+                              {m.shortLabel}{" "}
+                              <span className="text-ink-400">({m.label})</span>
+                            </span>
+                            <span className="text-ink-500">
+                              {m.pagesRead} pp. · {m.libraryCount} books
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-parchment-100">
+                            <div
+                              className={
+                                "h-full rounded-full transition-all " +
+                                (m.isAnchor
+                                  ? "bg-amber-500"
+                                  : "bg-oxblood-600")
+                              }
+                              style={{ width: `${m.score}%` }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </section>
       )}
 

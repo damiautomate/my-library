@@ -57,6 +57,8 @@ function writePublishedCache(books: Book[]): void {
       cover_url: b.cover_url,
       page_count: b.page_count,
       rooms: b.rooms,
+      spiritual_pillars: b.spiritual_pillars,
+      spiritual_subcategories: b.spiritual_subcategories,
       life_domains: b.life_domains,
       life_stages: b.life_stages,
       pdf_url: b.pdf_url,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, SlidersHorizontal, X as XIcon } from "lucide-react";
 import clsx from "clsx";
 import {
@@ -11,18 +11,27 @@ import {
   READING_MODES,
   CULTURAL_CONTEXTS,
   LANGUAGES,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_PILLAR_KEYS,
+  SPIRITUAL_SUBCATEGORIES,
+  subcategoriesForPillar,
   type LifeDomain,
   type LifeStage,
   type Room,
   type ReaderLevel,
   type ReadingMode,
   type CulturalContext,
+  type SpiritualPillar,
+  type SpiritualSubcategory,
 } from "@/lib/taxonomy";
+import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
 
 export interface Filters {
   domains: LifeDomain[];
   stages: LifeStage[];
   rooms: Room[];
+  spiritualPillars: SpiritualPillar[];
+  spiritualSubcategories: SpiritualSubcategory[];
   levels: ReaderLevel[];
   modes: ReadingMode[];
   contexts: CulturalContext[];
@@ -33,6 +42,8 @@ export const EMPTY_FILTERS: Filters = {
   domains: [],
   stages: [],
   rooms: [],
+  spiritualPillars: [],
+  spiritualSubcategories: [],
   levels: [],
   modes: [],
   contexts: [],
@@ -52,12 +63,17 @@ function Section({
   title,
   children,
   defaultOpen = false,
+  autoExpand = false,
 }: {
   title: string;
   children: React.ReactNode;
   defaultOpen?: boolean;
+  autoExpand?: boolean;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(defaultOpen || autoExpand);
+  useEffect(() => {
+    if (autoExpand) setOpen(true);
+  }, [autoExpand]);
   return (
     <div className="border-b ml-hairline py-3">
       <button
@@ -122,6 +138,69 @@ export function FilterSidebar({ filters, onChange }: SidebarProps) {
               }
             />
           ),
+        )}
+      </Section>
+
+      <Section
+        title="Spiritual Pillars (7)"
+        autoExpand={
+          filters.rooms.includes("chapel") ||
+          filters.spiritualPillars.length > 0
+        }
+      >
+        {SPIRITUAL_PILLAR_KEYS.map((key) => {
+          const p = SPIRITUAL_PILLARS[key];
+          return (
+            <FacetChip
+              key={key}
+              label={`${p.order}. ${p.shortLabel}`}
+              active={filters.spiritualPillars.includes(key)}
+              onClick={() => {
+                const nextPillars = toggle(filters.spiritualPillars, key);
+                const allowedSubs = new Set(
+                  nextPillars.flatMap((pk) => subcategoriesForPillar(pk)),
+                );
+                onChange({
+                  ...filters,
+                  spiritualPillars: nextPillars,
+                  spiritualSubcategories: filters.spiritualSubcategories.filter(
+                    (s) => allowedSubs.has(s),
+                  ),
+                });
+              }}
+            />
+          );
+        })}
+
+        {filters.spiritualPillars.length > 0 && (
+          <div className="mt-2 w-full border-t ml-hairline pt-2.5">
+            <p className="mb-1.5 font-mono text-[0.58rem] uppercase tracking-[0.14em] text-ink-500">
+              Sub-shelves
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {filters.spiritualPillars
+                .flatMap((pk) => subcategoriesForPillar(pk))
+                .map((subKey) => {
+                  const sub = SPIRITUAL_SUBCATEGORIES[subKey];
+                  return (
+                    <FacetChip
+                      key={subKey}
+                      label={`${sub.code} · ${sub.shortLabel}`}
+                      active={filters.spiritualSubcategories.includes(subKey)}
+                      onClick={() =>
+                        onChange({
+                          ...filters,
+                          spiritualSubcategories: toggle(
+                            filters.spiritualSubcategories,
+                            subKey,
+                          ),
+                        })
+                      }
+                    />
+                  );
+                })}
+            </div>
+          </div>
         )}
       </Section>
 
@@ -314,12 +393,19 @@ export function FilterSidebar({ filters, onChange }: SidebarProps) {
 
 /** Pure-function filter applied client-side over a Book[]. */
 export function applyFilters<T extends {
+  title?: string;
+  subtitle?: string;
+  authors?: string[];
+  description?: string;
   life_domains?: string[];
   life_stages?: string[];
   rooms?: string[];
+  spiritual_pillars?: string[];
+  spiritual_subcategories?: string[];
   reader_level?: string;
   reading_modes?: string[];
   cultural_contexts?: string[];
+  outcomes?: string[];
   language?: string;
 }>(items: T[], f: Filters): T[] {
   return items.filter((b) => {
@@ -328,6 +414,34 @@ export function applyFilters<T extends {
     if (f.stages.length && !f.stages.some((s) => b.life_stages?.includes(s)))
       return false;
     if (f.rooms.length && !f.rooms.some((r) => b.rooms?.includes(r))) return false;
+    if (f.spiritualPillars.length || f.spiritualSubcategories.length) {
+      const sp = resolveBookSpiritualClassification({
+        title: b.title ?? "",
+        subtitle: b.subtitle,
+        authors: b.authors ?? [],
+        description: b.description,
+        rooms: (b.rooms ?? []) as Room[],
+        life_domains: (b.life_domains ?? []) as LifeDomain[],
+        cultural_contexts: (b.cultural_contexts ?? []) as CulturalContext[],
+        outcomes: b.outcomes ?? [],
+        spiritual_pillars: b.spiritual_pillars as SpiritualPillar[] | undefined,
+        spiritual_subcategories: b.spiritual_subcategories as
+          | SpiritualSubcategory[]
+          | undefined,
+      });
+      if (
+        f.spiritualPillars.length &&
+        !f.spiritualPillars.some((p) => sp.pillars.includes(p))
+      ) {
+        return false;
+      }
+      if (
+        f.spiritualSubcategories.length &&
+        !f.spiritualSubcategories.some((s) => sp.subcategories.includes(s))
+      ) {
+        return false;
+      }
+    }
     if (
       f.levels.length &&
       (!b.reader_level || !f.levels.includes(b.reader_level as ReaderLevel))

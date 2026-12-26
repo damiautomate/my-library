@@ -50,7 +50,15 @@ import {
 } from "@/lib/notes";
 import { computeStreaks } from "@/lib/passport";
 import { watchReadingSprints, watchTimetableSlots } from "@/lib/planning";
-import { ROOM_KEYS, roomLabel, type Room } from "@/lib/taxonomy";
+import {
+  ROOM_KEYS,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_PILLAR_KEYS,
+  roomLabel,
+  type Room,
+  type SpiritualPillar,
+} from "@/lib/taxonomy";
+import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
 import type {
   Book,
   Note,
@@ -114,6 +122,9 @@ function TodayDeskWorkspace() {
 
   // Shelf interactive controls right on Today's Desk
   const [selectedRoom, setSelectedRoom] = useState<Room | "all">("all");
+  const [selectedSpiritualPillar, setSelectedSpiritualPillar] = useState<
+    SpiritualPillar | "all"
+  >("all");
   const [shelfView, setShelfView] = useState<"books" | "rooms">("books");
   const [recalledIds, setRecalledIds] = useState<Set<string>>(() => new Set());
   const [recallIndex, setRecallIndex] = useState<number>(0);
@@ -353,6 +364,31 @@ function TodayDeskWorkspace() {
     recallIndex,
   ]);
 
+  const spiritualResolvedMap = useMemo(() => {
+    const m = new Map<
+      string,
+      ReturnType<typeof resolveBookSpiritualClassification>
+    >();
+    for (const b of books) {
+      m.set(b.id, resolveBookSpiritualClassification(b));
+    }
+    return m;
+  }, [books]);
+
+  const spiritualPillarCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let total = 0;
+    for (const b of books) {
+      const sp = spiritualResolvedMap.get(b.id);
+      if (!sp?.isSpiritualBook || sp.pillars.length === 0) continue;
+      total += 1;
+      for (const p of sp.pillars) {
+        counts[p] = (counts[p] ?? 0) + 1;
+      }
+    }
+    return { counts, total };
+  }, [books, spiritualResolvedMap]);
+
   const roomCounts = useMemo(() => {
     const m: Record<string, number> = {};
     for (const b of books) {
@@ -362,12 +398,20 @@ function TodayDeskWorkspace() {
   }, [books]);
 
   const displayedBooks = useMemo(() => {
-    const list =
-      selectedRoom === "all"
-        ? books
-        : books.filter((b) => (b.rooms ?? []).includes(selectedRoom));
-    return list.slice(0, 18);
-  }, [books, selectedRoom]);
+    if (selectedRoom === "all") return books.slice(0, 18);
+    if (selectedRoom === "chapel") {
+      const list = books.filter((b) => {
+        const sp = spiritualResolvedMap.get(b.id);
+        if (!sp?.isSpiritualBook) return false;
+        if (selectedSpiritualPillar === "all") return true;
+        return sp.pillars.includes(selectedSpiritualPillar);
+      });
+      return list.slice(0, 18);
+    }
+    return books
+      .filter((b) => (b.rooms ?? []).includes(selectedRoom))
+      .slice(0, 18);
+  }, [books, selectedRoom, selectedSpiritualPillar, spiritualResolvedMap]);
 
   async function handleQuickRecall(note: Note) {
     setRecalledIds((prev) => new Set(prev).add(note.id));
@@ -999,38 +1043,98 @@ function TodayDeskWorkspace() {
         {shelfView === "books" ? (
           <>
             {/* Instant Life-Area Filter Pills */}
-            <div className="flex gap-1.5 overflow-x-auto pb-1">
-              {QUICK_ROOM_PILLS.map((pill) => {
-                const count =
-                  pill.key === "all"
-                    ? books.length
-                    : (roomCounts[pill.key] ?? 0);
-                if (pill.key !== "all" && count === 0) return null;
-                const active = selectedRoom === pill.key;
-                return (
-                  <button
-                    key={pill.key}
-                    type="button"
-                    onClick={() => setSelectedRoom(pill.key)}
-                    className={
-                      "flex-shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all " +
-                      (active
-                        ? "bg-ink-900 text-surface shadow-2xs"
-                        : "bg-surface text-ink-600 ring-1 ring-black/[0.06] hover:bg-parchment-100 hover:text-ink-900")
-                    }
-                  >
-                    {pill.label}
-                    <span
+            <div className="space-y-2.5">
+              <div className="flex gap-1.5 overflow-x-auto pb-1">
+                {QUICK_ROOM_PILLS.map((pill) => {
+                  const count =
+                    pill.key === "all"
+                      ? books.length
+                      : pill.key === "chapel"
+                        ? Math.max(
+                            roomCounts.chapel ?? 0,
+                            spiritualPillarCounts.total,
+                          )
+                        : (roomCounts[pill.key] ?? 0);
+                  if (pill.key !== "all" && count === 0) return null;
+                  const active = selectedRoom === pill.key;
+                  return (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      onClick={() => {
+                        setSelectedRoom(pill.key);
+                        if (pill.key !== "chapel") {
+                          setSelectedSpiritualPillar("all");
+                        }
+                      }}
                       className={
-                        "ml-1.5 text-[11px] " +
-                        (active ? "opacity-75" : "text-ink-400")
+                        "flex-shrink-0 rounded-full px-3.5 py-1.5 text-xs font-medium transition-all " +
+                        (active
+                          ? "bg-ink-900 text-surface shadow-2xs"
+                          : "bg-surface text-ink-600 ring-1 ring-black/[0.06] hover:bg-parchment-100 hover:text-ink-900")
                       }
                     >
-                      {count}
-                    </span>
+                      {pill.label}
+                      <span
+                        className={
+                          "ml-1.5 text-[11px] " +
+                          (active ? "opacity-75" : "text-ink-400")
+                        }
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* 7 Spiritual Pillar Sub-Filter Strip when Spiritual is selected */}
+              {selectedRoom === "chapel" && (
+                <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] px-3 py-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSpiritualPillar("all")}
+                    className={
+                      "rounded-full px-2.5 py-1 text-[11px] font-semibold transition-colors " +
+                      (selectedSpiritualPillar === "all"
+                        ? "bg-amber-500 text-slate-950 shadow-2xs"
+                        : "bg-surface text-ink-600 ring-1 ring-black/10 hover:text-ink-900")
+                    }
+                  >
+                    All Spiritual ({spiritualPillarCounts.total})
                   </button>
-                );
-              })}
+                  {SPIRITUAL_PILLAR_KEYS.map((pKey) => {
+                    const p = SPIRITUAL_PILLARS[pKey];
+                    const count = spiritualPillarCounts.counts[pKey] ?? 0;
+                    const active = selectedSpiritualPillar === pKey;
+                    return (
+                      <button
+                        key={pKey}
+                        type="button"
+                        onClick={() => setSelectedSpiritualPillar(pKey)}
+                        className={
+                          "rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors " +
+                          (active
+                            ? "bg-amber-500 text-slate-950 font-semibold shadow-2xs"
+                            : count === 0
+                              ? "border border-dashed border-ink-400/35 text-ink-400 hover:text-ink-700"
+                              : "bg-surface text-ink-700 ring-1 ring-black/10 hover:bg-parchment-100")
+                        }
+                      >
+                        {p.order}. {p.shortLabel}
+                        <span className="ml-1 opacity-70">{count}</span>
+                      </button>
+                    );
+                  })}
+                  <Link
+                    href="/library/plan?tab=balance&focus=spiritual"
+                    className="ml-auto inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:underline dark:text-amber-300"
+                  >
+                    <Sparkles size={11} />
+                    7-Pillar Radar →
+                  </Link>
+                </div>
+              )}
             </div>
 
             {loading ? (
@@ -1054,7 +1158,10 @@ function TodayDeskWorkspace() {
                       href={
                         selectedRoom === "all"
                           ? "/library/browse"
-                          : `/library/room/${selectedRoom}`
+                          : selectedRoom === "chapel" &&
+                              selectedSpiritualPillar !== "all"
+                            ? `/library/browse?pillar=${selectedSpiritualPillar}`
+                            : `/library/room/${selectedRoom}`
                       }
                       className="inline-flex items-center gap-1.5 rounded-xl border ml-hairline bg-surface px-4 py-2 text-xs font-semibold text-ink-800 shadow-2xs hover:bg-parchment-100"
                     >
@@ -1062,7 +1169,13 @@ function TodayDeskWorkspace() {
                       See all{" "}
                       {selectedRoom === "all"
                         ? books.length
-                        : roomCounts[selectedRoom]}{" "}
+                        : selectedRoom === "chapel"
+                          ? selectedSpiritualPillar === "all"
+                            ? spiritualPillarCounts.total
+                            : (spiritualPillarCounts.counts[
+                                selectedSpiritualPillar
+                              ] ?? 0)
+                          : roomCounts[selectedRoom]}{" "}
                       books →
                     </Link>
                   </div>

@@ -10,6 +10,8 @@ import {
   READER_LEVEL_KEYS,
   READING_MODE_KEYS,
   CULTURAL_CONTEXT_KEYS,
+  SPIRITUAL_PILLAR_KEYS,
+  SPIRITUAL_SUBCATEGORY_KEYS,
   LANGUAGES,
   type LifeDomain,
   type LifeStage,
@@ -17,7 +19,10 @@ import {
   type ReaderLevel,
   type ReadingMode,
   type CulturalContext,
+  type SpiritualPillar,
+  type SpiritualSubcategory,
 } from "@/lib/taxonomy";
+import { matchFrameworkCatalog } from "@/lib/spiritual-framework";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -53,6 +58,8 @@ export interface AiFillResponse {
   life_domains?: LifeDomain[];
   life_stages?: LifeStage[];
   rooms?: Room[];
+  spiritual_pillars?: SpiritualPillar[];
+  spiritual_subcategories?: SpiritualSubcategory[];
   reader_level?: ReaderLevel;
   reading_modes?: ReadingMode[];
   cultural_contexts?: CulturalContext[];
@@ -203,13 +210,36 @@ export async function POST(req: NextRequest) {
   }
 
   // 4. Merge: AI is primary; ISBN supplements only what AI left empty.
+  const resolvedTitle = ai.title ?? isbnResult?.title ?? title;
+  const resolvedAuthors =
+    ai.authors && ai.authors.length > 0 ? ai.authors : isbnResult?.authors;
+  const frameworkMatch = matchFrameworkCatalog(resolvedTitle, resolvedAuthors);
+
+  const aiPillars = filterKeys<SpiritualPillar>(
+    ai.spiritual_pillars,
+    SPIRITUAL_PILLAR_KEYS,
+  );
+  const aiSubs = filterKeys<SpiritualSubcategory>(
+    ai.spiritual_subcategories,
+    SPIRITUAL_SUBCATEGORY_KEYS,
+  );
+  const finalPillars =
+    aiPillars.length > 0
+      ? aiPillars
+      : frameworkMatch
+        ? [frameworkMatch.pillar]
+        : undefined;
+  const finalSubs =
+    aiSubs.length > 0
+      ? aiSubs
+      : frameworkMatch
+        ? [frameworkMatch.subcategory]
+        : undefined;
+
   const response: AiFillResponse = {
-    title: ai.title ?? isbnResult?.title ?? title,
+    title: resolvedTitle,
     subtitle: ai.subtitle ?? isbnResult?.subtitle,
-    authors:
-      ai.authors && ai.authors.length > 0
-        ? ai.authors
-        : isbnResult?.authors,
+    authors: resolvedAuthors,
     description: ai.description ?? isbnResult?.description,
     publisher: ai.publisher ?? isbnResult?.publisher,
     publication_year: ai.publication_year ?? isbnResult?.publication_year,
@@ -227,6 +257,12 @@ export async function POST(req: NextRequest) {
     life_domains: filterKeys<LifeDomain>(ai.life_domains, LIFE_DOMAIN_KEYS),
     life_stages: filterKeys<LifeStage>(ai.life_stages, LIFE_STAGE_KEYS),
     rooms: filterKeys<Room>(ai.rooms, ROOM_KEYS),
+    ...(finalPillars && finalPillars.length > 0
+      ? { spiritual_pillars: finalPillars }
+      : {}),
+    ...(finalSubs && finalSubs.length > 0
+      ? { spiritual_subcategories: finalSubs }
+      : {}),
     reader_level: pickOne<ReaderLevel>(ai.reader_level, READER_LEVEL_KEYS),
     reading_modes: filterKeys<ReadingMode>(ai.reading_modes, READING_MODE_KEYS),
     cultural_contexts: filterKeys<CulturalContext>(

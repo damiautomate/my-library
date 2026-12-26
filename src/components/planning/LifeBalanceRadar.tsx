@@ -1,15 +1,21 @@
 "use client";
 
 import type { RoomBalanceMetric } from "@/lib/planning";
+import type { Room } from "@/lib/taxonomy";
 
 /**
  * Pure SVG 10-axis Life-Balance Radar visualizing balanced reading across
- * My Library's core life rooms.
+ * My Library's core life rooms. Supports click-to-drill-down on expandable rooms
+ * (such as Spiritual / The Chapel -> 7 Spiritual Pillars).
  */
 export function LifeBalanceRadar({
   metrics,
+  onRoomClick,
+  expandableRooms = ["chapel"],
 }: {
   metrics: RoomBalanceMetric[];
+  onRoomClick?: (room: Room) => void;
+  expandableRooms?: Room[];
 }) {
   const size = 340;
   const cx = size / 2;
@@ -17,6 +23,7 @@ export function LifeBalanceRadar({
   const maxR = 110;
   const rings = [25, 50, 75, 100];
   const n = metrics.length || 1;
+  const expandableSet = new Set<Room>(expandableRooms);
 
   function pointAt(index: number, pct: number): [number, number] {
     const angle = (Math.PI * 2 * index) / n - Math.PI / 2;
@@ -65,6 +72,8 @@ export function LifeBalanceRadar({
           const [lx, ly] = pointAt(i, 125);
           const anchor =
             Math.abs(lx - cx) < 12 ? "middle" : lx > cx ? "start" : "end";
+          const canDrill = Boolean(onRoomClick && expandableSet.has(m.room));
+
           return (
             <g key={m.room}>
               <line
@@ -73,26 +82,71 @@ export function LifeBalanceRadar({
                 x2={ex}
                 y2={ey}
                 stroke="currentColor"
-                strokeOpacity={0.12}
-                strokeWidth={1}
-                className="text-ink-500"
+                strokeOpacity={canDrill ? 0.24 : 0.12}
+                strokeWidth={canDrill ? 1.25 : 1}
+                className={canDrill ? "text-amber-500" : "text-ink-500"}
               />
-              <text
-                x={lx}
-                y={ly}
-                textAnchor={anchor}
-                dominantBaseline="middle"
-                className={
-                  "font-sans text-[10px] font-medium " +
-                  (m.isAnchor
-                    ? "fill-oxblood-600 font-bold"
-                    : m.isNeglected
-                      ? "fill-ink-400"
-                      : "fill-ink-700")
-                }
-              >
-                {m.shortLabel}
-              </text>
+              {canDrill ? (
+                <g
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Inspect ${m.shortLabel} subcategories`}
+                  onClick={() => onRoomClick?.(m.room)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onRoomClick?.(m.room);
+                    }
+                  }}
+                  className="group cursor-pointer focus:outline-none"
+                >
+                  <rect
+                    x={
+                      anchor === "middle"
+                        ? lx - 42
+                        : anchor === "start"
+                          ? lx - 6
+                          : lx - 78
+                    }
+                    y={ly - 11}
+                    width={84}
+                    height={22}
+                    rx={11}
+                    className="fill-amber-500/12 stroke-amber-500/35 transition-colors group-hover:fill-amber-500/22 group-hover:stroke-amber-500/70"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={lx}
+                    y={ly + 0.5}
+                    textAnchor={anchor}
+                    dominantBaseline="middle"
+                    className="fill-amber-600 font-sans text-[10px] font-bold transition-colors group-hover:fill-amber-500 dark:fill-amber-400"
+                  >
+                    {m.shortLabel} ▸
+                  </text>
+                  <title>
+                    Click to drill into the 7 Spiritual Pillars ({m.pagesRead}{" "}
+                    pages · {m.libraryCount} books)
+                  </title>
+                </g>
+              ) : (
+                <text
+                  x={lx}
+                  y={ly}
+                  textAnchor={anchor}
+                  dominantBaseline="middle"
+                  className={
+                    "font-sans text-[10px] font-medium " +
+                    (m.isAnchor
+                      ? "fill-oxblood-600 font-bold"
+                      : m.isNeglected
+                        ? "fill-ink-400"
+                        : "fill-ink-700")
+                  }
+                >
+                  {m.shortLabel}
+                </text>
+              )}
             </g>
           );
         })}
@@ -106,28 +160,55 @@ export function LifeBalanceRadar({
 
         {metrics.map((m, i) => {
           const [x, y] = pointAt(i, Math.max(7, m.score));
+          const canDrill = Boolean(onRoomClick && expandableSet.has(m.room));
           return (
-            <circle
+            <g
               key={m.room}
-              cx={x}
-              cy={y}
-              r={m.isAnchor ? 4.8 : 3.5}
-              className={
-                m.isNeglected
-                  ? "fill-parchment-200 stroke-ink-400"
-                  : m.isAnchor
-                    ? "fill-amber-400 stroke-oxblood-600"
-                    : "fill-oxblood-600 stroke-surface"
-              }
-              strokeWidth={1.6}
+              onClick={canDrill ? () => onRoomClick?.(m.room) : undefined}
+              className={canDrill ? "cursor-pointer" : undefined}
             >
-              <title>
-                {m.label}: {m.pagesRead} pages read · {m.libraryCount} book(s)
-              </title>
-            </circle>
+              {canDrill && (
+                <circle
+                  cx={x}
+                  cy={y}
+                  r={9.5}
+                  className="fill-amber-400/20 stroke-amber-400/50 transition-all hover:fill-amber-400/35"
+                  strokeWidth={1}
+                />
+              )}
+              <circle
+                cx={x}
+                cy={y}
+                r={m.isAnchor || canDrill ? 4.8 : 3.5}
+                className={
+                  m.isNeglected
+                    ? "fill-parchment-200 stroke-ink-400"
+                    : m.isAnchor || canDrill
+                      ? "fill-amber-400 stroke-oxblood-600"
+                      : "fill-oxblood-600 stroke-surface"
+                }
+                strokeWidth={1.6}
+              >
+                <title>
+                  {m.label}: {m.pagesRead} pages read · {m.libraryCount} book(s)
+                  {canDrill ? " — Click to explore 7 Spiritual Pillars" : ""}
+                </title>
+              </circle>
+            </g>
           );
         })}
       </svg>
+
+      {onRoomClick && expandableRooms.includes("chapel") && (
+        <button
+          type="button"
+          onClick={() => onRoomClick("chapel")}
+          className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-amber-500/10 px-3 py-1 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+        >
+          Click <span className="font-bold">Spiritual</span> to inspect its 7
+          Pillars →
+        </button>
+      )}
     </div>
   );
 }

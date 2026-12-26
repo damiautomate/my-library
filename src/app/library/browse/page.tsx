@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookGrid } from "@/components/library/BookGrid";
@@ -12,21 +13,59 @@ import {
 } from "@/components/library/FilterSidebar";
 import { SearchBar, matchesQuery } from "@/components/library/SearchBar";
 import { listBooks } from "@/lib/books";
+import {
+  ROOMS,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_SUBCATEGORIES,
+  type Room,
+  type SpiritualPillar,
+  type SpiritualSubcategory,
+} from "@/lib/taxonomy";
 import type { Book } from "@/lib/types";
 
 export default function BrowsePage() {
   return (
     <AuthGuard>
       <Header />
-      <BrowseContent />
+      <Suspense
+        fallback={
+          <main className="mx-auto max-w-6xl px-6 py-12 text-sm text-ink-500">
+            Fetching the catalogue…
+          </main>
+        }
+      >
+        <BrowseContent />
+      </Suspense>
     </AuthGuard>
   );
 }
 
 function BrowseContent() {
+  const searchParams = useSearchParams();
+  const urlRoom = searchParams.get("room");
+  const urlPillar = searchParams.get("pillar");
+  const urlSub = searchParams.get("sub");
+
   const [books, setBooks] = useState<Book[]>([]);
   const [loading, setLoading] = useState(true);
-  const [filters, setFilters] = useState<Filters>(EMPTY_FILTERS);
+  const [filters, setFilters] = useState<Filters>(() => {
+    const initial: Filters = { ...EMPTY_FILTERS };
+    if (urlRoom && urlRoom in ROOMS) {
+      initial.rooms = [urlRoom as Room];
+    }
+    if (urlPillar && urlPillar in SPIRITUAL_PILLARS) {
+      initial.spiritualPillars = [urlPillar as SpiritualPillar];
+    }
+    if (urlSub && urlSub in SPIRITUAL_SUBCATEGORIES) {
+      const subKey = urlSub as SpiritualSubcategory;
+      initial.spiritualSubcategories = [subKey];
+      const parentPillar = SPIRITUAL_SUBCATEGORIES[subKey].pillar;
+      if (!initial.spiritualPillars.includes(parentPillar)) {
+        initial.spiritualPillars = [...initial.spiritualPillars, parentPillar];
+      }
+    }
+    return initial;
+  });
   const [q, setQ] = useState("");
 
   useEffect(() => {
@@ -48,7 +87,8 @@ function BrowseContent() {
             All Books
           </h1>
           <p className="mt-0.5 text-sm text-ink-500">
-            Search and filter across rooms, life domains, stages, and reading modes.
+            Search and filter across rooms, spiritual pillars, life domains,
+            stages, and reading modes.
           </p>
         </div>
         <div className="rounded-full bg-parchment-100 px-3 py-1 text-xs font-semibold text-ink-600">

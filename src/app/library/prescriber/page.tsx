@@ -55,6 +55,7 @@ import {
 } from "@/lib/planning";
 import { localYmd } from "@/lib/passport";
 import { ROOMS, domainLabel, roomLabel, type Room } from "@/lib/taxonomy";
+import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
 import type {
   Book,
   BookWishlistItem,
@@ -223,17 +224,21 @@ function PrescriberWorkspace() {
   );
 
   const catalogPayload = useMemo(() => {
-    return books.slice(0, 140).map((b) => ({
-      id: b.id,
-      title: b.title,
-      authors: b.authors ?? [],
-      rooms: b.rooms ?? [],
-      life_domains: b.life_domains ?? [],
-      life_stages: b.life_stages ?? [],
-      outcomes: b.outcomes ?? [],
-      pairs_with: b.pairs_with ?? [],
-      status_for_user: progressByBook.get(b.id)?.status,
-    }));
+    return books.slice(0, 140).map((b) => {
+      const sp = resolveBookSpiritualClassification(b);
+      return {
+        id: b.id,
+        title: b.title,
+        authors: b.authors ?? [],
+        rooms: b.rooms ?? [],
+        ...(sp.pillars.length > 0 ? { spiritual_pillars: sp.pillars } : {}),
+        life_domains: b.life_domains ?? [],
+        life_stages: b.life_stages ?? [],
+        outcomes: b.outcomes ?? [],
+        pairs_with: b.pairs_with ?? [],
+        status_for_user: progressByBook.get(b.id)?.status,
+      };
+    });
   }, [books, progressByBook]);
 
   const userContextPayload = useMemo(() => {

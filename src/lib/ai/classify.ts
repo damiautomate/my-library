@@ -6,6 +6,8 @@ import {
   READER_LEVELS,
   READING_MODES,
   CULTURAL_CONTEXTS,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_SUBCATEGORIES,
   OUTCOME_SUGGESTIONS,
   FIELD_SUGGESTIONS,
   LANGUAGES,
@@ -42,6 +44,8 @@ export interface ClassifiedBook {
   life_domains?: string[];
   life_stages?: string[];
   rooms?: string[];
+  spiritual_pillars?: string[];
+  spiritual_subcategories?: string[];
   reader_level?: string;
   reading_modes?: string[];
   cultural_contexts?: string[];
@@ -75,6 +79,12 @@ function buildSystemPrompt(): string {
   const contexts = Object.entries(CULTURAL_CONTEXTS)
     .map(([k, v]) => `  - ${k}: ${v}`)
     .join("\n");
+  const spiritualPillars = Object.entries(SPIRITUAL_PILLARS)
+    .map(([k, v]) => `  - ${k}: Pillar ${v.order} — ${v.label} (${v.desc})`)
+    .join("\n");
+  const spiritualSubs = Object.entries(SPIRITUAL_SUBCATEGORIES)
+    .map(([k, v]) => `  - ${k} (${v.code}, pillar: ${v.pillar}): ${v.label}`)
+    .join("\n");
   const langs = Object.entries(LANGUAGES)
     .map(([k, v]) => `  - ${k}: ${v}`)
     .join("\n");
@@ -94,6 +104,12 @@ ${stages}
 
 # rooms (multi-select; almost always 1, occasionally 2)
 ${rooms}
+
+# spiritual_pillars (multi-select; ONLY include if the book is in "chapel", has "spiritual_development" domain, or is a clearly Christian-grounded book; omit for purely secular books; almost always 1 primary pillar, occasionally 2)
+${spiritualPillars}
+
+# spiritual_subcategories (multi-select; ONLY include when spiritual_pillars is set; pick 1–2 matching sub-shelves whose pillar is in spiritual_pillars)
+${spiritualSubs}
 
 # reader_level (exactly one)
 ${levels}

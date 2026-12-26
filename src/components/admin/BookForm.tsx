@@ -107,6 +107,8 @@ export function fromBook(book: Book): BookFormValue {
     life_domains: book.life_domains ?? [],
     life_stages: book.life_stages ?? [],
     rooms: book.rooms ?? [],
+    spiritual_pillars: book.spiritual_pillars ?? [],
+    spiritual_subcategories: book.spiritual_subcategories ?? [],
     reader_level: book.reader_level ?? "intermediate",
     reading_modes: book.reading_modes ?? [],
     cultural_contexts: book.cultural_contexts ?? [],
@@ -116,11 +118,20 @@ export function fromBook(book: Book): BookFormValue {
 }
 
 /** Convert form value into a partial BookDoc ready to persist. */
-export function toBookDoc(v: BookFormValue): Partial<BookDoc> {
+export function toBookDoc(
+  v: BookFormValue,
+  existing?: Pick<Book, "spiritual_pillars" | "spiritual_subcategories"> | null,
+): Partial<BookDoc> {
   const authors = v.authors
     .split(",")
     .map((a) => a.trim())
     .filter(Boolean);
+
+  const includeSpiritual =
+    v.spiritual_pillars.length > 0 ||
+    v.spiritual_subcategories.length > 0 ||
+    (existing?.spiritual_pillars?.length ?? 0) > 0 ||
+    (existing?.spiritual_subcategories?.length ?? 0) > 0;
 
   const partial: Partial<BookDoc> = {
     title: v.title.trim(),
@@ -153,6 +164,12 @@ export function toBookDoc(v: BookFormValue): Partial<BookDoc> {
     life_domains: v.life_domains,
     life_stages: v.life_stages,
     rooms: v.rooms,
+    ...(includeSpiritual
+      ? {
+          spiritual_pillars: v.spiritual_pillars,
+          spiritual_subcategories: v.spiritual_subcategories,
+        }
+      : {}),
     reader_level: v.reader_level,
     reading_modes: v.reading_modes,
     cultural_contexts: v.cultural_contexts,
@@ -475,6 +492,8 @@ export function BookForm({
             life_domains: value.life_domains,
             life_stages: value.life_stages,
             rooms: value.rooms,
+            spiritual_pillars: value.spiritual_pillars,
+            spiritual_subcategories: value.spiritual_subcategories,
             reader_level: value.reader_level,
             reading_modes: value.reading_modes,
             cultural_contexts: value.cultural_contexts,
@@ -788,6 +807,8 @@ function AiFiller({
       maybeArr("life_domains", data.life_domains);
       maybeArr("life_stages", data.life_stages);
       maybeArr("rooms", data.rooms);
+      maybeArr("spiritual_pillars", data.spiritual_pillars);
+      maybeArr("spiritual_subcategories", data.spiritual_subcategories);
       if (data.reader_level && !next.reader_level) {
         next.reader_level = data.reader_level;
         filled.push("reader_level");

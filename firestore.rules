@@ -20,7 +20,8 @@ rules_version = '2';
 //   - reading_days: list<string> (optional, <= 5000 entries)
 //   - disabled: bool (optional, immutable for non-admins)
 //   - life_profile: map | null (optional, personal growth & Studio preferences;
-//     paper_tint: "crisp" | "warm" | "dim" | "oled")
+//     paper_tint: "crisp" | "warm" | "dim" | "oled";
+//     active_spiritual_pillar_index: number 0..20)
 //   - updated_at: timestamp | null (optional)
 //
 // Collection: invitations
@@ -39,9 +40,9 @@ rules_version = '2';
 // Fields (members read published books; admins read/write all):
 //   - title: string (required, 1..500 chars)
 //   - status: "draft" | "published" | "archived" (required)
-//   - authors, rooms, life_domains, life_stages, reading_modes,
-//     cultural_contexts, outcomes, fields, pairs_with, parent_books,
-//     child_books: list (bounded)
+//   - authors, rooms, spiritual_pillars, spiritual_subcategories, life_domains,
+//     life_stages, reading_modes, cultural_contexts, outcomes, fields,
+//     pairs_with, parent_books, child_books: list (bounded)
 //   - subtitle, description, why_this_book, language, reader_level,
 //     cover_url, pdf_url, epub_url, audio_summary_url, voice_segments,
 //     epub_chapter_map, share_enabled, share_token, desktop_doc_id,
@@ -284,6 +285,7 @@ service cloud.firestore {
           "daily_anchor_room",
           "rotating_pillars",
           "active_pillar_index",
+          "active_spiritual_pillar_index",
           "rotation_weeks_per_book",
           "sprint_cadence",
           "sprint_preferred_days",
@@ -303,6 +305,7 @@ service cloud.firestore {
         && isOptionalString(lp, "daily_anchor_room", 64)
         && isOptionalList(lp, "rotating_pillars", 20)
         && isOptionalNumberRange(lp, "active_pillar_index", 0, 100)
+        && isOptionalNumberRange(lp, "active_spiritual_pillar_index", 0, 20)
         && isOptionalNumberRange(lp, "rotation_weeks_per_book", 0, 52)
         && isOptionalEnum(lp, "sprint_cadence", ["weekly", "biweekly", "monthly", "custom"])
         && isOptionalList(lp, "sprint_preferred_days", 14)
@@ -367,7 +370,7 @@ service cloud.firestore {
     }
 
     function isValidBook(data) {
-      return data.keys().size() <= 65
+      return data.keys().size() <= 70
         && hasOnlyAllowedWriteKeys([
           "id",
           "title",
@@ -386,6 +389,8 @@ service cloud.firestore {
           "life_domains",
           "life_stages",
           "rooms",
+          "spiritual_pillars",
+          "spiritual_subcategories",
           "reader_level",
           "reading_modes",
           "cultural_contexts",
@@ -448,6 +453,8 @@ service cloud.firestore {
         && isOptionalList(data, "life_domains", 40)
         && isOptionalList(data, "life_stages", 20)
         && isOptionalList(data, "rooms", 20)
+        && isOptionalList(data, "spiritual_pillars", 10)
+        && isOptionalList(data, "spiritual_subcategories", 25)
         && isOptionalString(data, "reader_level", 64)
         && isOptionalList(data, "reading_modes", 20)
         && isOptionalList(data, "cultural_contexts", 20)

@@ -2,7 +2,11 @@
 
 import Link from "next/link";
 import type { Book } from "@/lib/types";
-import { roomLabel } from "@/lib/taxonomy";
+import {
+  SPIRITUAL_PILLARS,
+  roomLabel,
+} from "@/lib/taxonomy";
+import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
 import { BookCover } from "./BookCover";
 
 interface BookCardProps {
@@ -12,6 +16,12 @@ interface BookCardProps {
 
 export function BookCard({ book, priority = false }: BookCardProps) {
   const room = book.rooms?.[0];
+  const sp =
+    (book.rooms ?? []).includes("chapel") ||
+    (book.spiritual_pillars?.length ?? 0) > 0
+      ? resolveBookSpiritualClassification(book)
+      : null;
+  const primaryPillar = sp?.pillars?.[0];
   return (
     <Link
       href={`/book/${book.id}`}
@@ -51,8 +61,11 @@ export function BookCard({ book, priority = false }: BookCardProps) {
           </p>
         )}
         {room && (
-          <p className="mt-0.5 text-[11px] font-medium text-ink-400">
+          <p className="mt-0.5 truncate text-[11px] font-medium text-ink-400">
             {roomLabel(room).replace(/^The /, "")}
+            {primaryPillar
+              ? ` · P${SPIRITUAL_PILLARS[primaryPillar].order} ${SPIRITUAL_PILLARS[primaryPillar].shortLabel}`
+              : ""}
           </p>
         )}
       </div>

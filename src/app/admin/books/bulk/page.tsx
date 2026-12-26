@@ -501,6 +501,8 @@ function BulkContent() {
         life_domains: data.life_domains ?? [],
         life_stages: data.life_stages ?? [],
         rooms: data.rooms ?? [],
+        spiritual_pillars: data.spiritual_pillars ?? [],
+        spiritual_subcategories: data.spiritual_subcategories ?? [],
         reader_level: data.reader_level ?? "intermediate",
         reading_modes: data.reading_modes ?? [],
         cultural_contexts: data.cultural_contexts ?? [],
@@ -531,6 +533,7 @@ function BulkContent() {
       if (formValue.why_this_book) filledCount++;
       filledCount += formValue.life_domains.length;
       filledCount += formValue.rooms.length;
+      filledCount += formValue.spiritual_pillars.length;
       filledCount += formValue.life_stages.length;
       filledCount += formValue.reading_modes.length;
       filledCount += formValue.cultural_contexts.length;

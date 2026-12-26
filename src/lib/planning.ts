@@ -76,6 +76,12 @@ export async function saveLifeProfile(
     sprint_cadence: profile.sprint_cadence,
     updated_at_ms: Date.now(),
   };
+  if (profile.active_spiritual_pillar_index !== undefined) {
+    clean.active_spiritual_pillar_index = Math.max(
+      0,
+      Math.min(6, Math.round(profile.active_spiritual_pillar_index)),
+    );
+  }
   if (profile.secondary_stages) clean.secondary_stages = profile.secondary_stages;
   if (profile.worldview_preference) clean.worldview_preference = profile.worldview_preference;
   if (profile.sprint_preferred_days) clean.sprint_preferred_days = profile.sprint_preferred_days;
@@ -86,11 +92,31 @@ export async function saveLifeProfile(
   if (profile.theme_preference !== undefined) clean.theme_preference = profile.theme_preference;
   if (profile.paper_tint !== undefined) clean.paper_tint = profile.paper_tint;
 
-  await setDoc(
-    doc(db, "users", userId),
-    { life_profile: clean, updated_at: serverTimestamp() },
-    { merge: true },
-  );
+  try {
+    await setDoc(
+      doc(db, "users", userId),
+      { life_profile: clean, updated_at: serverTimestamp() },
+      { merge: true },
+    );
+  } catch (err) {
+    // Graceful fallback if Firestore security rules haven't been redeployed yet
+    // with `active_spiritual_pillar_index` in `isValidLifeProfile`.
+    const code = (err as { code?: string } | null)?.code;
+    if (
+      code === "permission-denied" &&
+      "active_spiritual_pillar_index" in clean
+    ) {
+      const { active_spiritual_pillar_index: _omit, ...fallbackClean } = clean;
+      void _omit;
+      await setDoc(
+        doc(db, "users", userId),
+        { life_profile: fallbackClean, updated_at: serverTimestamp() },
+        { merge: true },
+      );
+      return;
+    }
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------

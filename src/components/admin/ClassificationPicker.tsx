@@ -9,6 +9,10 @@ import {
   READER_LEVELS,
   READING_MODES,
   CULTURAL_CONTEXTS,
+  SPIRITUAL_PILLARS,
+  SPIRITUAL_PILLAR_KEYS,
+  SPIRITUAL_SUBCATEGORIES,
+  subcategoriesForPillar,
   OUTCOME_SUGGESTIONS,
   FIELD_SUGGESTIONS,
   type LifeDomain,
@@ -17,6 +21,8 @@ import {
   type ReaderLevel,
   type ReadingMode,
   type CulturalContext,
+  type SpiritualPillar,
+  type SpiritualSubcategory,
 } from "@/lib/taxonomy";
 import { Tag } from "@/components/ui/Tag";
 
@@ -24,6 +30,8 @@ export interface ClassificationValue {
   life_domains: LifeDomain[];
   life_stages: LifeStage[];
   rooms: Room[];
+  spiritual_pillars: SpiritualPillar[];
+  spiritual_subcategories: SpiritualSubcategory[];
   reader_level: ReaderLevel;
   reading_modes: ReadingMode[];
   cultural_contexts: CulturalContext[];
@@ -35,6 +43,8 @@ export const EMPTY_CLASSIFICATION: ClassificationValue = {
   life_domains: [],
   life_stages: [],
   rooms: [],
+  spiritual_pillars: [],
+  spiritual_subcategories: [],
   reader_level: "intermediate",
   reading_modes: [],
   cultural_contexts: [],
@@ -172,6 +182,34 @@ function FieldGroup({
 }
 
 export function ClassificationPicker({ value, onChange }: PickerProps) {
+  const isSpiritualContext =
+    value.rooms.includes("chapel") ||
+    value.life_domains.includes("spiritual_development") ||
+    value.cultural_contexts.includes("christian") ||
+    value.spiritual_pillars.length > 0;
+  const [showSpiritualOverride, setShowSpiritualOverride] = useState(false);
+  const showSpiritualFields = isSpiritualContext || showSpiritualOverride;
+
+  const availableSubcategories = value.spiritual_pillars.flatMap((p) =>
+    subcategoriesForPillar(p),
+  );
+
+  function toggleSpiritualPillar(pillar: SpiritualPillar) {
+    const nextPillars = toggle(value.spiritual_pillars, pillar);
+    // Keep only subcategories belonging to currently selected pillars
+    const validSubSet = new Set(
+      nextPillars.flatMap((p) => subcategoriesForPillar(p)),
+    );
+    const nextSubs = value.spiritual_subcategories.filter((s) =>
+      validSubSet.has(s),
+    );
+    onChange({
+      ...value,
+      spiritual_pillars: nextPillars,
+      spiritual_subcategories: nextSubs,
+    });
+  }
+
   return (
     <div className="ml-card p-6 space-y-5">
       <FieldGroup label="Life Domains" hint="Pick 1–4 primary domains">
@@ -230,6 +268,68 @@ export function ClassificationPicker({ value, onChange }: PickerProps) {
             ),
           )}
         </div>
+      </FieldGroup>
+
+      <FieldGroup
+        label="Spiritual Pillars (7-Pillar Framework)"
+        hint="For The Chapel & Christian crossover books"
+      >
+        {showSpiritualFields ? (
+          <div className="space-y-4">
+            <div className="flex flex-wrap gap-1.5">
+              {SPIRITUAL_PILLAR_KEYS.map((key) => {
+                const p = SPIRITUAL_PILLARS[key];
+                return (
+                  <PickChip
+                    key={key}
+                    label={`${p.order}. ${p.shortLabel}`}
+                    active={value.spiritual_pillars.includes(key)}
+                    tone="gold"
+                    onClick={() => toggleSpiritualPillar(key)}
+                  />
+                );
+              })}
+            </div>
+
+            {availableSubcategories.length > 0 && (
+              <div className="rounded-xl border ml-hairline bg-parchment-50/70 p-3.5 space-y-2">
+                <p className="font-mono text-[0.6rem] uppercase tracking-[0.16em] text-ink-500">
+                  Sub-shelf Detail Tags (optional)
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {availableSubcategories.map((subKey) => {
+                    const sub = SPIRITUAL_SUBCATEGORIES[subKey];
+                    return (
+                      <PickChip
+                        key={subKey}
+                        label={`${sub.code} · ${sub.shortLabel}`}
+                        active={value.spiritual_subcategories.includes(subKey)}
+                        tone="accent"
+                        onClick={() =>
+                          onChange({
+                            ...value,
+                            spiritual_subcategories: toggle(
+                              value.spiritual_subcategories,
+                              subKey,
+                            ),
+                          })
+                        }
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setShowSpiritualOverride(true)}
+            className="text-xs font-medium text-oxblood-700 hover:underline"
+          >
+            + Tag as a Christian crossover book under the 7 Spiritual Pillars
+          </button>
+        )}
       </FieldGroup>
 
       <FieldGroup label="Reader Level">

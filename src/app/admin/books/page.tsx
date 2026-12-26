@@ -11,13 +11,19 @@ import {
   Send,
   Loader2,
   Image as ImageIcon,
+  Sparkles,
 } from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { SearchBar, matchesQuery } from "@/components/library/SearchBar";
 import { Button } from "@/components/ui/Button";
-import { archiveBook, listBooks } from "@/lib/books";
-import { ROOMS } from "@/lib/taxonomy";
+import { archiveBook, clearPublishedBooksCache, listBooks } from "@/lib/books";
+import {
+  ROOMS,
+  SPIRITUAL_PILLARS,
+  spiritualPillarShortLabel,
+} from "@/lib/taxonomy";
+import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
 import type { Book, BookStatus } from "@/lib/types";
 
 export default function AdminBooksPage() {
@@ -44,6 +50,8 @@ function AdminBooksContent() {
   const [coverFixErrors, setCoverFixErrors] = useState<string[]>([]);
   const [deadCovers, setDeadCovers] = useState<Set<string>>(new Set());
   const [scanning, setScanning] = useState(false);
+  const [spiritualTagBusy, setSpiritualTagBusy] = useState(false);
+  const [spiritualTagNote, setSpiritualTagNote] = useState<string | null>(null);
 
   useEffect(() => {
     load();
@@ -98,6 +106,45 @@ function AdminBooksContent() {
   const coverless = books.filter(
     (b) => b.pdf_url && (!b.cover_url || deadCovers.has(b.id)),
   );
+
+  const untaggedSpiritual = books.filter((b) => {
+    const hasExplicit = (b.spiritual_pillars ?? []).length > 0;
+    if (hasExplicit) return false;
+    return resolveBookSpiritualClassification(b).isSpiritualBook;
+  });
+
+  async function backfillSpiritualPillars() {
+    setSpiritualTagBusy(true);
+    setSpiritualTagNote(null);
+    try {
+      const u = (await import("@/lib/firebase/client")).auth.currentUser;
+      if (!u) throw new Error("Not signed in");
+      const token = await u.getIdToken();
+      const res = await fetch("/api/books/spiritual-backfill", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Spiritual tagging failed");
+      clearPublishedBooksCache();
+      setSpiritualTagNote(
+        `Tagged ${data.updated} spiritual & crossover book${
+          data.updated === 1 ? "" : "s"
+        } into the 7-Pillar framework.`,
+      );
+      await load();
+    } catch (err) {
+      setSpiritualTagNote(
+        `Error: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setSpiritualTagBusy(false);
+    }
+  }
 
   async function backfillCovers() {
     setCoverFixBusy(true);
@@ -236,6 +283,39 @@ function AdminBooksContent() {
           ))}
         </div>
       </div>
+
+      {/* Spiritual 7-Pillar backfill — saves deterministic framework tags into Firestore */}
+      {(untaggedSpiritual.length > 0 || spiritualTagNote) && (
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-gold-50 px-4 py-3">
+          <div className="min-w-0">
+            <p className="font-sans text-sm font-semibold text-ink-900">
+              {untaggedSpiritual.length > 0
+                ? `${untaggedSpiritual.length} spiritual / crossover book${
+                    untaggedSpiritual.length === 1 ? "" : "s"
+                  } ready for 7-Pillar tagging`
+                : "Spiritual 7-Pillar catalog synced"}
+            </p>
+            <p className="mt-0.5 text-xs text-ink-600">
+              {spiritualTagNote ??
+                "Writes curated Spiritual Pillars & sub-shelf tags into Firestore (zero AI cost; keeps any manually tagged books intact)."}
+            </p>
+          </div>
+          {untaggedSpiritual.length > 0 && (
+            <Button
+              variant="outline"
+              onClick={backfillSpiritualPillars}
+              disabled={spiritualTagBusy}
+            >
+              {spiritualTagBusy ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              {spiritualTagBusy ? "Tagging…" : "Auto-tag 7 Pillars"}
+            </Button>
+          )}
+        </div>
+      )}
 
       {/* Cover backfill — only shown when there's something to fix. */}
       {(coverless.length > 0 || coverFixProgress || scanning) && (
@@ -402,7 +482,21 @@ function AdminBooksContent() {
                     {b.authors?.join(", ")}
                   </td>
                   <td className="px-4 py-3 font-mono text-[0.7rem] text-oxblood-700">
-                    {b.rooms?.[0] ? ROOMS[b.rooms[0]]?.label ?? b.rooms[0] : "—"}
+                    <div>
+                      {b.rooms?.[0] ? ROOMS[b.rooms[0]]?.label ?? b.rooms[0] : "—"}
+                    </div>
+                    {(() => {
+                      const sp = resolveBookSpiritualClassification(b);
+                      if (!sp.isSpiritualBook || sp.pillars.length === 0) return null;
+                      const first = sp.pillars[0];
+                      return (
+                        <div className="mt-0.5 font-sans text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                          P{SPIRITUAL_PILLARS[first].order} ·{" "}
+                          {spiritualPillarShortLabel(first)}
+                          {sp.source !== "explicit" ? " (auto)" : ""}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-3">
                     <StatusPill status={b.status} />

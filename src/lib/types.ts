@@ -6,6 +6,8 @@ import type {
   ReaderLevel,
   ReadingMode,
   Room,
+  SpiritualPillar,
+  SpiritualSubcategory,
 } from "./taxonomy";
 
 // ============================================================
@@ -45,6 +47,8 @@ export interface LifeProfile {
   rotating_pillars: Room[];
   /** Active index into rotating_pillars for the current cycle. */
   active_pillar_index?: number;
+  /** Active index (0..6) into the 7-Pillar Spiritual Reading Framework rotation. */
+  active_spiritual_pillar_index?: number;
   rotation_weeks_per_book: number;
   /** Cadence for Intense Reading Projects (1-2 day book sprints). */
   sprint_cadence: SprintCadence;
@@ -97,6 +101,10 @@ export interface BookDoc {
   life_domains: LifeDomain[];
   life_stages: LifeStage[];
   rooms: Room[];
+  /** Optional 7-Pillar Spiritual Reading Framework categories (for Chapel & Christian crossover books). */
+  spiritual_pillars?: SpiritualPillar[];
+  /** Optional detail sub-shelves (1A..7C) under the 7 Spiritual Pillars. */
+  spiritual_subcategories?: SpiritualSubcategory[];
   reader_level: ReaderLevel;
   reading_modes: ReadingMode[];
   cultural_contexts: CulturalContext[];

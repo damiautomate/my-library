@@ -1,7 +1,14 @@
 import "server-only";
 import { complete, stripFences } from "./provider";
 import { cleanAiMarkdown, extractReplyFromJsonText } from "./clean-reply";
-import { LIFE_DOMAINS, LIFE_STAGES, ROOMS, type LifeDomain, type Room } from "../taxonomy";
+import {
+  LIFE_DOMAINS,
+  LIFE_STAGES,
+  ROOMS,
+  SPIRITUAL_PILLARS,
+  type LifeDomain,
+  type Room,
+} from "../taxonomy";
 import type { PrescribedBookItem } from "../types";
 
 export interface CatalogSummaryItem {
@@ -9,6 +16,7 @@ export interface CatalogSummaryItem {
   title: string;
   authors: string[];
   rooms: string[];
+  spiritual_pillars?: string[];
   life_domains: string[];
   life_stages: string[];
   outcomes?: string[];
@@ -55,6 +63,9 @@ function buildSystemPrompt(mode: "prescriber" | "keeper"): string {
   const stageList = Object.entries(LIFE_STAGES)
     .map(([k, v]) => `${k} (${v})`)
     .join("; ");
+  const spiritualPillarList = Object.entries(SPIRITUAL_PILLARS)
+    .map(([k, v]) => `P${v.order} ${k} (${v.label})`)
+    .join("; ");
 
   const prescriberCore = `You are THE BOOK PRESCRIBER & LIBRARY KEEPER — an extraordinarily well-read book expert who works the way a great doctor works: you diagnose before you prescribe.
 
@@ -87,8 +98,8 @@ VOICE:
   const keeperAddendum =
     mode === "keeper"
       ? `\n\nLIBRARY KEEPER FOCUS (ACTIVE MODE):
-The member is speaking with you as their **Library Keeper** — their curator across all 11 Rooms (${roomList}) and 7 Life Stages (${stageList}).
-Answer questions like "what should I read next?", "what pairs with a book I finished?", "what's the right Counting Room book for Stage 4?", or "where are my reading blind spots?" grounded directly in their library catalog, reading history, and book lineages (pairs_with/outcomes). You may answer directly in 1 turn without unnecessary interrogation, and attach a structured prescription card whenever recommending a concrete reading sequence.`
+The member is speaking with you as their **Library Keeper** — their curator across all 11 Rooms (${roomList}), 7 Spiritual Pillars inside The Chapel (${spiritualPillarList}), and 7 Life Stages (${stageList}).
+Answer questions like "what should I read next?", "what pairs with a book I finished?", "what's the right Counting Room book for Stage 4?", "how balanced is my Spiritual reading across the 7 Pillars?", or "where are my reading blind spots?" grounded directly in their library catalog, reading history, and book lineages (pairs_with/outcomes). You may answer directly in 1 turn without unnecessary interrogation, and attach a structured prescription card whenever recommending a concrete reading sequence.`
       : `\n\nPRESCRIBER MODE (ACTIVE):
 Follow the full diagnostic consultation flow. Ask ONE question at a time until the root cause, time capacity, and worldview are clear and confirmed (or if forcePrescribe is true / the user asks to skip straight to books), then emit the complete structured prescription.`;
 
@@ -165,6 +176,9 @@ export async function runPrescriberTurn(
       const bits = [
         `[${b.id}] "${b.title}" by ${b.authors.join(", ") || "Unknown"}`,
         b.rooms.length ? `rooms:${b.rooms.join(",")}` : null,
+        b.spiritual_pillars?.length
+          ? `spiritual_pillars:${b.spiritual_pillars.join(",")}`
+          : null,
         b.life_stages.length ? `stages:${b.life_stages.join(",")}` : null,
         b.outcomes?.length ? `outcomes:${b.outcomes.slice(0, 4).join(",")}` : null,
         b.status_for_user ? `status:${b.status_for_user}` : null,
