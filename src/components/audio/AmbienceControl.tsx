@@ -437,10 +437,14 @@ export function AmbienceControl({
   book,
   voicePlaying,
   compact = false,
+  modal = false,
+  immersive = false,
 }: {
   book: Book | null;
   voicePlaying: boolean;
   compact?: boolean;
+  modal?: boolean;
+  immersive?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [activeCat, setActiveCat] = useState<AmbienceCategoryId>("all");
@@ -488,7 +492,7 @@ export function AmbienceControl({
     };
   }, [open]);
 
-  // Close popover on outside click
+  // Close popover on outside click or Escape
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
@@ -496,8 +500,19 @@ export function AmbienceControl({
         setOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [open]);
 
   const updateSettings = (patch: Partial<AmbienceSettings>) => {
@@ -600,27 +615,53 @@ export function AmbienceControl({
         aria-expanded={open}
         title="Background Music & Soundscapes (auto-ducks softly beneath narration)"
         className={
-          compact
-            ? "inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors " +
+          immersive
+            ? "inline-flex h-8 max-w-[165px] items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all " +
               (open || isActive
-                ? "bg-oxblood-50 text-oxblood-700"
-                : "text-ink-700 hover:bg-parchment-100")
-            : "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors " +
-              (open || isActive
-                ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
-                : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                ? "border-indigo-400/55 bg-indigo-500/22 text-white shadow-sm"
+                : "border-white/12 bg-white/8 text-white/90 hover:bg-white/16")
+            : compact
+              ? "inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium transition-colors " +
+                (open || isActive
+                  ? "bg-oxblood-50 text-oxblood-700"
+                  : "text-ink-700 hover:bg-parchment-100")
+              : "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors " +
+                (open || isActive
+                  ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
+                  : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
         }
       >
-        <Music2 size={12} className={isActive && voicePlaying ? "animate-pulse" : ""} />
-        {!compact && (
+        <Music2 size={12} className={"shrink-0 " + (isActive && voicePlaying ? "animate-pulse" : "")} />
+        {immersive ? (
+          <span className="truncate">
+            {isActive ? activeMeta.short : "Soundscape"}
+          </span>
+        ) : !compact ? (
           <span className="hidden sm:inline">
             {isActive ? activeMeta.short : "Ambience"}
           </span>
-        )}
+        ) : null}
       </button>
 
       {open && (
-        <div className="absolute bottom-10 right-0 z-50 flex max-h-[84vh] w-[min(448px,92vw)] flex-col gap-2.5 rounded-2xl border ml-hairline bg-surface p-3.5 shadow-paper-lg">
+        <>
+          {/* Click-outside backdrop when centered (Immersive Mode or Mobile) */}
+          <div
+            aria-hidden="true"
+            onClick={() => setOpen(false)}
+            className={
+              modal
+                ? "fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px]"
+                : "fixed inset-0 z-[70] bg-black/45 backdrop-blur-[2px] sm:hidden"
+            }
+          />
+          <div
+            className={
+              modal
+                ? "fixed left-1/2 top-1/2 z-[80] flex max-h-[min(86dvh,640px)] w-[min(456px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2.5 overflow-y-auto rounded-2xl border ml-hairline bg-surface p-3.5 text-ink-900 shadow-paper-lg"
+                : "fixed left-1/2 top-1/2 z-[80] flex max-h-[min(86dvh,620px)] w-[min(456px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2.5 overflow-y-auto rounded-2xl border ml-hairline bg-surface p-3.5 text-ink-900 shadow-paper-lg sm:absolute sm:bottom-10 sm:left-auto sm:right-0 sm:top-auto sm:max-h-[min(560px,calc(100dvh-96px))] sm:w-[min(448px,92vw)] sm:translate-x-0 sm:translate-y-0"
+            }
+          >
           {/* Header */}
           <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -803,7 +844,7 @@ export function AmbienceControl({
           </div>
 
           {/* Structured Scrollable Soundscape Library */}
-          <div className="max-h-64 min-h-[140px] flex-1 space-y-2.5 overflow-y-auto rounded-xl border ml-hairline bg-parchment-50/40 p-2">
+          <div className="max-h-56 min-h-[108px] flex-1 space-y-2.5 overflow-y-auto rounded-xl border ml-hairline bg-parchment-50/40 p-2">
             {visibleGroups.map((group) => (
               <div key={group.id} className="space-y-1">
                 <div className="flex items-center justify-between px-0.5 text-[10px] font-bold uppercase tracking-wider text-ink-500">
@@ -954,7 +995,8 @@ export function AmbienceControl({
               className="h-3.5 w-3.5 rounded accent-oxblood-600"
             />
           </label>
-        </div>
+          </div>
+        </>
       )}
     </div>
   );

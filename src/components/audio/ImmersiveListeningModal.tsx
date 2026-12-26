@@ -112,6 +112,7 @@ export function ImmersiveListeningModal({
   const [savedKeys, setSavedKeys] = useState<Set<string>>(() => new Set());
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [sleepModalOpen, setSleepModalOpen] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -298,6 +299,10 @@ export function ImmersiveListeningModal({
       }
       if (e.key === "Escape") {
         e.preventDefault();
+        if (sleepModalOpen) {
+          setSleepModalOpen(false);
+          return;
+        }
         onClose();
       } else if (e.key === " ") {
         e.preventDefault();
@@ -324,7 +329,7 @@ export function ImmersiveListeningModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose, onTogglePlay, onStepSentence, cycleCaption, handleTogglePin, handleSaveQuote, activeSentIdx, chooseStyle]);
+  }, [open, sleepModalOpen, onClose, onTogglePlay, onStepSentence, cycleCaption, handleTogglePin, handleSaveQuote, activeSentIdx, chooseStyle]);
 
   // 60fps Audio-Reactive Canvas Renderer
   useEffect(() => {
@@ -626,9 +631,9 @@ export function ImmersiveListeningModal({
         </div>
       )}
 
-      {/* Top Bar */}
-      <header className="relative z-10 flex flex-wrap items-center justify-between gap-2 px-4 pt-4 sm:px-6">
-        <div className="flex min-w-0 max-w-xs items-center gap-2.5">
+      {/* Top Bar — Clean 2-row layout on phones, single sleek bar on desktop */}
+      <header className="relative z-20 flex flex-wrap items-center justify-between gap-2 px-3.5 pt-3.5 sm:px-6 sm:pt-4">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:max-w-xs sm:flex-initial">
           <div
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-xs font-extrabold text-white shadow-lg"
             style={{ background: `linear-gradient(135deg, ${palette.primary}, ${palette.secondary})` }}
@@ -645,40 +650,42 @@ export function ImmersiveListeningModal({
           </div>
         </div>
 
-        {/* 5-Style Switcher Pills */}
+        {/* 5-Style Switcher Pills (centered on its own row on narrow phones) */}
         <nav
           aria-label="Immersive visual styles"
-          className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-slate-900/60 p-1 backdrop-blur-xl"
+          className="order-3 flex w-full justify-center sm:order-none sm:w-auto"
         >
-          {STYLES.map((st) => (
-            <button
-              key={st.id}
-              type="button"
-              onClick={() => chooseStyle(st.id)}
-              title={st.title}
-              className={
-                "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-all " +
-                (style === st.id
-                  ? "bg-white/18 text-white shadow-sm"
-                  : "text-white/60 hover:bg-white/10 hover:text-white")
-              }
-            >
-              <span>{st.emoji}</span>
-              <span className="hidden sm:inline">{st.label}</span>
-            </button>
-          ))}
+          <div className="inline-flex items-center gap-1 rounded-full border border-white/12 bg-slate-900/60 p-1 backdrop-blur-xl">
+            {STYLES.map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => chooseStyle(st.id)}
+                title={st.title}
+                className={
+                  "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-all " +
+                  (style === st.id
+                    ? "bg-white/18 text-white shadow-sm"
+                    : "text-white/60 hover:bg-white/10 hover:text-white")
+                }
+              >
+                <span>{st.emoji}</span>
+                <span className="hidden sm:inline">{st.label}</span>
+              </button>
+            ))}
+          </div>
         </nav>
 
         {/* Right Top Controls */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             type="button"
             onClick={cycleCaption}
             title="Cycle Lyrics / Subtitle / Pure Visual (C)"
-            className="inline-flex h-8 items-center gap-1 rounded-full border border-white/12 bg-white/8 px-3 text-xs font-semibold text-white/90 hover:bg-white/16"
+            className="inline-flex h-8 items-center gap-1 rounded-full border border-white/12 bg-white/8 px-2.5 text-xs font-semibold text-white/90 hover:bg-white/16 sm:px-3"
           >
             <span>💬</span>
-            <span>{capLabel}</span>
+            <span className="hidden xs:inline sm:inline">{capLabel}</span>
           </button>
           <button
             type="button"
@@ -692,7 +699,7 @@ export function ImmersiveListeningModal({
             type="button"
             onClick={onClose}
             title="Return to Book PDF (Esc)"
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-indigo-400/45 bg-indigo-500/25 px-3 text-xs font-semibold text-white hover:bg-indigo-500/40"
+            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-indigo-400/45 bg-indigo-500/25 px-2.5 text-xs font-semibold text-white hover:bg-indigo-500/40 sm:px-3"
           >
             <BookOpen size={13} />
             <span>Book</span>
@@ -945,8 +952,96 @@ export function ImmersiveListeningModal({
         )}
       </main>
 
+      {/* Inline Centered Sleep Timer Dialog (keeps you right inside Immersive Mode!) */}
+      {sleepModalOpen && (
+        <>
+          <div
+            aria-hidden="true"
+            onClick={() => setSleepModalOpen(false)}
+            className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px]"
+          />
+          <div
+            role="dialog"
+            aria-label="Sleep Timer"
+            className="fixed left-1/2 top-1/2 z-[80] w-[min(340px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-white/15 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur-xl"
+          >
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-sm font-semibold">
+                <Moon size={14} className="text-indigo-300" />
+                Sleep Timer
+              </span>
+              <button
+                type="button"
+                onClick={() => setSleepModalOpen(false)}
+                className="rounded-lg px-2 py-0.5 text-xs text-white/60 hover:bg-white/10 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+            {studioState?.sleepLabel && (
+              <div className="mt-3 flex items-center justify-between rounded-xl border border-indigo-400/35 bg-indigo-500/20 px-3 py-2 text-xs">
+                <span className="font-semibold text-indigo-100">Active: {studioState.sleepLabel}</span>
+                <div className="flex items-center gap-1.5">
+                  {studioState.sleepHasDeadline && (
+                    <button
+                      type="button"
+                      onClick={() => studioHandle?.extendSleepMinutes(5)}
+                      className="rounded-lg bg-white/15 px-2 py-0.5 font-semibold hover:bg-white/25"
+                    >
+                      +5m
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      studioHandle?.clearSleep();
+                      showToast("🌙 Sleep timer turned off");
+                    }}
+                    className="rounded-lg bg-rose-500/80 px-2 py-0.5 font-semibold hover:bg-rose-500"
+                  >
+                    Off
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="mt-3 grid grid-cols-3 gap-1.5">
+              {[5, 10, 15, 30, 45, 60].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    studioHandle?.setSleepMinutes(m);
+                    setSleepModalOpen(false);
+                    showToast(`🌙 Sleep timer set for ${m} min`);
+                  }}
+                  className="rounded-xl border border-white/12 bg-white/8 py-2 text-xs font-semibold hover:bg-white/18"
+                >
+                  {m} min
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                studioHandle?.toggleSleepEndChapter();
+                setSleepModalOpen(false);
+                showToast("📖 Will pause at end of chapter");
+              }}
+              className={
+                "mt-2 w-full rounded-xl border py-2 text-xs font-semibold transition-colors " +
+                (studioState?.sleepEndChapter
+                  ? "border-indigo-400 bg-indigo-500 text-white"
+                  : "border-white/12 bg-white/8 text-white/90 hover:bg-white/16")
+              }
+            >
+              📖 Stop at End of Current Chapter
+            </button>
+          </div>
+        </>
+      )}
+
       {/* Bottom Transport Dock */}
-      <footer className="relative z-10 mx-auto w-full max-w-3xl px-4 pb-4 sm:pb-5">
+      <footer className="relative z-20 mx-auto w-full max-w-3xl px-3.5 pb-4 sm:px-4 sm:pb-5">
         <div className="mb-2.5 flex items-center gap-2.5 px-1">
           <span className="font-mono text-[11px] text-white/55">p.{activePage}</span>
           <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/15">
@@ -962,9 +1057,9 @@ export function ImmersiveListeningModal({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/12 bg-slate-950/65 px-3 py-2.5 backdrop-blur-xl">
-          {/* Left: Ambience Popover + Pin + AI Re-score */}
+          {/* Left: Centered-Modal Soundscapes + Pin + AI Re-score */}
           <div className="flex items-center gap-1.5">
-            <AmbienceControl book={book} voicePlaying={playing} />
+            <AmbienceControl book={book} voicePlaying={playing} modal immersive />
             <button
               type="button"
               onClick={handleTogglePin}
@@ -994,8 +1089,8 @@ export function ImmersiveListeningModal({
             )}
           </div>
 
-          {/* Center: Transport */}
-          <div className="flex items-center gap-2">
+          {/* Center: Transport (top centered row on narrow phones for 1-thumb control!) */}
+          <div className="order-first flex w-full items-center justify-center gap-3 pb-1 sm:order-none sm:w-auto sm:gap-2 sm:pb-0">
             <button
               type="button"
               onClick={() => onStepSentence(-1)}
@@ -1022,7 +1117,7 @@ export function ImmersiveListeningModal({
             </button>
           </div>
 
-          {/* Right: Speed + Save Quote + Sleep */}
+          {/* Right: Speed + Save Quote + Inline Sleep */}
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -1043,9 +1138,14 @@ export function ImmersiveListeningModal({
             </button>
             <button
               type="button"
-              onClick={onOpenSleep}
+              onClick={() => (studioHandle ? setSleepModalOpen(true) : onOpenSleep())}
               title="Sleep Timer"
-              className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/12 bg-white/8 px-2.5 text-xs font-semibold text-white/90 hover:bg-white/16"
+              className={
+                "inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition-colors " +
+                (studioState?.sleepLabel
+                  ? "border-indigo-400/55 bg-indigo-500/25 text-indigo-100"
+                  : "border-white/12 bg-white/8 text-white/90 hover:bg-white/16")
+              }
             >
               <Moon size={12} />
               {studioState?.sleepLabel && <span className="hidden sm:inline">{studioState.sleepLabel}</span>}
