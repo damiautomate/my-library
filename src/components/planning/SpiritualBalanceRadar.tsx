@@ -3,9 +3,24 @@
 import type { SpiritualPillarMetric } from "@/lib/spiritual-framework";
 import type { SpiritualPillar } from "@/lib/taxonomy";
 
+function radarSubLabel(m: SpiritualPillarMetric): string {
+  const parts: string[] = [];
+  const finishedLike = m.completedCount + m.reflectCount;
+  if (finishedLike > 0) parts.push(`${finishedLike} read`);
+  if (m.readingCount + m.pausedCount > 0) {
+    parts.push(`${m.readingCount + m.pausedCount} active`);
+  }
+  if (parts.length === 0) {
+    if (m.libraryCount > 0) return `0 read · ${m.libraryCount} site`;
+    if (m.pcOnlyCount > 0) return `0 site · ${m.pcOnlyCount} PC`;
+    return "0 books";
+  }
+  return parts.join(" · ");
+}
+
 /**
- * Pure SVG 7-axis Spiritual Growth Radar for The Chapel's 7-Pillar Holistic
- * Christian Reading Framework. Every pillar axis & vertex is interactive.
+ * Pure SVG 7-axis Spiritual Growth Radar weighted primarily by completed books,
+ * then 95% read-awaiting-reflection books, then in-progress reading %.
  */
 export function SpiritualBalanceRadar({
   metrics,
@@ -17,10 +32,10 @@ export function SpiritualBalanceRadar({
   onSelectPillar: (pillar: SpiritualPillar) => void;
 }) {
   const width = 390;
-  const height = 340;
+  const height = 330;
   const cx = width / 2;
   const cy = height / 2 + 4;
-  const maxR = 104;
+  const maxR = 102;
   const rings = [25, 50, 75, 100];
   const n = metrics.length || 1;
 
@@ -32,7 +47,7 @@ export function SpiritualBalanceRadar({
 
   const dataPolygon = metrics
     .map((m, i) => {
-      const [x, y] = pointAt(i, Math.max(8, m.score));
+      const [x, y] = pointAt(i, Math.max(7, m.score));
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(" ");
@@ -41,11 +56,10 @@ export function SpiritualBalanceRadar({
     <div className="flex flex-col items-center">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="w-full max-w-[360px] select-none overflow-visible"
+        className="w-full max-w-[355px] select-none overflow-visible"
         role="img"
         aria-label="7-Pillar Spiritual Reading Balance Radar"
       >
-        {/* Concentric 7-sided rings */}
         {rings.map((ring) => {
           const pts = metrics
             .map((_, i) =>
@@ -67,10 +81,9 @@ export function SpiritualBalanceRadar({
           );
         })}
 
-        {/* Axes + Interactive Labels */}
         {metrics.map((m, i) => {
           const [ex, ey] = pointAt(i, 100);
-          const [lx, ly] = pointAt(i, 128);
+          const [lx, ly] = pointAt(i, 127);
           const anchor =
             Math.abs(lx - cx) < 14 ? "middle" : lx > cx ? "start" : "end";
           const isSelected = selectedPillar === m.pillar;
@@ -83,7 +96,9 @@ export function SpiritualBalanceRadar({
                 x2={ex}
                 y2={ey}
                 stroke="currentColor"
-                strokeOpacity={isSelected ? 0.45 : m.isActiveRotation ? 0.3 : 0.12}
+                strokeOpacity={
+                  isSelected ? 0.45 : m.isActiveRotation ? 0.3 : 0.12
+                }
                 strokeWidth={isSelected ? 1.6 : 1}
                 className={
                   isSelected
@@ -96,7 +111,7 @@ export function SpiritualBalanceRadar({
               <g
                 role="button"
                 tabIndex={0}
-                aria-label={`Pillar ${m.order}: ${m.label}. ${m.pagesRead} pages read across ${m.libraryCount} books.`}
+                aria-label={`Pillar ${m.order}: ${m.shortLabel}`}
                 onClick={() => onSelectPillar(m.pillar)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
@@ -119,7 +134,7 @@ export function SpiritualBalanceRadar({
                         ? "fill-amber-600 font-bold dark:fill-amber-400"
                         : m.isNeglected
                           ? "fill-ink-400 font-medium hover:fill-ink-700"
-                          : "fill-ink-700 font-semibold hover:fill-ink-900")
+                          : "fill-ink-800 font-semibold hover:fill-ink-900")
                   }
                 >
                   {m.order}. {m.shortLabel}
@@ -131,19 +146,19 @@ export function SpiritualBalanceRadar({
                   dominantBaseline="middle"
                   className="fill-ink-400 font-mono text-[8.5px]"
                 >
-                  {m.pagesRead > 0 ? `${m.pagesRead}p · ` : ""}
-                  {m.libraryCount} bk{m.libraryCount === 1 ? "" : "s"}
+                  {radarSubLabel(m)}
                 </text>
                 <title>
-                  Pillar {m.order}: {m.label} — {m.pagesRead} pages read ·{" "}
-                  {m.libraryCount} book(s)
+                  P{m.order} {m.shortLabel}: {m.completedCount} completed ·{" "}
+                  {m.reflectCount} awaiting reflection · {m.readingCount}{" "}
+                  reading · {m.unreadSiteCount} unread on site · {m.pcOnlyCount}{" "}
+                  on PC
                 </title>
               </g>
             </g>
           );
         })}
 
-        {/* Filled Spiritual Data Polygon */}
         <polygon
           points={dataPolygon}
           className="fill-amber-500/20 stroke-amber-500"
@@ -151,9 +166,8 @@ export function SpiritualBalanceRadar({
           strokeLinejoin="round"
         />
 
-        {/* Interactive Data Vertices */}
         {metrics.map((m, i) => {
-          const [x, y] = pointAt(i, Math.max(8, m.score));
+          const [x, y] = pointAt(i, Math.max(7, m.score));
           const isSelected = selectedPillar === m.pillar;
           return (
             <g
@@ -165,7 +179,7 @@ export function SpiritualBalanceRadar({
                 <circle
                   cx={x}
                   cy={y}
-                  r={9}
+                  r={8.5}
                   className={
                     isSelected
                       ? "fill-oxblood-600/20 stroke-oxblood-600/60"
@@ -177,31 +191,28 @@ export function SpiritualBalanceRadar({
               <circle
                 cx={x}
                 cy={y}
-                r={isSelected ? 5.2 : m.isActiveRotation ? 4.8 : 3.7}
+                r={isSelected ? 5 : m.isActiveRotation ? 4.6 : 3.6}
                 className={
                   isSelected
                     ? "fill-oxblood-600 stroke-surface"
                     : m.isNeglected
                       ? "fill-parchment-200 stroke-ink-400"
-                      : m.isActiveRotation
-                        ? "fill-amber-400 stroke-amber-700"
-                        : "fill-amber-500 stroke-surface"
+                      : m.completedCount > 0
+                        ? "fill-forest-600 stroke-surface"
+                        : "fill-amber-400 stroke-amber-700"
                 }
                 strokeWidth={1.6}
               >
                 <title>
-                  Pillar {m.order}: {m.label} — {m.pagesRead} pages ·{" "}
-                  {m.libraryCount} book(s) (click to inspect)
+                  P{m.order} {m.shortLabel}: {m.completedCount} completed,{" "}
+                  {m.reflectCount} read (reflect), {m.readingCount} reading (
+                  {m.pagesRead} pp.)
                 </title>
               </circle>
             </g>
           );
         })}
       </svg>
-
-      <p className="mt-0.5 text-[11px] text-ink-400">
-        Click any pillar on the chart to inspect sub-shelves &amp; books
-      </p>
     </div>
   );
 }

@@ -63,10 +63,10 @@ export async function POST(req: NextRequest) {
 
   for (const docSnap of snap.docs) {
     const data = docSnap.data() as Partial<BookDoc>;
-    const alreadyTagged =
-      Array.isArray(data.spiritual_pillars) &&
-      data.spiritual_pillars.length > 0;
-    if (alreadyTagged && !force) continue;
+    const inChapel = (data.rooms ?? []).includes("chapel");
+    const isSecularOnly =
+      (data.cultural_contexts ?? []).includes("secular") &&
+      !(data.cultural_contexts ?? []).includes("christian");
 
     const resolved = resolveBookSpiritualClassification({
       title: data.title ?? "",
@@ -77,9 +77,26 @@ export async function POST(req: NextRequest) {
       life_domains: data.life_domains ?? [],
       cultural_contexts: data.cultural_contexts ?? [],
       outcomes: data.outcomes ?? [],
-      spiritual_pillars: force ? undefined : data.spiritual_pillars,
-      spiritual_subcategories: force ? undefined : data.spiritual_subcategories,
+      spiritual_pillars: undefined,
+      spiritual_subcategories: undefined,
     });
+
+    const alreadyTagged =
+      Array.isArray(data.spiritual_pillars) &&
+      data.spiritual_pillars.length > 0;
+
+    // Clean up any accidentally auto-tagged secular non-Chapel book (e.g. Pragmatism)
+    if (alreadyTagged && !inChapel && isSecularOnly && !resolved.isSpiritualBook) {
+      updates.push({
+        id: docSnap.id,
+        title: data.title ?? docSnap.id,
+        pillars: [],
+        subcategories: [],
+      });
+      continue;
+    }
+
+    if (alreadyTagged && !force) continue;
 
     if (resolved.isSpiritualBook && resolved.pillars.length > 0) {
       updates.push({

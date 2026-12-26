@@ -15,6 +15,10 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase/client";
 import { localYmd } from "./passport";
+import {
+  classifyBookReadingState,
+  type BookReadingSummary,
+} from "./spiritual-framework";
 import { ROOMS, type Room } from "./taxonomy";
 import type {
   Book,
@@ -382,12 +386,25 @@ export interface RoomBalanceMetric {
   shortLabel: string;
   desc: string;
   libraryCount: number;
+  completedCount: number;
+  reflectCount: number;
+  readingCount: number;
+  unreadCount: number;
   activeOrFinishedCount: number;
   pagesRead: number;
-  /** Normalized 0..100 balance score for SVG Radar display */
+  creditPoints: number;
+  /** Normalized 0..100 balance score weighted primarily by Completed -> Reflect -> Reading % */
   score: number;
   isAnchor: boolean;
   isNeglected: boolean;
+  engagedBooks: Array<{
+    book: Book;
+    reading: BookReadingSummary;
+  }>;
+  allBooks: Array<{
+    book: Book;
+    reading: BookReadingSummary;
+  }>;
 }
 
 const CORE_BALANCE_ROOMS: Room[] = [
@@ -422,51 +439,105 @@ export function computeRoomBalance(
   progressDocs: ReadingProgressDoc[],
   anchorRoom: Room = "chapel",
 ): RoomBalanceMetric[] {
-  const bookMap = new Map(books.map((b) => [b.id, b]));
-  const libCounts: Record<string, number> = {};
-  const activeCounts: Record<string, number> = {};
-  const pageSums: Record<string, number> = {};
+  const progMap = new Map(progressDocs.map((p) => [p.book_id, p]));
+  const buckets: Record<
+    string,
+    {
+      libraryCount: number;
+      completedCount: number;
+      reflectCount: number;
+      readingCount: number;
+      unreadCount: number;
+      pagesRead: number;
+      creditPoints: number;
+      allBooks: Array<{ book: Book; reading: BookReadingSummary }>;
+    }
+  > = {};
+
+  for (const r of CORE_BALANCE_ROOMS) {
+    buckets[r] = {
+      libraryCount: 0,
+      completedCount: 0,
+      reflectCount: 0,
+      readingCount: 0,
+      unreadCount: 0,
+      pagesRead: 0,
+      creditPoints: 0,
+      allBooks: [],
+    };
+  }
 
   for (const b of books) {
+    const reading = classifyBookReadingState(b, progMap.get(b.id));
     for (const r of b.rooms ?? []) {
-      libCounts[r] = (libCounts[r] ?? 0) + 1;
-    }
-  }
-
-  for (const p of progressDocs) {
-    const b = bookMap.get(p.book_id);
-    if (!b) continue;
-    const pages =
-      p.status === "finished"
-        ? (b.page_count ?? p.max_page_reached ?? p.current_page ?? 120)
-        : Math.max(0, (p.max_page_reached ?? p.current_page ?? 1) - 1);
-    if (p.status === "finished" || p.status === "currently_reading" || pages >= 3) {
-      for (const r of b.rooms ?? []) {
-        activeCounts[r] = (activeCounts[r] ?? 0) + (p.status === "finished" ? 2 : 1);
-        pageSums[r] = (pageSums[r] ?? 0) + pages;
+      const bucket = buckets[r];
+      if (!bucket) continue;
+      bucket.libraryCount += 1;
+      if (reading.state === "completed") bucket.completedCount += 1;
+      else if (reading.state === "reflect") bucket.reflectCount += 1;
+      else if (reading.state === "reading" || reading.state === "paused") {
+        bucket.readingCount += 1;
+      } else {
+        bucket.unreadCount += 1;
       }
+      bucket.pagesRead += reading.pagesRead;
+      bucket.creditPoints += reading.creditPoints;
+      bucket.allBooks.push({ book: b, reading });
     }
   }
 
-  const maxRaw = Math.max(
-    1,
-    ...CORE_BALANCE_ROOMS.map((r) => (activeCounts[r] ?? 0) * 100 + (pageSums[r] ?? 0)),
+  const stateOrder = {
+    completed: 0,
+    reflect: 1,
+    reading: 2,
+    paused: 3,
+    not_started: 4,
+  } as const;
+
+  const maxPts = Math.max(
+    100,
+    ...CORE_BALANCE_ROOMS.map((r) => buckets[r].creditPoints),
   );
 
   return CORE_BALANCE_ROOMS.map((room) => {
-    const raw = (activeCounts[room] ?? 0) * 100 + (pageSums[room] ?? 0);
-    const score = raw === 0 ? 0 : Math.min(100, Math.max(18, Math.round((raw / maxRaw) * 100)));
+    const b = buckets[room];
+    b.allBooks.sort((a, c) => {
+      const d = stateOrder[a.reading.state] - stateOrder[c.reading.state];
+      if (d !== 0) return d;
+      if (c.reading.creditPoints !== a.reading.creditPoints) {
+        return c.reading.creditPoints - a.reading.creditPoints;
+      }
+      return a.book.title.localeCompare(c.book.title);
+    });
+    const engagedBooks = b.allBooks.filter(
+      (x) => x.reading.state !== "not_started",
+    );
+    const score =
+      b.creditPoints === 0
+        ? 0
+        : Math.min(
+            100,
+            Math.max(14, Math.round((b.creditPoints / maxPts) * 100)),
+          );
     return {
       room,
       label: ROOMS[room].label,
       shortLabel: SHORT_ROOM_LABELS[room],
       desc: ROOMS[room].desc,
-      libraryCount: libCounts[room] ?? 0,
-      activeOrFinishedCount: activeCounts[room] ?? 0,
-      pagesRead: pageSums[room] ?? 0,
+      libraryCount: b.libraryCount,
+      completedCount: b.completedCount,
+      reflectCount: b.reflectCount,
+      readingCount: b.readingCount,
+      unreadCount: b.unreadCount,
+      activeOrFinishedCount:
+        b.completedCount * 2 + b.reflectCount * 2 + b.readingCount,
+      pagesRead: b.pagesRead,
+      creditPoints: b.creditPoints,
       score,
       isAnchor: room === anchorRoom,
-      isNeglected: raw === 0,
+      isNeglected: b.creditPoints === 0,
+      engagedBooks,
+      allBooks: b.allBooks,
     };
   });
 }
