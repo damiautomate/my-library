@@ -703,3 +703,84 @@ export interface BookWishlistDoc {
 }
 
 export type BookWishlistItem = BookWishlistDoc & { id: string };
+
+// ============================================================
+// GROWTH DIAGNOSTIC, LIVED-STRENGTH RADAR & RE-CHECK ENGINE
+// ============================================================
+export interface DiagnosedSpiritualWeakness {
+  pillar: SpiritualPillar;
+  subcategory: SpiritualSubcategory;
+  /** 0..100 lived strength score (lower = greater need for light). */
+  score: number;
+  prev_score?: number;
+  diagnosis_label: string;
+  symptom_echo: string;
+}
+
+export interface SpiritualCheckupState {
+  pillar_scores: Partial<Record<SpiritualPillar, number>>;
+  prev_pillar_scores?: Partial<Record<SpiritualPillar, number>>;
+  subcategory_scores: Partial<Record<SpiritualSubcategory, number>>;
+  prev_subcategory_scores?: Partial<Record<SpiritualSubcategory, number>>;
+  top_weaknesses: DiagnosedSpiritualWeakness[];
+  answers: Record<string, string | number>;
+  assessed_at_ms: number;
+  checkup_count: number;
+}
+
+export interface DiagnosedRoomWeakness {
+  room: Room;
+  score: number;
+  prev_score?: number;
+  diagnosis_label: string;
+}
+
+export interface LifeAreaPulseState {
+  room_scores: Partial<Record<Room, number>>;
+  prev_room_scores?: Partial<Record<Room, number>>;
+  top_weak_rooms: DiagnosedRoomWeakness[];
+  answers: Record<string, number>;
+  assessed_at_ms: number;
+  checkup_count: number;
+}
+
+export interface GrowthTargetItem {
+  id: string;
+  scope: "spiritual" | "life";
+  pillar?: SpiritualPillar;
+  subcategory?: SpiritualSubcategory;
+  room?: Room;
+  book_id?: string | null;
+  book_title: string;
+  why_reading: string;
+  action_experiment?: string;
+  baseline_score: number;
+  current_score: number;
+  recheck_count: number;
+  status: "active" | "improved" | "needs_new_angle";
+  started_at_ms: number;
+  last_rechecked_at_ms?: number;
+}
+
+export interface AssessmentHistoryEntry {
+  at_ms: number;
+  kind:
+    | "spiritual_full"
+    | "spiritual_recheck"
+    | "life_pulse"
+    | "life_recheck";
+  focus_key?: string;
+  focus_label?: string;
+  before_score?: number;
+  after_score?: number;
+}
+
+export interface GrowthAssessmentDoc {
+  user_id: string;
+  spiritual?: SpiritualCheckupState | null;
+  life_areas?: LifeAreaPulseState | null;
+  growth_targets?: GrowthTargetItem[];
+  history?: AssessmentHistoryEntry[];
+  created_at?: Timestamp;
+  updated_at?: Timestamp;
+}

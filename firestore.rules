@@ -128,6 +128,17 @@ rules_version = '2';
 //     suggested_domain, priority, status, acquired_book_id,
 //     created_at, updated_at
 //
+// Collection: growth_assessments
+// Document ID: {userId} (Firebase Auth UID, matches request.auth.uid)
+// Fields (owner CRUD where userId == request.auth.uid and user_id == userId; admin read & delete):
+//   - user_id: string (required, 1..128 chars, == userId, immutable)
+//   - spiritual: map | null (optional, <= 25 keys)
+//   - life_areas: map | null (optional, <= 25 keys)
+//   - growth_targets: list (optional, <= 60 items)
+//   - history: list (optional, <= 60 items)
+//   - created_at: timestamp | null (optional)
+//   - updated_at: timestamp | null (optional)
+//
 // Collection: settings & voice_samples
 // Client access: Denied (Admin SDK only)
 //
@@ -849,6 +860,27 @@ service cloud.firestore {
         && isOptionalTimestamp(data, "updated_at");
     }
 
+    function isValidGrowthAssessment(data, userId) {
+      return data.keys().size() <= 12
+        && hasOnlyAllowedWriteKeys([
+          "user_id",
+          "spiritual",
+          "life_areas",
+          "growth_targets",
+          "history",
+          "created_at",
+          "updated_at"
+        ])
+        && isRequiredString(data, "user_id", 1, 128)
+        && data.user_id == userId
+        && isOptionalMap(data, "spiritual", 25)
+        && isOptionalMap(data, "life_areas", 25)
+        && isOptionalList(data, "growth_targets", 60)
+        && isOptionalList(data, "history", 60)
+        && isOptionalTimestamp(data, "created_at")
+        && isOptionalTimestamp(data, "updated_at");
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -1009,6 +1041,17 @@ service cloud.firestore {
                       || (isAdmin() && userIdNotModified())
                     );
       allow delete: if isDocUserOwner();
+    }
+
+    // GROWTH ASSESSMENTS — private Growth Checkup, Lived-Strength Radar, and
+    // Before/After Re-Check diagnostics keyed by the member's UID.
+    match /growth_assessments/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      allow create: if isOwner(userId) && isValidGrowthAssessment(request.resource.data, userId);
+      allow update: if isOwner(userId)
+                    && userIdNotModified()
+                    && isValidGrowthAssessment(request.resource.data, userId);
+      allow delete: if isOwner(userId) || isAdmin();
     }
 
     // SETTINGS & SERVER CACHES — strictly inaccessible from client (Admin SDK only).

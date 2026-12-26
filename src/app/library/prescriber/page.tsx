@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowUp,
   BookMarked,
@@ -56,9 +56,12 @@ import {
 import { localYmd } from "@/lib/passport";
 import { ROOMS, domainLabel, roomLabel, type Room } from "@/lib/taxonomy";
 import { resolveBookSpiritualClassification } from "@/lib/spiritual-framework";
+import { getCachedGrowthAssessment, watchGrowthAssessment } from "@/lib/growth-assessments";
+import { buildPrescriberCheckupPrompt } from "@/lib/growth-diagnostic";
 import type {
   Book,
   BookWishlistItem,
+  GrowthAssessmentDoc,
   PrescribedBookItem,
   PrescriberMessage,
   Prescription,
@@ -141,7 +144,15 @@ export default function PrescriberPage() {
   return (
     <AuthGuard>
       <Header />
-      <PrescriberWorkspace />
+      <Suspense
+        fallback={
+          <main className="mx-auto max-w-6xl px-6 py-12 text-sm text-ink-500">
+            Opening The Book Prescriber…
+          </main>
+        }
+      >
+        <PrescriberWorkspace />
+      </Suspense>
     </AuthGuard>
   );
 }
@@ -149,12 +160,17 @@ export default function PrescriberPage() {
 function PrescriberWorkspace() {
   const { firebaseUser, userDoc, isAdmin } = useAuth();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const fromCheckup = searchParams.get("fromCheckup");
+  const checkupPrefilledRef = useRef(false);
 
   const [tab, setTab] = useState<ActiveTab>("prescriber");
   const [books, setBooks] = useState<Book[]>([]);
   const [progressDocs, setProgressDocs] = useState<ReadingProgressDoc[]>([]);
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [wishlist, setWishlist] = useState<BookWishlistItem[]>([]);
+  const [growthAssessment, setGrowthAssessment] =
+    useState<GrowthAssessmentDoc | null>(null);
 
   const [activeRxId, setActiveRxId] = useState<string | null>(null);
   const [draftMessages, setDraftMessages] = useState<PrescriberMessage[]>([]);
@@ -191,9 +207,40 @@ function PrescriberWorkspace() {
       watchUserProgress(firebaseUser.uid, setProgressDocs),
       watchUserPrescriptions(firebaseUser.uid, setPrescriptions),
       watchUserWishlist(firebaseUser.uid, setWishlist),
+      watchGrowthAssessment(firebaseUser.uid, setGrowthAssessment),
     ];
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser]);
+
+  // Pre-load Growth Checkup diagnostic summary when arriving via ?fromCheckup=spiritual|life
+  useEffect(() => {
+    if (
+      !firebaseUser ||
+      checkupPrefilledRef.current ||
+      (fromCheckup !== "spiritual" && fromCheckup !== "life")
+    ) {
+      return;
+    }
+    const src = growthAssessment ?? getCachedGrowthAssessment(firebaseUser.uid);
+    if (!src) return;
+    if (fromCheckup === "spiritual" && !src.spiritual) return;
+    if (fromCheckup === "life" && !src.life_areas) return;
+
+    checkupPrefilledRef.current = true;
+    setTab("prescriber");
+    setActiveRxId(null);
+    setDraftMessages([]);
+    setInput(
+      buildPrescriberCheckupPrompt({
+        scope: fromCheckup,
+        spiritual: src.spiritual,
+        lifeAreas: src.life_areas,
+      }),
+    );
+    flash(
+      "Loaded your Growth Checkup results below — hit Send (or add a personal note) to begin!",
+    );
+  }, [firebaseUser, fromCheckup, growthAssessment]);
 
   const activeRx = useMemo(
     () => prescriptions.find((p) => p.id === activeRxId) ?? null,

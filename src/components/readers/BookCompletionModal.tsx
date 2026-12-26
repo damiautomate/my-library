@@ -13,7 +13,7 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { watchBookNotes } from "@/lib/notes";
+import { createNote, emptyAnchor, watchBookNotes } from "@/lib/notes";
 import { saveProgress, submitCompletionReflection } from "@/lib/progress";
 import type {
   Book,
@@ -48,6 +48,7 @@ export function BookCompletionModal({
   const [coreThesis, setCoreThesis] = useState("");
   const [lessonsLearned, setLessonsLearned] = useState("");
   const [actionCommitments, setActionCommitments] = useState("");
+  const [pushActionsToCoach, setPushActionsToCoach] = useState(true);
   const [rating, setRating] = useState<number | null>(null);
   const [draftStatus, setDraftStatus] = useState<"idle" | "saving" | "saved">("idle");
   const [submitting, setSubmitting] = useState(false);
@@ -208,6 +209,32 @@ export function BookCompletionModal({
     };
     try {
       await submitCompletionReflection(userId, book.id, payload);
+
+      // Push concrete Action Commitments straight into Coach & Actions checklist (deduped)
+      if (pushActionsToCoach && actionCommitments.trim()) {
+        const existingBodies = new Set(
+          notes
+            .filter((n) => n.type === "action" || n.type === "exercise")
+            .map((n) => n.body.trim().toLowerCase()),
+        );
+        const lines = actionCommitments
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^[\s•\-*\d.)]+/, "").trim())
+          .filter((l) => l.length >= 6);
+
+        for (const line of lines.slice(0, 8)) {
+          if (existingBodies.has(line.toLowerCase())) continue;
+          existingBodies.add(line.toLowerCase());
+          await createNote(userId, book.id, {
+            type: "action",
+            body: line,
+            done: false,
+            life_domain: book.life_domains?.[0] ?? null,
+            anchor: emptyAnchor("manual"),
+          }).catch(() => {});
+        }
+      }
+
       onCompleted?.(payload);
       onClose();
     } catch (err) {
@@ -527,7 +554,18 @@ export function BookCompletionModal({
             {copied ? "Copied Markdown!" : "Copy Synthesis + Highlights"}
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-3">
+            {actionCommitments.trim().length > 0 && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-ink-600">
+                <input
+                  type="checkbox"
+                  checked={pushActionsToCoach}
+                  onChange={(e) => setPushActionsToCoach(e.target.checked)}
+                  className="accent-forest-600"
+                />
+                Send actions to Coach checklist
+              </label>
+            )}
             <button
               type="button"
               onClick={onClose}

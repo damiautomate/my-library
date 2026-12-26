@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -21,8 +21,10 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Sliders,
   Sparkles,
+  Stethoscope,
   Trash2,
   Zap,
 } from "lucide-react";
@@ -31,6 +33,10 @@ import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
 import { LifeBalanceRadar } from "@/components/planning/LifeBalanceRadar";
+import {
+  GrowthCheckupModal,
+  type CheckupModalMode,
+} from "@/components/planning/GrowthCheckupModal";
 import { QuickPcBookUploadModal } from "@/components/planning/QuickPcBookUploadModal";
 import {
   ReadingStatusPill,
@@ -70,6 +76,14 @@ import {
   watchUserWishlist,
 } from "@/lib/prescriptions";
 import {
+  removeGrowthTarget,
+  saveLifeAreaPulseResult,
+  saveSpiritualCheckupResult,
+  upsertGrowthTarget,
+  watchGrowthAssessment,
+} from "@/lib/growth-assessments";
+import { createNote, emptyAnchor } from "@/lib/notes";
+import {
   classifyBookReadingState,
   computeSpiritualBalance,
   type OutsideGapFiller,
@@ -91,6 +105,7 @@ import {
 import type {
   Book,
   BookWishlistItem,
+  GrowthAssessmentDoc,
   LifeProfile,
   ReadingProgressDoc,
   ReadingSprint,
@@ -131,6 +146,7 @@ export default function ReadingPlanPage() {
 
 function ReadingPlanWorkspace() {
   const { firebaseUser, userDoc } = useAuth();
+  const router = useRouter();
   const searchParams = useSearchParams();
   const preselectBookId = searchParams.get("bookId") ?? "";
   const urlTab = searchParams.get("tab");
@@ -155,6 +171,9 @@ function ReadingPlanWorkspace() {
     null,
   );
   const [expandedRoom, setExpandedRoom] = useState<Room | null>(null);
+  const [growthAssessment, setGrowthAssessment] =
+    useState<GrowthAssessmentDoc | null>(null);
+  const [checkupMode, setCheckupMode] = useState<CheckupModalMode | null>(null);
   const [books, setBooks] = useState<Book[]>([]);
   const [progressDocs, setProgressDocs] = useState<ReadingProgressDoc[]>([]);
   const [slots, setSlots] = useState<TimetableSlot[]>([]);
@@ -218,6 +237,7 @@ function ReadingPlanWorkspace() {
       watchTimetableSlots(firebaseUser.uid, setSlots),
       watchReadingSprints(firebaseUser.uid, setSprints),
       watchUserWishlist(firebaseUser.uid, setWishlist),
+      watchGrowthAssessment(firebaseUser.uid, setGrowthAssessment),
       onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
         if (snap.exists()) setLiveUser(snap.data() as UserDoc);
       }),
@@ -334,10 +354,15 @@ function ReadingPlanWorkspace() {
     ] ?? "counting_room";
 
   const recommendedNextBooks = useMemo(() => {
-    const targetRooms = [
-      activePillarRoom,
-      ...neglectedMetrics.map((m) => m.room),
-    ];
+    const weakRoomsFromPulse =
+      growthAssessment?.life_areas?.top_weak_rooms?.map((w) => w.room) ?? [];
+    const targetRooms = Array.from(
+      new Set<Room>([
+        ...weakRoomsFromPulse,
+        activePillarRoom,
+        ...neglectedMetrics.map((m) => m.room),
+      ]),
+    );
     const picked: Array<{ room: Room; book: Book; reason: string }> = [];
     const seenBookIds = new Set<string>();
 
@@ -347,7 +372,6 @@ function ReadingPlanWorkspace() {
           if (seenBookIds.has(b.id)) return false;
           if (!(b.rooms ?? []).includes(room)) return false;
           const reading = classifyBookReadingState(b, progressMap.get(b.id));
-          // Skip books already completed OR already read to >=95% awaiting reflection!
           return reading.state !== "completed" && reading.state !== "reflect";
         })
         .sort((a, b) => {
@@ -377,13 +401,16 @@ function ReadingPlanWorkspace() {
 
       if (candidates[0]) {
         seenBookIds.add(candidates[0].id);
+        const livedScore = growthAssessment?.life_areas?.room_scores?.[room];
         picked.push({
           room,
           book: candidates[0],
           reason:
-            room === activePillarRoom
-              ? `Active Pillar · ${roomLabel(room).replace(/^The /, "")}`
-              : `Balances ${roomLabel(room).replace(/^The /, "")}`,
+            typeof livedScore === "number" && livedScore < 74
+              ? `Weak Area (${livedScore}%) · ${roomLabel(room).replace(/^The /, "")}`
+              : room === activePillarRoom
+                ? `Active Pillar · ${roomLabel(room).replace(/^The /, "")}`
+                : `Balances ${roomLabel(room).replace(/^The /, "")}`,
         });
       }
       if (picked.length >= 4) break;
@@ -395,6 +422,7 @@ function ReadingPlanWorkspace() {
     activePillarRoom,
     neglectedMetrics,
     effectiveProfile.current_stage,
+    growthAssessment?.life_areas,
   ]);
 
   async function handleSeedDefaultTimetable() {
@@ -1370,6 +1398,57 @@ function ReadingPlanWorkspace() {
               wishlist={wishlist}
               onAddGapFillerToWishlist={handleAddGapFillerToWishlist}
               wishlistBusyId={wishlistBusyId}
+              assessment={growthAssessment}
+              onOpenFullCheckup={() =>
+                setCheckupMode({ kind: "spiritual_full" })
+              }
+              onRecheckPillar={(pillar) =>
+                setCheckupMode({ kind: "spiritual_recheck", pillar })
+              }
+              onConsultPrescriber={() =>
+                router.push("/library/prescriber?fromCheckup=spiritual")
+              }
+              onStartGrowthTarget={async (opts) => {
+                if (!firebaseUser) return;
+                const next = await upsertGrowthTarget(
+                  firebaseUser.uid,
+                  growthAssessment,
+                  {
+                    scope: "spiritual",
+                    pillar: opts.pillar,
+                    subcategory: opts.subcategory,
+                    room: "chapel",
+                    book_id: opts.bookId ?? null,
+                    book_title: opts.bookTitle,
+                    why_reading: opts.whyReading,
+                    action_experiment: opts.actionExperiment,
+                    baseline_score: opts.baselineScore,
+                    current_score: opts.baselineScore,
+                  },
+                );
+                setGrowthAssessment(next);
+                if (opts.bookId && opts.actionExperiment) {
+                  void createNote(firebaseUser.uid, opts.bookId, {
+                    type: "action",
+                    body: opts.actionExperiment,
+                    done: false,
+                    life_domain: "spiritual_development",
+                    anchor: emptyAnchor("manual"),
+                  }).catch(() => {});
+                }
+                flash(
+                  `Growth Target set for "${opts.bookTitle}" + daily practice added to Coach & Actions!`,
+                );
+              }}
+              onRemoveGrowthTarget={async (targetId) => {
+                if (!firebaseUser) return;
+                const next = await removeGrowthTarget(
+                  firebaseUser.uid,
+                  growthAssessment,
+                  targetId,
+                );
+                setGrowthAssessment(next);
+              }}
             />
           ) : (
             <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
@@ -1386,10 +1465,50 @@ function ReadingPlanWorkspace() {
 
                 <LifeBalanceRadar
                   metrics={balanceMetrics}
+                  livedRoomScores={growthAssessment?.life_areas?.room_scores}
                   onRoomClick={(room) => {
                     if (room === "chapel") setBalanceFocus("spiritual");
                   }}
                 />
+
+                {/* 10-Area Life Growth Pulse Trigger */}
+                <div className="rounded-xl border border-oxblood-600/20 bg-oxblood-50/45 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-ink-900">
+                      <Compass size={13} className="text-oxblood-600" />
+                      {growthAssessment?.life_areas
+                        ? `Whole-Life Pulse #${growthAssessment.life_areas.checkup_count}`
+                        : "Where Are You Coming Short?"}
+                    </span>
+                    {growthAssessment?.life_areas && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          router.push("/library/prescriber?fromCheckup=life")
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-oxblood-700 hover:underline"
+                      >
+                        <Stethoscope size={11} />
+                        Prescriber →
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-snug text-ink-600">
+                    {growthAssessment?.life_areas
+                      ? "Recommendations on the right now prioritize your lowest-scoring life areas."
+                      : "Run a 90-sec 10-Area Pulse so recommendations target your real weaknesses — not just unread rooms."}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setCheckupMode({ kind: "life_full" })}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-oxblood-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-oxblood-700"
+                  >
+                    <Sparkles size={12} />
+                    {growthAssessment?.life_areas
+                      ? "Update 10-Area Pulse"
+                      : "Take 90-Sec Life Pulse"}
+                  </button>
+                </div>
 
                 <div className="rounded-xl bg-parchment-50 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -1526,6 +1645,35 @@ function ReadingPlanWorkspace() {
                               </span>
 
                               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                {(() => {
+                                  const lived =
+                                    growthAssessment?.life_areas?.room_scores?.[
+                                      m.room
+                                    ];
+                                  const prev =
+                                    growthAssessment?.life_areas
+                                      ?.prev_room_scores?.[m.room];
+                                  if (typeof lived !== "number") return null;
+                                  const d =
+                                    typeof prev === "number" ? lived - prev : 0;
+                                  return (
+                                    <span
+                                      className={
+                                        "rounded-full px-2 py-0.5 font-mono text-[10px] font-bold " +
+                                        (lived < 52
+                                          ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
+                                          : lived < 74
+                                            ? "bg-gold-50 text-amber-700 dark:text-amber-300"
+                                            : "bg-forest-50 text-forest-700")
+                                      }
+                                    >
+                                      {lived}% str
+                                      {d !== 0
+                                        ? ` (${d > 0 ? `+${d}↑` : `${d}↓`})`
+                                        : ""}
+                                    </span>
+                                  );
+                                })()}
                                 {m.completedCount > 0 && (
                                   <span className="rounded-full bg-forest-50 px-2 py-0.5 font-semibold text-forest-700">
                                     ✓ {m.completedCount} done
@@ -1544,6 +1692,24 @@ function ReadingPlanWorkspace() {
                                 <span className="text-ink-400">
                                   {m.unreadCount} unread
                                 </span>
+                                {!isSpiritual &&
+                                  growthAssessment?.life_areas && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setCheckupMode({
+                                          kind: "life_recheck",
+                                          room: m.room,
+                                        });
+                                      }}
+                                      title="Re-check this life area"
+                                      className="inline-flex items-center gap-0.5 rounded-md border ml-hairline bg-surface px-1.5 py-0.5 text-[10px] font-semibold text-ink-600 hover:bg-parchment-100"
+                                    >
+                                      <RotateCcw size={9} />
+                                      Re-check
+                                    </button>
+                                  )}
                                 {!isSpiritual && (
                                   <ChevronDown
                                     size={13}
@@ -2353,6 +2519,39 @@ function ReadingPlanWorkspace() {
             .then(setBooks)
             .catch(() => {});
           flash("Published your PC book to the cloud library!");
+        }}
+      />
+
+      {/* Interactive 2-Stage Growth Checkup & 30-Sec Re-Check Modal */}
+      <GrowthCheckupModal
+        mode={checkupMode}
+        existing={growthAssessment}
+        onClose={() => setCheckupMode(null)}
+        onSaveSpiritual={async (nextSpiritual, history) => {
+          if (!firebaseUser) return;
+          const saved = await saveSpiritualCheckupResult(
+            firebaseUser.uid,
+            growthAssessment,
+            nextSpiritual,
+            history,
+          );
+          setGrowthAssessment(saved);
+          flash("Updated your 7-Pillar Spiritual Lived-Strength Radar!");
+        }}
+        onSaveLife={async (nextLife, history) => {
+          if (!firebaseUser) return;
+          const saved = await saveLifeAreaPulseResult(
+            firebaseUser.uid,
+            growthAssessment,
+            nextLife,
+            history,
+          );
+          setGrowthAssessment(saved);
+          flash("Updated your 10-Area Life Growth Radar!");
+        }}
+        onConsultPrescriber={(scope) => {
+          setCheckupMode(null);
+          router.push(`/library/prescriber?fromCheckup=${scope}`);
         }}
       />
     </main>
