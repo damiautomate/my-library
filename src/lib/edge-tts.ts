@@ -689,7 +689,7 @@ const SERVER_TTS_CACHE = new Map<
   string,
   { mp3: Buffer; duration: number; words: string[]; wordStarts: number[] }
 >();
-const MAX_CACHE_ENTRIES = 160;
+const MAX_CACHE_ENTRIES = 240;
 
 export async function synthesizeStudioNeural(opts: {
   text: string;
@@ -721,25 +721,26 @@ export async function synthesizeStudioNeural(opts: {
     };
   }
 
+  // Standard Edge Neural same-gender backups (reliable & never swap Male <-> Female!)
+  const sameGenderBackup =
+    voiceInfo.gender === "Male"
+      ? voiceInfo.edgeVoice === "en-US-AndrewNeural"
+        ? "en-US-SteffanNeural"
+        : "en-US-AndrewNeural"
+      : voiceInfo.edgeVoice === "en-US-AvaNeural"
+        ? "en-US-AriaNeural"
+        : "en-US-AvaNeural";
+
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    // Only fall back on final attempt — and ALWAYS keep the SAME gender so Solo narration
-    // NEVER randomly swaps between Male (Andrew) and Female (Ava)!
-    const sameGenderBackup =
-      voiceInfo.gender === "Male"
-        ? voiceInfo.edgeVoice === "en-US-AndrewMultilingualNeural"
-          ? "en-US-BrianMultilingualNeural"
-          : "en-US-AndrewMultilingualNeural"
-        : voiceInfo.edgeVoice === "en-US-AvaMultilingualNeural"
-          ? "en-US-AriaNeural"
-          : "en-US-AvaMultilingualNeural";
-    const tryEdgeVoice = attempt === 2 ? sameGenderBackup : voiceInfo.edgeVoice;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    // Retry the user's exact voice 3 times first; only use same-gender backup on attempt 3
+    const tryEdgeVoice = attempt === 3 ? sameGenderBackup : voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
         edgeVoice: tryEdgeVoice,
         rateStr,
-        timeoutMs: attempt === 0 ? 9_500 : 12_500,
+        timeoutMs: attempt === 0 ? 10_000 : 14_000,
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =
@@ -770,7 +771,9 @@ export async function synthesizeStudioNeural(opts: {
           clockSkewSeconds = parsedMs / 1000 - Date.now() / 1000;
         }
       }
-      await new Promise((r) => setTimeout(r, 250 + attempt * 350));
+      // Jittered backoff eases Microsoft Edge ECONNRESET bursts cleanly
+      const backoff = 300 + attempt * 480 + Math.floor(Math.random() * 240);
+      await new Promise((r) => setTimeout(r, backoff));
     }
   }
 

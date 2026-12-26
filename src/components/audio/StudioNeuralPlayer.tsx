@@ -120,6 +120,25 @@ interface StudioNeuralPlayerProps {
   onControlsReady: (handle: StudioNeuralHandle | null) => void;
 }
 
+interface PackedTokenTarget {
+  page: number;
+  sent: number;
+  wordIdx: number;
+  wordNorm: string;
+}
+
+interface PackedWebChunk {
+  text: string;
+  voice: string;
+  speakerRole: "A" | "B";
+  tokenMap: PackedTokenTarget[];
+  sentencesByPage: Map<number, StudioSentence[]>;
+  startPage: number;
+  startSent: number;
+  nextCursor: { page: number; sent: number } | null;
+  sentenceCount: number;
+}
+
 function normWordTok(w: string): string {
   return w.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -209,7 +228,9 @@ export function StudioNeuralPlayer({
   const lastAudioTimeRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const activeStartsRef = useRef<number[]>([]);
   const activeWordsRef = useRef<string[]>([]);
-  const wordMapRef = useRef<number[]>([]);
+  const chunkWordMapRef = useRef<Array<{ page: number; sent: number; wordIdx: number }>>([]);
+  const chunkPagesRef = useRef<Map<number, StudioSentence[]>>(new Map());
+  const activeChunkRef = useRef<PackedWebChunk | null>(null);
   const lastFirestoreSyncRef = useRef<{ page: number; at: number }>({
     page: -1,
     at: 0,
@@ -405,14 +426,9 @@ export function StudioNeuralPlayer({
 
   // Broadcast state upward to BookAudioProvider & PDFReader
   useEffect(() => {
-    const words =
-      activeWordsRef.current.length > 0 && playing
-        ? activeWordsRef.current
-        : (currentSentence?.words ?? []);
-
+    const sentWords = currentSentence?.words ?? [];
     const lineRects = currentSentence?.lineRects ?? [];
     const wordRects = currentSentence?.wordRects ?? [];
-    const sentWords = currentSentence?.words ?? [];
     const showPausedCursor =
       !playing &&
       curWordIdx !== null &&
@@ -420,43 +436,8 @@ export function StudioNeuralPlayer({
 
     let wordRect: NormRect | null = null;
     if ((playing || showPausedCursor) && curWordIdx !== null && wordRects.length > 0) {
-      // Exact precomputed monotonic token alignment (eliminates ±1 word drift on Edge TTS punctuation/contractions!)
-      let mappedIdx: number;
-      if (wordMapRef.current.length > 0 && curWordIdx < wordMapRef.current.length) {
-        mappedIdx = Math.min(wordRects.length - 1, Math.max(0, wordMapRef.current[curWordIdx]));
-      } else {
-        const approxIdx =
-          words.length === wordRects.length
-            ? Math.min(wordRects.length - 1, Math.max(0, curWordIdx))
-            : Math.min(
-                wordRects.length - 1,
-                Math.max(
-                  0,
-                  Math.round(
-                    (curWordIdx / Math.max(1, words.length - 1)) *
-                      (wordRects.length - 1),
-                  ),
-                ),
-              );
-        mappedIdx = approxIdx;
-        const targetTok = normWordTok(words[curWordIdx] ?? "");
-        if (targetTok && normWordTok(sentWords[approxIdx] ?? "") !== targetTok) {
-          let bestDist = Infinity;
-          const lo = Math.max(0, approxIdx - 3);
-          const hi = Math.min(sentWords.length - 1, approxIdx + 3);
-          for (let k = lo; k <= hi; k++) {
-            const cand = normWordTok(sentWords[k] ?? "");
-            if (cand === targetTok || (targetTok.length >= 3 && cand.includes(targetTok))) {
-              const dist = Math.abs(k - approxIdx);
-              if (dist < bestDist) {
-                bestDist = dist;
-                mappedIdx = k;
-              }
-            }
-          }
-        }
-      }
-      wordRect = wordRects[mappedIdx] ?? null;
+      const clampedIdx = Math.min(wordRects.length - 1, Math.max(0, curWordIdx));
+      wordRect = wordRects[clampedIdx] ?? null;
     }
 
     onStateChange({
@@ -473,7 +454,7 @@ export function StudioNeuralPlayer({
         (model
           ? "Press Play (Space) or double-click any line on the page to listen."
           : "Opening document for Studio Neural voice…"),
-      words,
+      words: sentWords,
       lineRects: playing || showPausedCursor ? lineRects : [],
       wordRect,
       bbox: playing || showPausedCursor ? (currentSentence?.bbox ?? null) : null,
@@ -690,18 +671,129 @@ export function StudioNeuralPlayer({
     [],
   );
 
-  // Preload the immediate next sentence into the standby <audio> element for 0.00ms gapless handoff
+  /**
+   * Pack consecutive same-speaker sentences (even across page turns!) into smooth
+   * multi-sentence audiobook chunks (matching Desktop Chapter Reader Studio).
+   * - cold: ~20-34 words (~8-11s audio) for instant start
+   * - warm: ~56-80 words (~22-28s audio)
+   * - deep: ~88-118 words (~32-44s audio per chunk -> 3.5 to 5+ MINUTES buffered ahead!)
+   */
+  const packWebChunk = useCallback(
+    async (
+      m: StudioPdfModel,
+      startPage: number,
+      startSent: number,
+      soloVoice: string,
+      activeDuo: DuoConfig,
+      tier: "cold" | "warm" | "deep",
+    ): Promise<PackedWebChunk | null> => {
+      const [targetWords, maxWords] =
+        tier === "cold" ? [20, 34] : tier === "warm" ? [56, 80] : [88, 118];
+
+      let pg = Math.max(1, Math.min(startPage, m.numPages));
+      let si = Math.max(0, startSent);
+
+      let sents = await m.getPageSentences(pg);
+      let skipped = 0;
+      while (sents.length === 0 && pg < m.numPages && skipped < 15) {
+        pg += 1;
+        si = 0;
+        skipped += 1;
+        sents = await m.getPageSentences(pg);
+      }
+      if (!sents.length) return null;
+      if (si >= sents.length) si = 0;
+
+      const chEnd = getChapterEndPage(pg, m.numPages);
+      const limitChapter = !continuousChapterRef.current || sleepEndChapterRef.current;
+
+      const firstSpeaker = resolveDuoSpeaker(sents, pg, si, activeDuo, soloVoice);
+      const sentencesByPage = new Map<number, StudioSentence[]>();
+      const partsText: string[] = [];
+      const tokenMap: PackedTokenTarget[] = [];
+      let totalWords = 0;
+      let sentenceCount = 0;
+      let curPg = pg;
+      let curSi = si;
+      let curSents = sents;
+      let nextCursor: { page: number; sent: number } | null = null;
+      const startPgResolved = pg;
+      const startSiResolved = si;
+
+      while (true) {
+        const sObj = curSents[curSi];
+        if (!sObj) break;
+        const sp = resolveDuoSpeaker(curSents, curPg, curSi, activeDuo, soloVoice);
+
+        // In Duo Mode, break cleanly at the exact speaker turn so each host speaks in one smooth breath!
+        if (sentenceCount > 0 && activeDuo.enabled && sp.role !== firstSpeaker.role) {
+          nextCursor = { page: curPg, sent: curSi };
+          break;
+        }
+
+        const wLen = sObj.words.length;
+        if (sentenceCount > 0 && totalWords + wLen > maxWords) {
+          nextCursor = { page: curPg, sent: curSi };
+          break;
+        }
+
+        if (!sentencesByPage.has(curPg)) sentencesByPage.set(curPg, curSents);
+        const trimmed = sObj.text.trim();
+        if (trimmed) {
+          partsText.push(trimmed);
+          for (let wi = 0; wi < sObj.words.length; wi++) {
+            tokenMap.push({
+              page: curPg,
+              sent: curSi,
+              wordIdx: wi,
+              wordNorm: normWordTok(sObj.words[wi] ?? ""),
+            });
+          }
+          totalWords += wLen;
+          sentenceCount += 1;
+        }
+
+        const nxt = await resolveAdjacentCursor(m, curPg, curSi, 1);
+        if (!nxt) {
+          nextCursor = null;
+          break;
+        }
+        if (limitChapter && nxt.page >= chEnd) {
+          nextCursor = { page: nxt.page, sent: nxt.sent };
+          break;
+        }
+        if (totalWords >= targetWords) {
+          nextCursor = { page: nxt.page, sent: nxt.sent };
+          break;
+        }
+
+        curPg = nxt.page;
+        curSi = nxt.sent;
+        curSents = nxt.pageSentences;
+      }
+
+      if (partsText.length === 0) return null;
+      return {
+        text: partsText.join(" "),
+        voice: firstSpeaker.voiceId,
+        speakerRole: firstSpeaker.role,
+        tokenMap,
+        sentencesByPage,
+        startPage: startPgResolved,
+        startSent: startSiResolved,
+        nextCursor,
+        sentenceCount,
+      };
+    },
+    [getChapterEndPage, resolveAdjacentCursor],
+  );
+
+  // Preload the immediate next packed chunk into the standby <audio> element for 0.00ms gapless handoff
   const primeStandbyAudio = useCallback(
-    (
-      nextPg: number,
-      nextSi: number,
-      nextVoice: string,
-      nextSpeed: number,
-      nextText: string,
-    ) => {
-      const clip = peekMemoryTtsClip(nextVoice, nextSpeed, nextText);
+    (chunk: PackedWebChunk, nextSpeed: number) => {
+      const clip = peekMemoryTtsClip(chunk.voice, nextSpeed, chunk.text);
       if (!clip) return;
-      const targetKey = `${nextPg}:${nextSi}:${nextVoice}:${nextSpeed}`;
+      const targetKey = `${chunk.startPage}:${chunk.startSent}:${chunk.voice}:${nextSpeed}:${chunk.text.length}`;
       if (standbyReadyRef.current?.key === targetKey) return;
       const standbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
       const standbyEl = standbySlot === 0 ? audioARef.current : audioBRef.current;
@@ -741,80 +833,76 @@ export function StudioNeuralPlayer({
     [],
   );
 
-  // 3-Worker Parallel Rolling Lookahead Engine (12 sentences ~2-3 minutes buffered ahead!)
+  // 2-Worker Parallel Multi-Sentence Lookahead Engine (8 packed chunks = 3.5 to 5+ MINUTES buffered!)
   const kickRollingBuffer = useCallback(
     (
       m: StudioPdfModel,
-      fromPg: number,
-      fromSi: number,
+      nextCursor: { page: number; sent: number } | null,
       soloVoice: string,
       activeSpeed: number,
       activeDuo: DuoConfig,
       myBufGen: number,
     ) => {
-      const LOOKAHEAD_SENTENCES = 12;
-      const PREFETCH_CONCURRENCY = 3;
+      if (!nextCursor) {
+        setBufferedAheadSec(0);
+        setBufferedSentences(0);
+        return;
+      }
+      const LOOKAHEAD_CHUNKS = 8;
+      const PREFETCH_CONCURRENCY = 2;
 
       void (async () => {
-        const items: Array<{
-          pg: number;
-          si: number;
-          text: string;
-          voice: string;
-        }> = [];
-        let pCur = fromPg;
-        let sCur = fromSi;
-        const chEnd = getChapterEndPage(fromPg, m.numPages);
+        const chunks: PackedWebChunk[] = [];
+        let cur: { page: number; sent: number } | null = nextCursor;
+        const chEnd = getChapterEndPage(nextCursor.page, m.numPages);
 
-        for (let k = 0; k < LOOKAHEAD_SENTENCES; k++) {
+        for (let k = 0; k < LOOKAHEAD_CHUNKS && cur; k++) {
           if (myBufGen !== bufferGenRef.current) return;
-          const nxt = await resolveAdjacentCursor(m, pCur, sCur, 1);
-          if (!nxt) break;
-          if (nxt.page >= chEnd && !continuousChapterRef.current) break;
-          const speaker = resolveDuoSpeaker(
-            nxt.pageSentences,
-            nxt.page,
-            nxt.sent,
-            activeDuo,
+          if (!continuousChapterRef.current && cur.page >= chEnd) break;
+          const tier = k === 0 ? "warm" : "deep";
+          const packed = await packWebChunk(
+            m,
+            cur.page,
+            cur.sent,
             soloVoice,
+            activeDuo,
+            tier,
           );
-          items.push({
-            pg: nxt.page,
-            si: nxt.sent,
-            text: nxt.text,
-            voice: speaker.voiceId,
-          });
-          pCur = nxt.page;
-          sCur = nxt.sent;
+          if (!packed) break;
+          chunks.push(packed);
+          cur = packed.nextCursor;
         }
 
-        if (myBufGen !== bufferGenRef.current || items.length === 0) return;
+        if (myBufGen !== bufferGenRef.current || chunks.length === 0) return;
 
         const updateTelemetryAndStandby = () => {
           if (myBufGen !== bufferGenRef.current) return;
-          let sec = 0;
-          let count = 0;
-          for (const it of items) {
-            const hit = peekMemoryTtsClip(it.voice, activeSpeed, it.text);
+          const el = audioRef.current;
+          const remCurrent =
+            el && Number.isFinite(el.duration) && el.duration > 0
+              ? Math.max(0, el.duration - (el.currentTime || 0))
+              : 0;
+          let sec = remCurrent;
+          let sentCnt = 0;
+          for (const ch of chunks) {
+            const hit = peekMemoryTtsClip(ch.voice, activeSpeed, ch.text);
             if (!hit) break;
             sec += hit.duration;
-            count += 1;
+            sentCnt += ch.sentenceCount;
           }
           setBufferedAheadSec(Math.round(sec));
-          setBufferedSentences(count);
-          const first = items[0];
-          if (first) {
-            primeStandbyAudio(first.pg, first.si, first.voice, activeSpeed, first.text);
+          setBufferedSentences(sentCnt);
+          if (chunks[0]) {
+            primeStandbyAudio(chunks[0], activeSpeed);
           }
         };
 
         updateTelemetryAndStandby();
 
-        // Filter to items not yet in RAM and not already in-flight
-        const queue = items.filter(
-          (it) =>
-            !peekMemoryTtsClip(it.voice, activeSpeed, it.text) &&
-            !isInflightTtsClip(it.voice, activeSpeed, it.text),
+        const queue = chunks.filter(
+          (ch) =>
+            !peekMemoryTtsClip(ch.voice, activeSpeed, ch.text) &&
+            !isInflightTtsClip(ch.voice, activeSpeed, ch.text),
         );
         if (queue.length === 0) return;
 
@@ -825,7 +913,11 @@ export function StudioNeuralPlayer({
         if (myBufGen !== bufferGenRef.current) return;
 
         let cursor = 0;
-        const runWorker = async () => {
+        const runWorker = async (workerIdx: number) => {
+          // Gentle stagger avoids simultaneous Edge TTS TLS bursts from Vercel serverless
+          if (workerIdx > 0) {
+            await new Promise((r) => setTimeout(r, 180 * workerIdx));
+          }
           while (cursor < queue.length) {
             if (myBufGen !== bufferGenRef.current) return;
             const item = queue[cursor++];
@@ -834,22 +926,29 @@ export function StudioNeuralPlayer({
               updateTelemetryAndStandby();
               continue;
             }
-            try {
-              await fetchOrCacheStudioTts({
-                text: item.text,
-                voice: item.voice,
-                speed: activeSpeed,
-                idToken: idTok,
-                bookId: book.id,
-                timeoutMs: 14_000,
-              });
-              updateTelemetryAndStandby();
-            } catch (err) {
-              const status = (err as { status?: number })?.status;
-              if (status === 401) {
-                try {
-                  idTok = await idTokenGetter(true);
-                } catch {}
+            for (let attempt = 0; attempt < 2; attempt++) {
+              if (myBufGen !== bufferGenRef.current) return;
+              try {
+                await fetchOrCacheStudioTts({
+                  text: item.text,
+                  voice: item.voice,
+                  speed: activeSpeed,
+                  idToken: idTok,
+                  bookId: book.id,
+                  timeoutMs: 18_000,
+                });
+                updateTelemetryAndStandby();
+                break;
+              } catch (err) {
+                const status = (err as { status?: number })?.status;
+                if (status === 401) {
+                  try {
+                    idTok = await idTokenGetter(true);
+                  } catch {}
+                }
+                if (attempt === 0) {
+                  await new Promise((r) => setTimeout(r, 600));
+                }
               }
             }
           }
@@ -858,57 +957,67 @@ export function StudioNeuralPlayer({
         await Promise.all(
           Array.from(
             { length: Math.min(PREFETCH_CONCURRENCY, queue.length) },
-            () => runWorker(),
+            (_, idx) => runWorker(idx),
           ),
         );
       })();
     },
-    [book.id, getChapterEndPage, idTokenGetter, primeStandbyAudio, resolveAdjacentCursor],
+    [book.id, getChapterEndPage, idTokenGetter, packWebChunk, primeStandbyAudio],
   );
 
-  // Quietly pre-warm the first 2 sentences when the PDF model finishes loading (instant Play!)
+  // Quietly pre-warm Cold Chunk #0 + Warm Chunk #1 (~30-35s of audio!) as soon as book opens
   useEffect(() => {
     if (!model || playing || !book.id) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void (async () => {
         try {
-          const sents = await model.getPageSentences(curPage);
-          if (cancelled || !sents.length) return;
-          const idTok = await idTokenGetter(false);
-          if (cancelled) return;
           const duo = duoConfigRef.current;
           const solo = voiceIdRef.current;
           const spd = speedRef.current;
-          const warmIndices = [curSentIdx, curSentIdx + 1].filter((i) => i >= 0 && i < sents.length);
-          await Promise.all(
-            warmIndices.map((idx) => {
-              const sp = resolveDuoSpeaker(sents, curPage, idx, duo, solo);
-              return fetchOrCacheStudioTts({
-                text: sents[idx].text,
-                voice: sp.voiceId,
+          const ch0 = await packWebChunk(model, curPage, curSentIdx, solo, duo, "cold");
+          if (cancelled || !ch0) return;
+          const idTok = await idTokenGetter(false);
+          if (cancelled) return;
+          await fetchOrCacheStudioTts({
+            text: ch0.text,
+            voice: ch0.voice,
+            speed: spd,
+            idToken: idTok,
+            bookId: book.id,
+            timeoutMs: 16_000,
+          }).catch(() => {});
+          if (cancelled) return;
+          let totalSec = peekMemoryTtsClip(ch0.voice, spd, ch0.text)?.duration ?? 0;
+          let totalSents = totalSec > 0 ? ch0.sentenceCount : 0;
+          if (ch0.nextCursor) {
+            const ch1 = await packWebChunk(
+              model,
+              ch0.nextCursor.page,
+              ch0.nextCursor.sent,
+              solo,
+              duo,
+              "warm",
+            );
+            if (!cancelled && ch1) {
+              await fetchOrCacheStudioTts({
+                text: ch1.text,
+                voice: ch1.voice,
                 speed: spd,
                 idToken: idTok,
                 bookId: book.id,
-                timeoutMs: 12_000,
+                timeoutMs: 16_000,
               }).catch(() => {});
-            }),
-          );
-          if (!cancelled) {
-            let sec = 0;
-            let cnt = 0;
-            for (const idx of warmIndices) {
-              const sp = resolveDuoSpeaker(sents, curPage, idx, duo, solo);
-              const hit = peekMemoryTtsClip(sp.voiceId, spd, sents[idx].text);
-              if (hit) {
-                sec += hit.duration;
-                cnt += 1;
+              const h1 = peekMemoryTtsClip(ch1.voice, spd, ch1.text);
+              if (h1) {
+                totalSec += h1.duration;
+                totalSents += ch1.sentenceCount;
               }
             }
-            if (sec > 0) {
-              setBufferedAheadSec(Math.round(sec));
-              setBufferedSentences(cnt);
-            }
+          }
+          if (!cancelled && totalSec > 0) {
+            setBufferedAheadSec(Math.round(totalSec));
+            setBufferedSentences(totalSents);
           }
         } catch {}
       })();
@@ -917,9 +1026,9 @@ export function StudioNeuralPlayer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [model, playing, book.id, curPage, curSentIdx, voiceId, speed, duoConfig, idTokenGetter]);
+  }, [model, playing, book.id, curPage, curSentIdx, voiceId, speed, duoConfig, idTokenGetter, packWebChunk]);
 
-  // Core playback engine with gapless dual-audio ping-pong, 3-worker advance buffer & Duo Co-Host support
+  // Core playback engine: Multi-sentence packed chunks + 0ms dual-audio ping-pong + 3.5-5 min buffer + Duo Co-Host
   const playCursor = useCallback(
     async (
       targetPage: number,
@@ -931,6 +1040,7 @@ export function StudioNeuralPlayer({
         resumeSeconds?: number;
         resumeWord?: number | null;
         isSequentialAdvance?: boolean;
+        chunkTier?: "cold" | "warm" | "deep";
       },
     ) => {
       const myGen = ++jobGenRef.current;
@@ -939,7 +1049,7 @@ export function StudioNeuralPlayer({
       setPlaying(true);
       setErrorMessage(null);
 
-      // NEVER kill our rolling advance buffer on normal sequential sentence-to-sentence advance!
+      // NEVER kill our rolling advance buffer on normal sequential chunk-to-chunk advance!
       if (!isSeq) {
         bufferGenRef.current += 1;
         if (standbyReadyRef.current) {
@@ -962,6 +1072,8 @@ export function StudioNeuralPlayer({
         typeof overrides?.resumeWord === "number" && overrides.resumeWord > 0
           ? overrides.resumeWord
           : null;
+      const tier: "cold" | "warm" | "deep" =
+        overrides?.chunkTier ?? (isSeq ? "deep" : "cold");
 
       const m = await ensureModel();
       if (myGen !== jobGenRef.current) return;
@@ -976,38 +1088,35 @@ export function StudioNeuralPlayer({
         activePlayStartMsRef.current = Date.now();
       }
 
-      let pg = Math.max(1, Math.min(targetPage, m.numPages));
-      let si = Math.max(0, targetSent);
-
-      let sents = await m.getPageSentences(pg);
+      const chunk = await packWebChunk(
+        m,
+        targetPage,
+        targetSent,
+        soloVoice,
+        activeDuo,
+        tier,
+      );
       if (myGen !== jobGenRef.current) return;
-
-      // Skip blank/cover/image-only pages gracefully (up to 15 pages forward)
-      let skipped = 0;
-      while (sents.length === 0 && pg < m.numPages && skipped < 15) {
-        pg += 1;
-        si = 0;
-        skipped += 1;
-        sents = await m.getPageSentences(pg);
-        if (myGen !== jobGenRef.current) return;
-      }
-
-      if (sents.length === 0) {
+      if (!chunk) {
         setErrorMessage(
           "No readable text layer found on these pages (scanned image PDF).",
         );
         stopPlayback();
         return;
       }
-      if (si >= sents.length) si = 0;
 
-      const sentence = sents[si];
-      const speaker = resolveDuoSpeaker(sents, pg, si, activeDuo, soloVoice);
-      const activeVoice = speaker.voiceId;
-      setActiveSpeakerRole(speaker.role);
+      const pg = chunk.startPage;
+      const si = chunk.startSent;
+      const startPageSents = chunk.sentencesByPage.get(pg) ?? (await m.getPageSentences(pg));
+      if (myGen !== jobGenRef.current) return;
+
+      const activeVoice = chunk.voice;
+      activeChunkRef.current = chunk;
+      chunkPagesRef.current = chunk.sentencesByPage;
+      setActiveSpeakerRole(chunk.speakerRole);
       setActiveSpeakerVoice(activeVoice);
 
-      const targetKey = `${pg}:${si}:${activeVoice}:${activeSpeed}`;
+      const targetKey = `${pg}:${si}:${activeVoice}:${activeSpeed}:${chunk.text.length}`;
       const standbyHit =
         wantResumeSec <= 0.05 &&
         wantResumeWord === null &&
@@ -1015,7 +1124,7 @@ export function StudioNeuralPlayer({
           ? standbyReadyRef.current
           : null;
       const memReady = Boolean(
-        standbyHit || peekMemoryTtsClip(activeVoice, activeSpeed, sentence.text),
+        standbyHit || peekMemoryTtsClip(activeVoice, activeSpeed, chunk.text),
       );
       setLoadingClip(!memReady);
 
@@ -1023,10 +1132,10 @@ export function StudioNeuralPlayer({
       curPageRef.current = pg;
       setCurSentIdx(si);
       curSentIdxRef.current = si;
-      setPageSentences(sents);
+      setPageSentences(startPageSents);
       activeStartsRef.current = [];
       activeWordsRef.current = [];
-      wordMapRef.current = [];
+      chunkWordMapRef.current = [];
       const initWord = wantResumeWord ?? 0;
       setCurWordIdx(initWord);
       curWordIdxRef.current = initWord;
@@ -1062,10 +1171,12 @@ export function StudioNeuralPlayer({
       const mainAbort = new AbortController();
       fetchAbortRef.current = mainAbort;
 
+      const chEnd = getChapterEndPage(pg, m.numPages);
+      const nextTier: "warm" | "deep" = tier === "cold" ? "warm" : "deep";
+
       const advanceAfterFinish = async () => {
         if (myGen !== jobGenRef.current || !playingRef.current) return;
-        const chEnd = getChapterEndPage(pg, m.numPages);
-        const nxt = await resolveAdjacentCursor(m, pg, si, 1);
+        const nxt = chunk.nextCursor;
         if (!nxt) {
           stopPlayback();
           return;
@@ -1083,11 +1194,16 @@ export function StudioNeuralPlayer({
         }
         pausedTimeSecRef.current = 0;
         loadedClipKeyRef.current = null;
-        await playCursor(nxt.page, nxt.sent, { isSequentialAdvance: true });
+        await playCursor(nxt.page, nxt.sent, {
+          isSequentialAdvance: true,
+          chunkTier: nextTier,
+        });
       };
       advanceAfterFinishRef.current = advanceAfterFinish;
 
-      // Resilient synthesis with instant RAM hit, in-flight prefetch join, 401 refresh & retries
+      // Kick background lookahead IMMEDIATELY in parallel while chunk #0 fetches!
+      kickRollingBuffer(m, chunk.nextCursor, soloVoice, activeSpeed, activeDuo, myBufGen);
+
       const fetchClipResilient = async () => {
         if (standbyHit) return standbyHit.clip;
         let forceRefresh = false;
@@ -1098,13 +1214,13 @@ export function StudioNeuralPlayer({
             const idToken = await idTokenGetter(forceRefresh);
             if (myGen !== jobGenRef.current) return null;
             return await fetchOrCacheStudioTts({
-              text: sentence.text,
+              text: chunk.text,
               voice: activeVoice,
               speed: activeSpeed,
               idToken,
               bookId: book.id,
               signal: mainAbort.signal,
-              timeoutMs: 14_000,
+              timeoutMs: 18_000,
             });
           } catch (err) {
             lastErr = err;
@@ -1119,7 +1235,7 @@ export function StudioNeuralPlayer({
               continue;
             }
             if (attempt < 2) {
-              await new Promise((r) => setTimeout(r, 350 + attempt * 500));
+              await new Promise((r) => setTimeout(r, 400 + attempt * 600));
               continue;
             }
           }
@@ -1141,23 +1257,23 @@ export function StudioNeuralPlayer({
         activeStartsRef.current = clip.wordStarts;
         activeWordsRef.current = clip.words;
 
-        // Precompute exact monotonic TTS-word -> PDF-word alignment table once per clip
-        const sentToks = sentence.words.map(normWordTok);
-        const aligned: number[] = [];
+        // Precompute exact monotonic TTS-word -> (page, sentIdx, wordIdx) map across the whole packed chunk!
+        const tMap = chunk.tokenMap;
+        const aligned: Array<{ page: number; sent: number; wordIdx: number }> = [];
         let cursorJ = 0;
         const nClip = Math.max(1, clip.words.length);
-        const nSent = sentence.words.length;
+        const nMap = tMap.length;
         for (let i = 0; i < clip.words.length; i++) {
-          if (nSent === 0) {
-            aligned.push(0);
+          if (nMap === 0) {
+            aligned.push({ page: pg, sent: si, wordIdx: 0 });
             continue;
           }
           const tTok = normWordTok(clip.words[i] ?? "");
           let matched = -1;
           if (tTok) {
-            const winEnd = Math.min(nSent - 1, cursorJ + 5);
+            const winEnd = Math.min(nMap - 1, cursorJ + 6);
             for (let j = cursorJ; j <= winEnd; j++) {
-              const sTok = sentToks[j];
+              const sTok = tMap[j].wordNorm;
               if (
                 sTok === tTok ||
                 (tTok.length >= 3 && sTok.length >= 3 && (sTok.includes(tTok) || tTok.includes(sTok)))
@@ -1168,20 +1284,28 @@ export function StudioNeuralPlayer({
             }
           }
           if (matched >= 0) {
-            aligned.push(matched);
-            cursorJ = Math.min(nSent - 1, matched + 1);
+            aligned.push({
+              page: tMap[matched].page,
+              sent: tMap[matched].sent,
+              wordIdx: tMap[matched].wordIdx,
+            });
+            cursorJ = Math.min(nMap - 1, matched + 1);
           } else {
-            const est = Math.round((i / Math.max(1, nClip - 1)) * Math.max(0, nSent - 1));
-            const mono = Math.max(aligned.length > 0 ? aligned[aligned.length - 1] : 0, Math.min(nSent - 1, est));
-            aligned.push(mono);
+            const est = Math.round((i / Math.max(1, nClip - 1)) * Math.max(0, nMap - 1));
+            const picked = tMap[Math.max(cursorJ > 0 ? cursorJ - 1 : 0, Math.min(nMap - 1, est))];
+            aligned.push({
+              page: picked.page,
+              sent: picked.sent,
+              wordIdx: picked.wordIdx,
+            });
           }
         }
-        wordMapRef.current = aligned;
+        chunkWordMapRef.current = aligned;
 
         let audio: HTMLAudioElement | null = null;
 
         if (standbyHit) {
-          // 0.00ms GAPLESS PING-PONG HANDOFF — audio is already decoded & loaded in standby slot!
+          // 0.00ms GAPLESS PING-PONG HANDOFF — next 35s chunk is already decoded in standby slot!
           const prevSlot = activeSlotRef.current;
           const prevEl = prevSlot === 0 ? audioARef.current : audioBRef.current;
           if (prevEl) {
@@ -1232,12 +1356,13 @@ export function StudioNeuralPlayer({
 
         // Seek to exact resumed word or timestamp before starting playback!
         let seekTo = wantResumeSec;
-        if (
-          seekTo <= 0.05 &&
-          wantResumeWord !== null &&
-          clip.wordStarts[wantResumeWord] !== undefined
-        ) {
-          seekTo = clip.wordStarts[wantResumeWord];
+        if (seekTo <= 0.05 && wantResumeWord !== null) {
+          const matchClipIdx = aligned.findIndex(
+            (a) => a.page === pg && a.sent === si && a.wordIdx >= wantResumeWord,
+          );
+          if (matchClipIdx >= 0 && clip.wordStarts[matchClipIdx] !== undefined) {
+            seekTo = clip.wordStarts[matchClipIdx];
+          }
         }
         if (seekTo > 0.05) {
           await new Promise<void>((resolve) => {
@@ -1267,8 +1392,7 @@ export function StudioNeuralPlayer({
         };
         audio.onerror = () => {
           if (myGen === jobGenRef.current && playingRef.current) {
-            void playCursor(pg, si, {
-              resumeSeconds: Number.isFinite(audio!.currentTime) ? audio!.currentTime : 0,
+            void playCursor(curPageRef.current, curSentIdxRef.current, {
               resumeWord: curWordIdxRef.current,
             });
           }
@@ -1282,8 +1406,8 @@ export function StudioNeuralPlayer({
         lastAudioTimeRef.current = { t: audio.currentTime || 0, at: Date.now() };
         await audio.play();
 
-        // Keep 12 sentences (~2-3 min) continuously buffered in parallel via 3 workers + prime standby slot!
-        kickRollingBuffer(m, pg, si, soloVoice, activeSpeed, activeDuo, myBufGen);
+        // Re-check buffer telemetry & prime standby slot now that active audio duration is live
+        kickRollingBuffer(m, chunk.nextCursor, soloVoice, activeSpeed, activeDuo, myBufGen);
       } catch (err) {
         if (myGen !== jobGenRef.current) return;
         setLoadingClip(false);
@@ -1298,18 +1422,29 @@ export function StudioNeuralPlayer({
         if (canLocalSpeak) {
           try {
             window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(sentence.text);
+            const utter = new SpeechSynthesisUtterance(chunk.text);
             const matchedLocal = pickMatchingDeviceVoice(activeVoice);
             if (matchedLocal) utter.voice = matchedLocal;
             utter.rate = Math.max(0.6, Math.min(2.0, activeSpeed));
-            const words = sentence.words;
-            activeWordsRef.current = words;
             setEngineUsed("device");
             utter.onboundary = (ev) => {
               if (ev.name === "word" && typeof ev.charIndex === "number") {
-                const prefix = sentence.text.slice(0, ev.charIndex);
+                const prefix = chunk.text.slice(0, ev.charIndex);
                 const wIdx = prefix.trim() ? prefix.trim().split(/\s+/).length : 0;
-                setCurWordIdx(Math.min(words.length - 1, wIdx));
+                const mapped = chunk.tokenMap[Math.min(chunk.tokenMap.length - 1, wIdx)];
+                if (mapped) {
+                  if (mapped.page !== curPageRef.current) {
+                    curPageRef.current = mapped.page;
+                    setCurPage(mapped.page);
+                    const ps = chunk.sentencesByPage.get(mapped.page);
+                    if (ps) setPageSentences(ps);
+                  }
+                  if (mapped.sent !== curSentIdxRef.current) {
+                    curSentIdxRef.current = mapped.sent;
+                    setCurSentIdx(mapped.sent);
+                  }
+                  setCurWordIdx(mapped.wordIdx);
+                }
               }
             };
             utter.onend = () => {
@@ -1342,7 +1477,7 @@ export function StudioNeuralPlayer({
       saver,
       idTokenGetter,
       book.id,
-      resolveAdjacentCursor,
+      packWebChunk,
       getChapterEndPage,
       stopPlayback,
       persistLocalCursor,
@@ -1350,31 +1485,64 @@ export function StudioNeuralPlayer({
     ],
   );
 
-  // Smooth word-highlight loop synced with <audio> currentTime
+  // Smooth 60fps word + sentence + page karaoke loop across packed multi-sentence chunks!
   useEffect(() => {
     if (!playing) return;
     let raf = 0;
     const loop = () => {
       const audio = audioRef.current;
       const starts = activeStartsRef.current;
-      if (audio && !audio.paused && starts.length > 0) {
+      const map = chunkWordMapRef.current;
+      if (audio && !audio.paused && starts.length > 0 && map.length > 0) {
         const t = audio.currentTime;
         if (Math.abs(t - lastAudioTimeRef.current.t) > 0.02) {
           lastAudioTimeRef.current = { t, at: Date.now() };
         }
-        let idx = 0;
+        let clipIdx = 0;
         // +0.095s lead offsets Chromium audio output pipeline latency so the amber word pill lands dead-on the spoken word
         for (let i = 0; i < starts.length; i++) {
-          if (t + 0.095 >= starts[i]) idx = i;
+          if (t + 0.095 >= starts[i]) clipIdx = i;
           else break;
         }
-        setCurWordIdx((prev) => (prev === idx ? prev : idx));
+        const target = map[Math.min(map.length - 1, clipIdx)];
+        if (target) {
+          if (target.page !== curPageRef.current) {
+            curPageRef.current = target.page;
+            setCurPage(target.page);
+            const ps = chunkPagesRef.current.get(target.page);
+            if (ps) setPageSentences(ps);
+            persistLocalCursor(target.page, target.sent, target.wordIdx, t);
+            const nowMs = Date.now();
+            if (
+              target.page !== lastFirestoreSyncRef.current.page &&
+              nowMs - lastFirestoreSyncRef.current.at >= 30_000
+            ) {
+              const m = modelRef.current;
+              const pct = m
+                ? Math.min(95, Math.round(((target.page - 1) / Math.max(1, m.numPages - 1)) * 100))
+                : undefined;
+              lastFirestoreSyncRef.current = { page: target.page, at: nowMs };
+              saver.save({
+                current_page: target.page,
+                current_sentence: target.sent,
+                current_word: target.wordIdx,
+                current_voice_seconds: Number(t.toFixed(2)),
+                ...(pct !== undefined ? { current_percent: pct } : {}),
+              });
+            }
+          }
+          if (target.sent !== curSentIdxRef.current) {
+            curSentIdxRef.current = target.sent;
+            setCurSentIdx(target.sent);
+          }
+          setCurWordIdx((prev) => (prev === target.wordIdx ? prev : target.wordIdx));
+        }
       }
       raf = window.requestAnimationFrame(loop);
     };
     raf = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(raf);
-  }, [playing]);
+  }, [playing, persistLocalCursor, saver]);
 
   // Mobile Playback Stall Watchdog: detects frozen audio/missed onended & recovers automatically!
   useEffect(() => {
@@ -1530,14 +1698,14 @@ export function StudioNeuralPlayer({
         }
         setHasPausedSession(false);
         unlockAudio();
-        const prefix = `${curPageRef.current}:${curSentIdxRef.current}:`;
-        const suffix = `:${speedRef.current}`;
         const el = audioRef.current;
-        // Fast exact-millisecond resume when paused mid-sentence on the same loaded clip (Solo OR Duo)!
+        const activeChunk = activeChunkRef.current;
+        // Fast exact-millisecond resume when paused mid-chunk on the same loaded clip (Solo OR Duo)!
         if (
           el &&
-          loadedClipKeyRef.current?.startsWith(prefix) &&
-          loadedClipKeyRef.current?.endsWith(suffix) &&
+          activeChunk &&
+          loadedClipKeyRef.current &&
+          loadedClipKeyRef.current.includes(`:${speedRef.current}:`) &&
           el.src &&
           el.src !== SILENT_WAV_DATA_URI &&
           Number.isFinite(el.duration) &&
@@ -1567,8 +1735,7 @@ export function StudioNeuralPlayer({
               const myBufGen = ++bufferGenRef.current;
               kickRollingBuffer(
                 m,
-                curPageRef.current,
-                curSentIdxRef.current,
+                activeChunk.nextCursor,
                 voiceIdRef.current,
                 speedRef.current,
                 duoConfigRef.current,

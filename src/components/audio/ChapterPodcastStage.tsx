@@ -72,6 +72,7 @@ export function ChapterPodcastStage({
   const [episode, setEpisode] = useState<ChapterPodcastPayload | null>(null);
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
+  const [audioError, setAudioError] = useState<string | null>(null);
   const [turnIndex, setTurnIndex] = useState(0);
   const [wordIndex, setWordIndex] = useState(-1);
   const [playing, setPlaying] = useState(false);
@@ -176,7 +177,8 @@ export function ChapterPodcastStage({
         }
       };
 
-      await Promise.all([worker(), worker(), worker()]);
+      // Use 2 gentle parallel workers so Vercel never trips Edge TTS ECONNRESET bursts
+      await Promise.all([worker(), worker()]);
     },
     [book?.id, idTokenGetter, voiceForTurn],
   );
@@ -196,6 +198,7 @@ export function ChapterPodcastStage({
       setTurnIndex(idx);
       turnIdxRef.current = idx;
       setWordIndex(0);
+      setAudioError(null);
       playingRef.current = true;
       setPlaying(true);
       onRuntimeChange({
@@ -209,25 +212,47 @@ export function ChapterPodcastStage({
 
       let clip: StudioTtsClipResult | null = memHit;
       if (!clip) {
-        let tok: string | null = null;
-        if (idTokenGetter) {
+        let lastErr: unknown = null;
+        let forceRef = false;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (myGen !== genRef.current) return;
+          let tok: string | null = null;
+          if (idTokenGetter) {
+            try {
+              tok = await idTokenGetter(forceRef);
+            } catch {}
+          }
           try {
-            tok = await idTokenGetter(false);
-          } catch {}
+            clip = await fetchOrCacheStudioTts({
+              text: turn.text,
+              voice: v,
+              speed: spd,
+              idToken: tok,
+              bookId: book?.id,
+              timeoutMs: 16_000,
+            });
+            break;
+          } catch (err) {
+            lastErr = err;
+            const status = (err as { status?: number })?.status;
+            if (status === 401 && !forceRef) {
+              forceRef = true;
+              continue;
+            }
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 450 + attempt * 650));
+            }
+          }
         }
-        try {
-          clip = await fetchOrCacheStudioTts({
-            text: turn.text,
-            voice: v,
-            speed: spd,
-            idToken: tok,
-            bookId: book?.id,
-            timeoutMs: 15_000,
-          });
-        } catch (err) {
+        if (!clip) {
           if (myGen !== genRef.current) return;
           setLoadingTurn(false);
-          setGenError(err instanceof Error ? err.message : "Could not synthesize turn audio");
+          // Keep the full generated 12-turn transcript visible! Show inline audio retry banner only.
+          setAudioError(
+            lastErr instanceof Error
+              ? lastErr.message
+              : "Temporary voice connection hiccup — tap Retry Turn",
+          );
           stopAudio();
           return;
         }
@@ -335,6 +360,7 @@ export function ChapterPodcastStage({
       setStyle(targetStyle);
       setGenerating(true);
       setGenError(null);
+      setAudioError(null);
       setBufferedTurns(0);
       setTurnIndex(0);
       setWordIndex(-1);
@@ -464,7 +490,7 @@ export function ChapterPodcastStage({
   const activeSpeaker = curTurn?.speaker ?? "A";
 
   return (
-    <div className="grid h-full max-h-[560px] w-full max-w-5xl grid-cols-1 gap-4 md:grid-cols-12">
+    <div className="grid h-full max-h-full w-full max-w-5xl grid-cols-1 gap-3.5 md:grid-cols-12">
       <audio ref={audioARef} preload="auto" playsInline className="hidden" />
       <audio ref={audioBRef} preload="auto" playsInline className="hidden" />
 
@@ -653,6 +679,19 @@ export function ChapterPodcastStage({
             </span>
           )}
         </div>
+
+        {audioError && (
+          <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+            <span className="truncate">{audioError}</span>
+            <button
+              type="button"
+              onClick={() => void playTurn(turnIndex)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-400"
+            >
+              <RefreshCw size={10} /> Retry Turn
+            </button>
+          </div>
+        )}
 
         <div className="flex-1 space-y-2 overflow-y-auto pr-1">
           {generating ? (

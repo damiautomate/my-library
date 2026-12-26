@@ -812,7 +812,7 @@ export function ImmersiveListeningModal({
       </header>
 
       {/* Main Center Stage per Active Style (or NotebookLM AI Chapter Podcast) */}
-      <main className="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-3 sm:px-8">
+      <main className="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center overflow-hidden px-4 py-2.5 sm:px-8">
         {podcastStyle ? (
           <ChapterPodcastStage
             book={book}
@@ -1244,23 +1244,25 @@ export function ImmersiveListeningModal({
         document.body,
       )}
 
-      {/* Bottom Transport Dock */}
-      <footer className="relative z-20 mx-auto w-full max-w-3xl px-3.5 pb-4 sm:px-4 sm:pb-5">
-        <div className="mb-2.5 flex items-center gap-2.5 px-1">
-          <span className="font-mono text-[11px] text-white/55">p.{activePage}</span>
-          <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/15">
-            <div
-              className="h-full rounded-full transition-all duration-300"
-              style={{
-                width: `${progressPct}%`,
-                background: `linear-gradient(90deg, ${palette.primary}, ${palette.secondary})`,
-              }}
-            />
+      {/* Bottom Transport Dock (slim host/soundscape bar in Podcast Mode so zero overlap!) */}
+      <footer className="relative z-20 mx-auto w-full max-w-3xl shrink-0 px-3.5 pb-3.5 sm:px-4 sm:pb-4">
+        {!podcastStyle && (
+          <div className="mb-2 flex items-center gap-2.5 px-1">
+            <span className="font-mono text-[11px] text-white/55">p.{activePage}</span>
+            <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/15">
+              <div
+                className="h-full rounded-full transition-all duration-300"
+                style={{
+                  width: `${progressPct}%`,
+                  background: `linear-gradient(90deg, ${palette.primary}, ${palette.secondary})`,
+                }}
+              />
+            </div>
+            <span className="font-mono text-[11px] text-white/55">{progressPct}%</span>
           </div>
-          <span className="font-mono text-[11px] text-white/55">{progressPct}%</span>
-        </div>
+        )}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/12 bg-slate-950/65 px-3 py-2.5 backdrop-blur-xl">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/12 bg-slate-950/65 px-3 py-2 backdrop-blur-xl">
           {/* Left: Centered-Modal Soundscapes + Pin + AI Re-score + Duo Co-Host */}
           <div className="flex items-center gap-1.5">
             <AmbienceControl book={book} voicePlaying={effectivePlaying} modal immersive />
@@ -1309,33 +1311,35 @@ export function ImmersiveListeningModal({
             )}
           </div>
 
-          {/* Center: Transport (top centered row on narrow phones for 1-thumb control!) */}
-          <div className="order-first flex w-full items-center justify-center gap-3 pb-1 sm:order-none sm:w-auto sm:gap-2 sm:pb-0">
-            <button
-              type="button"
-              onClick={() => onStepSentence(-1)}
-              aria-label="Previous sentence"
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/8 text-white hover:bg-white/16"
-            >
-              <SkipBack size={14} />
-            </button>
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              aria-label={playing ? "Pause narration" : "Read aloud"}
-              className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-slate-950 shadow-xl transition-transform hover:scale-105"
-            >
-              {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" className="ml-0.5" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => onStepSentence(1)}
-              aria-label="Next sentence"
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/8 text-white hover:bg-white/16"
-            >
-              <SkipForward size={14} />
-            </button>
-          </div>
+          {/* Center: Book Transport (hidden during Podcast Mode since Podcast has its own clean studio deck!) */}
+          {!podcastStyle && (
+            <div className="order-first flex w-full items-center justify-center gap-3 pb-1 sm:order-none sm:w-auto sm:gap-2 sm:pb-0">
+              <button
+                type="button"
+                onClick={() => onStepSentence(-1)}
+                aria-label="Previous sentence"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/8 text-white hover:bg-white/16"
+              >
+                <SkipBack size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                aria-label={playing ? "Pause narration" : "Read aloud"}
+                className="flex h-12 w-12 items-center justify-center rounded-full bg-white text-slate-950 shadow-xl transition-transform hover:scale-105"
+              >
+                {playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" className="ml-0.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => onStepSentence(1)}
+                aria-label="Next sentence"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/12 bg-white/8 text-white hover:bg-white/16"
+              >
+                <SkipForward size={14} />
+              </button>
+            </div>
+          )}
 
           {/* Right: Speed + Save Quote + Inline Sleep */}
           <div className="flex items-center gap-1.5">
@@ -1347,15 +1351,17 @@ export function ImmersiveListeningModal({
             >
               {(studioState?.speed ?? 1).toFixed(1)}×
             </button>
-            <button
-              type="button"
-              onClick={() => void handleSaveQuote(activeSentIdx)}
-              title="Save active sentence to Notes & Highlights (Q)"
-              className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/12 bg-white/8 px-2.5 text-xs font-semibold text-white/90 hover:bg-white/16"
-            >
-              <Sparkles size={12} className="text-amber-300" />
-              <span className="hidden sm:inline">Quote</span>
-            </button>
+            {!podcastStyle && (
+              <button
+                type="button"
+                onClick={() => void handleSaveQuote(activeSentIdx)}
+                title="Save active sentence to Notes & Highlights (Q)"
+                className="inline-flex h-8 items-center gap-1 rounded-xl border border-white/12 bg-white/8 px-2.5 text-xs font-semibold text-white/90 hover:bg-white/16"
+              >
+                <Sparkles size={12} className="text-amber-300" />
+                <span className="hidden sm:inline">Quote</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => (studioHandle ? setSleepModalOpen(true) : onOpenSleep())}
