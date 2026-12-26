@@ -965,6 +965,58 @@ export function PDFReader({
     };
   }, [voicePlaying, followSpeech, userDetachedFollow, onUserDetachFollow]);
 
+  // Smart Auto-Reattach (matches Desktop Chapter Reader Studio!):
+  // When you scrolled away and then scroll back onto the currently spoken highlight,
+  // automatically re-attach Follow so it smoothly tracks again without clicking Locate!
+  useEffect(() => {
+    if (!voicePlaying || !followSpeech || !userDetachedFollow || !activeSpokenPage) return;
+
+    let settleTimer: number | null = null;
+    const checkReattach = () => {
+      if (Date.now() < programmaticScrollUntilRef.current) return;
+      if (viewMode === "single") {
+        if (pageRef.current === activeSpokenPage) {
+          onUserDetachFollow?.(false);
+        }
+        return;
+      }
+      const slot = pageSlotRefs.current.get(activeSpokenPage);
+      if (!slot) return;
+      const r = slot.getBoundingClientRect();
+      if (r.height <= 0) return;
+      const relY = studioWordRect?.[1] ?? studioVoiceBbox?.[1] ?? 0.45;
+      const spokenScreenY = r.top + relY * r.height;
+      if (spokenScreenY >= 64 && spokenScreenY <= window.innerHeight - 96) {
+        onUserDetachFollow?.(false);
+      }
+    };
+
+    const scheduleCheck = () => {
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(checkReattach, 320);
+    };
+
+    if (viewMode === "single" && page === activeSpokenPage) {
+      scheduleCheck();
+    }
+
+    window.addEventListener("scroll", scheduleCheck, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", scheduleCheck);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+    };
+  }, [
+    voicePlaying,
+    followSpeech,
+    userDetachedFollow,
+    activeSpokenPage,
+    viewMode,
+    page,
+    studioWordRect,
+    studioVoiceBbox,
+    onUserDetachFollow,
+  ]);
+
   // PDF Load Success: share doc immediately with StudioNeuralPlayer
   const handleLoadSuccess = useCallback(
     async (

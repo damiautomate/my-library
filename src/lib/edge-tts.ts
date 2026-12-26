@@ -721,20 +721,20 @@ export async function synthesizeStudioNeural(opts: {
     };
   }
 
-  // Standard Edge Neural same-gender backups (reliable & never swap Male <-> Female!)
-  const sameGenderBackup =
-    voiceInfo.gender === "Male"
-      ? voiceInfo.edgeVoice === "en-US-AndrewNeural"
-        ? "en-US-SteffanNeural"
-        : "en-US-AndrewNeural"
-      : voiceInfo.edgeVoice === "en-US-AvaNeural"
-        ? "en-US-AriaNeural"
-        : "en-US-AvaNeural";
+  // NEVER substitute a different speaker (e.g. Andrew -> Steffan or Ava -> Aria)!
+  // Only fall back to the exact same speaker's Multilingual twin when Microsoft offers one.
+  const sameSpeakerTwin: Record<string, string> = {
+    "en-US-AndrewNeural": "en-US-AndrewMultilingualNeural",
+    "en-US-AvaNeural": "en-US-AvaMultilingualNeural",
+    "en-US-BrianNeural": "en-US-BrianMultilingualNeural",
+    "en-US-EmmaNeural": "en-US-EmmaMultilingualNeural",
+  };
+  const twinVoice = sameSpeakerTwin[voiceInfo.edgeVoice] ?? voiceInfo.edgeVoice;
 
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    // Retry the user's exact voice 3 times first; only use same-gender backup on attempt 3
-    const tryEdgeVoice = attempt === 3 ? sameGenderBackup : voiceInfo.edgeVoice;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    // Always keep the user's exact speaker voice; try same-speaker Multilingual twin only on final retry
+    const tryEdgeVoice = attempt === 4 ? twinVoice : voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
@@ -749,7 +749,6 @@ export async function synthesizeStudioNeural(opts: {
       const wordStarts = alignWordStarts(displayWords, events, duration);
 
       const entry = { mp3, duration, words: displayWords, wordStarts };
-      // Only cache when the requested primary voice succeeded (never poison cache with a backup voice)
       if (tryEdgeVoice === voiceInfo.edgeVoice) {
         SERVER_TTS_CACHE.set(cacheKey, entry);
         if (SERVER_TTS_CACHE.size > MAX_CACHE_ENTRIES) {
@@ -771,8 +770,8 @@ export async function synthesizeStudioNeural(opts: {
           clockSkewSeconds = parsedMs / 1000 - Date.now() / 1000;
         }
       }
-      // Jittered backoff eases Microsoft Edge ECONNRESET bursts cleanly
-      const backoff = 300 + attempt * 480 + Math.floor(Math.random() * 240);
+      // Jittered backoff eases Microsoft Edge ECONNRESET bursts cleanly while preserving exact speaker identity
+      const backoff = 260 + attempt * 420 + Math.floor(Math.random() * 220);
       await new Promise((r) => setTimeout(r, backoff));
     }
   }

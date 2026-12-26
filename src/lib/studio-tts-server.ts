@@ -63,17 +63,25 @@ export async function synthesizeWithFallback(opts: {
   const speed = Math.max(0.5, Math.min(2.25, Number(opts.speed || 1.0)));
 
   // 1. Primary: Free Microsoft Edge Neural TTS (13 accents incl. Ezinne & Abeo + exact WordBoundary)
+  // Give Edge Neural one extra clean cooldown pass so transient Vercel socket resets NEVER silently
+  // swap Andrew or Ava to a different-sounding Google/Polly speaker mid-paragraph!
   let edgeErrMsg = "";
-  try {
-    const res = await synthesizeStudioNeural({
-      text: opts.text,
-      voiceId: voiceInfo.id,
-      speed,
-    });
-    return { ...res, engine: "edge" };
-  } catch (err) {
-    edgeErrMsg = err instanceof Error ? err.message : String(err);
-    console.warn("[studio-tts] Edge Neural failed, checking fallbacks:", edgeErrMsg);
+  for (let pass = 0; pass < 2; pass++) {
+    try {
+      const res = await synthesizeStudioNeural({
+        text: opts.text,
+        voiceId: voiceInfo.id,
+        speed,
+      });
+      return { ...res, engine: "edge" };
+    } catch (err) {
+      edgeErrMsg = err instanceof Error ? err.message : String(err);
+      if (pass === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+      } else {
+        console.warn("[studio-tts] Edge Neural failed, checking fallbacks:", edgeErrMsg);
+      }
+    }
   }
 
   const { displayWords, spokenText } = cleanSpokenTokens(opts.text);
