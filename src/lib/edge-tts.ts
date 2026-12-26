@@ -723,17 +723,23 @@ export async function synthesizeStudioNeural(opts: {
 
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
-    // On final retry, fall back to Microsoft's most reliable global neural voice if a regional accent voice hiccupped
-    const tryEdgeVoice =
-      attempt === 2 && voiceInfo.edgeVoice !== "en-US-AvaMultilingualNeural"
-        ? "en-US-AvaMultilingualNeural"
-        : voiceInfo.edgeVoice;
+    // Only fall back on final attempt — and ALWAYS keep the SAME gender so Solo narration
+    // NEVER randomly swaps between Male (Andrew) and Female (Ava)!
+    const sameGenderBackup =
+      voiceInfo.gender === "Male"
+        ? voiceInfo.edgeVoice === "en-US-AndrewMultilingualNeural"
+          ? "en-US-BrianMultilingualNeural"
+          : "en-US-AndrewMultilingualNeural"
+        : voiceInfo.edgeVoice === "en-US-AvaMultilingualNeural"
+          ? "en-US-AriaNeural"
+          : "en-US-AvaMultilingualNeural";
+    const tryEdgeVoice = attempt === 2 ? sameGenderBackup : voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
         edgeVoice: tryEdgeVoice,
         rateStr,
-        timeoutMs: 8_500,
+        timeoutMs: attempt === 0 ? 9_500 : 12_500,
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =
@@ -742,10 +748,13 @@ export async function synthesizeStudioNeural(opts: {
       const wordStarts = alignWordStarts(displayWords, events, duration);
 
       const entry = { mp3, duration, words: displayWords, wordStarts };
-      SERVER_TTS_CACHE.set(cacheKey, entry);
-      if (SERVER_TTS_CACHE.size > MAX_CACHE_ENTRIES) {
-        const oldest = SERVER_TTS_CACHE.keys().next().value;
-        if (oldest) SERVER_TTS_CACHE.delete(oldest);
+      // Only cache when the requested primary voice succeeded (never poison cache with a backup voice)
+      if (tryEdgeVoice === voiceInfo.edgeVoice) {
+        SERVER_TTS_CACHE.set(cacheKey, entry);
+        if (SERVER_TTS_CACHE.size > MAX_CACHE_ENTRIES) {
+          const oldest = SERVER_TTS_CACHE.keys().next().value;
+          if (oldest) SERVER_TTS_CACHE.delete(oldest);
+        }
       }
 
       return {

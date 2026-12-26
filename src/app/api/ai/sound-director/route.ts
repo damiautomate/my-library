@@ -334,7 +334,7 @@ export async function POST(req: NextRequest) {
   const bookTitle = String(body.bookTitle ?? "").trim().slice(0, 200);
   const chapterTitle = String(body.chapterTitle ?? "").trim().slice(0, 200);
   const category = String(body.category ?? "").trim().slice(0, 120);
-  const excerpt = String(body.excerpt ?? "").trim().slice(0, 1500);
+  const excerpt = String(body.excerpt ?? "").trim().slice(0, 2400);
   const page = Math.max(1, Number(body.page ?? 1) || 1);
   const totalPages = Math.max(0, Number(body.totalPages ?? 0) || 0);
   const vibeBias: VibeBias =
@@ -381,8 +381,9 @@ export async function POST(req: NextRequest) {
     .slice(0, 3);
   const previousMood = String(body.previousMood ?? "").trim().slice(0, 60);
 
-  const cacheKey = `${bookTitle.toLowerCase()}|${chapterTitle.toLowerCase()}|${Math.floor((page - 1) / 4)}|${vibeBias}|${currentPreset || "init"}|${chapterChanged ? "ch" : "same"}`;
-  if (!forceRefresh) {
+  const hasRichExcerpt = excerpt.length >= 60;
+  const cacheKey = `${bookTitle.toLowerCase()}|${chapterTitle.toLowerCase()}|${Math.floor((page - 1) / 2)}|${vibeBias}|${currentPreset || "init"}|${chapterChanged ? "ch" : "same"}|${hasRichExcerpt ? "rich" : "thin"}`;
+  if (!forceRefresh && hasRichExcerpt) {
     const hit = SCORE_CACHE.get(cacheKey);
     if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
       return NextResponse.json({
@@ -454,13 +455,15 @@ export async function POST(req: NextRequest) {
     const raw = await complete({
       system: DIRECTOR_SYSTEM,
       user: userPrompt,
-      maxTokens: 280,
+      maxTokens: 320,
       tier: "fast",
       jsonMode: true,
-      temperature: forceRefresh ? 0.85 : 0.62,
+      temperature: forceRefresh ? 0.82 : 0.58,
       feature: "sound-director",
     });
-    const cleaned = raw.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
+    const stripped = raw.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
+    const jsonMatch = stripped.match(/\{[\s\S]*\}/);
+    const cleaned = jsonMatch ? jsonMatch[0] : stripped;
     const parsed = JSON.parse(cleaned) as {
       decision?: string;
       scene_analysis?: string;
@@ -482,7 +485,15 @@ export async function POST(req: NextRequest) {
       preset = currentPreset;
     } else {
       if (!VALID_SOUNDSCAPES.has(preset)) {
-        throw new Error(`Invalid preset returned: ${preset}`);
+        // Recover gracefully using the AI's own tone analysis instead of throwing away a great AI response!
+        const pool = TONE_FAMILIES[tone] ?? TONE_FAMILIES.momentum;
+        const hash = Math.abs(
+          Array.from(`${bookTitle}|${chapterTitle}|${page}`).reduce(
+            (a, c) => (a * 31 + c.charCodeAt(0)) | 0,
+            19,
+          ),
+        );
+        preset = pickNonRepeating(pool, new Set(recentPresets.slice(0, 4)), recentCategories[0] ?? null, hash, vibeBias);
       }
       if (!forceRefresh && currentPreset && preset === currentPreset) {
         decision = "stay";
@@ -513,14 +524,16 @@ export async function POST(req: NextRequest) {
       category: PRESET_CATEGORY[preset] ?? "cinema",
       mood: String(parsed.mood ?? "Dynamic Scene").trim().slice(0, 40) || "Dynamic Scene",
       energy,
-      reason: String(parsed.reason ?? (decision === "stay" ? "Holding score for scene continuity" : "Matched to current reading scene")).trim().slice(0, 110),
-      sceneAnalysis: String(parsed.scene_analysis ?? "").trim().slice(0, 200),
+      reason: String(parsed.reason ?? (decision === "stay" ? "Holding score for scene continuity" : "Matched to current reading scene")).trim().slice(0, 120),
+      sceneAnalysis: String(parsed.scene_analysis ?? "").trim().slice(0, 240),
     };
-    if (SCORE_CACHE.size >= CACHE_MAX) {
-      const oldest = SCORE_CACHE.keys().next().value;
-      if (oldest) SCORE_CACHE.delete(oldest);
+    if (hasRichExcerpt) {
+      if (SCORE_CACHE.size >= CACHE_MAX) {
+        const oldest = SCORE_CACHE.keys().next().value;
+        if (oldest) SCORE_CACHE.delete(oldest);
+      }
+      SCORE_CACHE.set(cacheKey, entry);
     }
-    SCORE_CACHE.set(cacheKey, entry);
     return NextResponse.json({
       ok: true,
       decision: entry.decision,
@@ -533,7 +546,8 @@ export async function POST(req: NextRequest) {
       source: "ai",
     });
   } catch (err) {
-    console.warn("[sound-director] falling back to local scene matcher:", err);
+    const errMsg = err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140);
+    console.warn("[sound-director] falling back to local scene matcher:", errMsg);
     const fb = localFallback(
       bookTitle,
       chapterTitle,
@@ -557,6 +571,7 @@ export async function POST(req: NextRequest) {
       reason: fb.reason,
       sceneAnalysis: fb.sceneAnalysis,
       source: "local",
+      fallbackReason: errMsg,
     });
   }
 }

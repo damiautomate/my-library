@@ -45,7 +45,9 @@ import type {
   StudioNeuralHandle,
 } from "./StudioNeuralPlayer";
 import { AmbienceControl, AmbienceEngineHost } from "./AmbienceControl";
+import { DuoControl } from "./DuoControl";
 import { ImmersiveListeningModal } from "./ImmersiveListeningModal";
+import type { PodcastStyle } from "@/app/api/ai/chapter-podcast/route";
 
 const VoiceReader = dynamic(
   () => import("@/components/readers/VoiceReader").then((m) => m.VoiceReader),
@@ -197,6 +199,8 @@ export function BookAudioProvider({
   const [userDetachedFollow, setUserDetachedFollow] = useState(false);
   const [dockMinimized, setDockMinimized] = useState(false);
   const [immersiveOpen, setImmersiveOpen] = useState(false);
+  const [podcastLaunchStyle, setPodcastLaunchStyle] = useState<PodcastStyle | null>(null);
+  const [podcastPlaying, setPodcastPlaying] = useState(false);
   const [showTeleprompter, setShowTeleprompter] = useState(true);
   const [sleepPopoverOpen, setSleepPopoverOpen] = useState(false);
   const [customSleepMin, setCustomSleepMin] = useState("");
@@ -578,7 +582,7 @@ export function BookAudioProvider({
         {canMount && (
           <AmbienceEngineHost
             book={book}
-            voicePlaying={playing}
+            voicePlaying={playing || podcastPlaying}
             activePage={studioState?.page ?? externalPage ?? page ?? 1}
             totalPages={book?.page_count ?? undefined}
             chapterTitle={activeChapterTitle}
@@ -775,11 +779,24 @@ export function BookAudioProvider({
                           {studioState.loading
                             ? "Synthesizing…"
                             : playing
-                              ? `Page ${studioState.page}`
+                              ? studioState.duoConfig?.enabled
+                                ? `🎙️ ${studioState.activeSpeakerVoice} · p.${studioState.page}`
+                                : `Page ${studioState.page}`
                               : paused
                                 ? `Paused · p. ${studioState.page}`
                                 : "Ready"}
                         </span>
+
+                        {studioState.bufferedAheadSec >= 5 && (
+                          <span
+                            title={`${studioState.bufferedSentences} upcoming sentences pre-buffered in RAM for instant gapless playback`}
+                            className="hidden shrink-0 items-center rounded-full bg-forest-50 px-2 py-0.5 font-mono text-[0.64rem] font-semibold text-forest-700 sm:inline-flex"
+                          >
+                            {studioState.bufferedAheadSec >= 60
+                              ? `${Math.floor(studioState.bufferedAheadSec / 60)}m ${studioState.bufferedAheadSec % 60}s buffered`
+                              : `${studioState.bufferedAheadSec}s buffered`}
+                          </span>
+                        )}
 
                         <p
                           className="min-w-0 flex-1 truncate font-serif text-xs text-ink-700 sm:text-[0.8rem]"
@@ -930,35 +947,49 @@ export function BookAudioProvider({
                     )}
 
                     <div className="flex items-center gap-1">
-                      <select
-                        aria-label="Studio Neural Narrator"
-                        value={studioState.voiceId}
-                        onChange={(e) =>
-                          studioRef.current?.setVoice(e.target.value)
-                        }
-                        className="h-7 max-w-[155px] rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-800 focus:border-oxblood-600 focus:outline-none sm:max-w-[205px]"
-                      >
-                        {STUDIO_VOICES.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.short} — {v.accent}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => void studioRef.current?.sampleVoice()}
-                        disabled={studioState.samplingVoice}
-                        title="Preview selected narrator"
-                        aria-label="Sample voice"
-                        className="hidden h-7 items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-700 hover:bg-parchment-100 sm:inline-flex"
-                      >
-                        {studioState.samplingVoice ? (
-                          <Loader2 size={11} className="animate-spin" />
-                        ) : (
-                          <Volume2 size={11} />
-                        )}
-                        <span className="hidden md:inline">Sample</span>
-                      </button>
+                      {!studioState.duoConfig?.enabled && (
+                        <>
+                          <select
+                            aria-label="Studio Neural Narrator"
+                            value={studioState.voiceId}
+                            onChange={(e) =>
+                              studioRef.current?.setVoice(e.target.value)
+                            }
+                            className="h-7 max-w-[155px] rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-800 focus:border-oxblood-600 focus:outline-none sm:max-w-[205px]"
+                          >
+                            {STUDIO_VOICES.map((v) => (
+                              <option key={v.id} value={v.id}>
+                                {v.short} — {v.accent}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => void studioRef.current?.sampleVoice()}
+                            disabled={studioState.samplingVoice}
+                            title="Preview selected narrator"
+                            aria-label="Sample voice"
+                            className="hidden h-7 items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-medium text-ink-700 hover:bg-parchment-100 sm:inline-flex"
+                          >
+                            {studioState.samplingVoice ? (
+                              <Loader2 size={11} className="animate-spin" />
+                            ) : (
+                              <Volume2 size={11} />
+                            )}
+                            <span className="hidden md:inline">Sample</span>
+                          </button>
+                        </>
+                      )}
+                      <DuoControl
+                        duoConfig={studioState.duoConfig}
+                        activeSpeakerRole={studioState.activeSpeakerRole}
+                        onChangeDuo={(patch) => studioRef.current?.setDuoConfig(patch)}
+                        onSampleVoice={(v) => void studioRef.current?.sampleVoice(v)}
+                        onLaunchPodcast={(style) => {
+                          setPodcastLaunchStyle(style);
+                          setImmersiveOpen(true);
+                        }}
+                      />
                     </div>
 
                     <select
@@ -1286,17 +1317,24 @@ export function BookAudioProvider({
           </footer>
         )}
 
-        {/* Full-Viewport 5-Style Immersive Listening Mode */}
+        {/* Full-Viewport 5-Style Immersive Listening Mode + NotebookLM AI Chapter Podcast */}
         {canMount && (
           <ImmersiveListeningModal
             open={immersiveOpen}
-            onClose={() => setImmersiveOpen(false)}
+            onClose={() => {
+              setImmersiveOpen(false);
+              setPodcastPlaying(false);
+            }}
             book={book}
             userId={firebaseUser?.uid ?? null}
             chapterTitle={activeChapterTitle}
             studioState={studioState}
             studioHandle={studioRef.current}
+            idTokenGetter={idTokenGetter}
             playing={playing}
+            initialPodcastStyle={podcastLaunchStyle}
+            onPodcastConsumed={() => setPodcastLaunchStyle(null)}
+            onPodcastPlayingChange={setPodcastPlaying}
             onTogglePlay={toggle}
             onStepSentence={stepParagraph}
             onOpenSleep={() => {

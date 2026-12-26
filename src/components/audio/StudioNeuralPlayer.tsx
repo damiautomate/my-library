@@ -12,8 +12,19 @@ import { proxyFileUrl } from "@/lib/cloudinary";
 import {
   fetchOrCacheStudioTts,
   getOfflineBookBlobUrl,
+  isInflightTtsClip,
+  peekMemoryTtsClip,
+  type StudioTtsClipResult,
 } from "@/lib/offline-cache";
 import { makeDebouncedSaver } from "@/lib/progress";
+import {
+  DUO_SYNC_EVENT,
+  loadDuoConfig,
+  pickMatchingDeviceVoice,
+  resolveDuoSpeaker,
+  saveDuoConfig,
+  type DuoConfig,
+} from "@/lib/studio-duo";
 import {
   StudioPdfModel,
   type NormRect,
@@ -42,11 +53,13 @@ export interface StudioNeuralHandle {
   playFromPage: (page: number, snippet?: string) => Promise<void>;
   seekToSentence: (page: number, sentenceIndex: number) => Promise<void>;
   getPageSentences: (page: number) => Promise<Array<{ index: number; text: string }>>;
+  extractChapterExcerpt: (startPage?: number, maxChars?: number) => Promise<string>;
   setVoice: (voiceId: string) => void;
+  setDuoConfig: (patch: Partial<DuoConfig>) => void;
   setSpeed: (speed: number) => void;
   setFollowSpeech: (v: boolean) => void;
   setContinuousChapter: (v: boolean) => void;
-  sampleVoice: () => Promise<void>;
+  sampleVoice: (overrideVoiceId?: string) => Promise<void>;
   setSleepMinutes: (mins: number) => void;
   toggleSleepEndChapter: () => void;
   extendSleepMinutes: (mins: number) => void;
@@ -72,6 +85,11 @@ export interface StudioNarrationState {
   wordRect: NormRect | null;
   bbox: NormRect | null;
   voiceId: string;
+  duoConfig: DuoConfig;
+  activeSpeakerRole: "A" | "B";
+  activeSpeakerVoice: string;
+  bufferedAheadSec: number;
+  bufferedSentences: number;
   speed: number;
   sleepLabel: string | null;
   sleepHasDeadline: boolean;
@@ -145,6 +163,13 @@ export function StudioNeuralPlayer({
   const [voiceId, setVoiceIdState] = useState<string>(() =>
     normalizeStudioVoice(initialVoice || book.preferred_studio_voice || "Ava").id,
   );
+  const [duoConfig, setDuoConfigState] = useState<DuoConfig>(() => loadDuoConfig());
+  const [activeSpeakerRole, setActiveSpeakerRole] = useState<"A" | "B">("A");
+  const [activeSpeakerVoice, setActiveSpeakerVoice] = useState<string>(() =>
+    normalizeStudioVoice(initialVoice || book.preferred_studio_voice || "Ava").id,
+  );
+  const [bufferedAheadSec, setBufferedAheadSec] = useState<number>(0);
+  const [bufferedSentences, setBufferedSentences] = useState<number>(0);
   const [speed, setSpeedState] = useState<number>(() => {
     if (typeof window !== "undefined") {
       const saved = Number(window.localStorage.getItem("ml.studio.speed"));
@@ -163,14 +188,23 @@ export function StudioNeuralPlayer({
   const [precacheMsg, setPrecacheMsg] = useState<string | null>(null);
   const [samplingVoice, setSamplingVoice] = useState(false);
 
-  // Refs prevent stale closures across async synthesis & voice/speed changes
+  // Dual <audio> ping-pong slots for 0.00ms gapless sentence handoff!
   const modelRef = useRef<StudioPdfModel | null>(null);
   const modelLoadPromiseRef = useRef<Promise<StudioPdfModel | null> | null>(null);
+  const audioARef = useRef<HTMLAudioElement | null>(null);
+  const audioBRef = useRef<HTMLAudioElement | null>(null);
+  const activeSlotRef = useRef<0 | 1>(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUnlockedRef = useRef(false);
-  const blobUrlRef = useRef<string | null>(null);
+  const blobUrlsRef = useRef<[string | null, string | null]>([null, null]);
+  const standbyReadyRef = useRef<{
+    key: string;
+    clip: StudioTtsClipResult;
+    objUrl: string;
+    slotIdx: 0 | 1;
+  } | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
-  const prefetchAbortRef = useRef<AbortController | null>(null);
+  const bufferGenRef = useRef(0);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const lastAudioTimeRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const activeStartsRef = useRef<number[]>([]);
@@ -192,6 +226,7 @@ export function StudioNeuralPlayer({
   const advanceAfterFinishRef = useRef<(() => Promise<void>) | null>(null);
   const lastExternalPageRef = useRef<number | null>(null);
   const voiceIdRef = useRef(voiceId);
+  const duoConfigRef = useRef<DuoConfig>(duoConfig);
   const speedRef = useRef(speed);
   const followSpeechRef = useRef(followSpeech);
   const continuousChapterRef = useRef(continuousChapter);
@@ -202,10 +237,28 @@ export function StudioNeuralPlayer({
   curSentIdxRef.current = curSentIdx;
   curWordIdxRef.current = curWordIdx;
   voiceIdRef.current = voiceId;
+  duoConfigRef.current = duoConfig;
   speedRef.current = speed;
   followSpeechRef.current = followSpeech;
   continuousChapterRef.current = continuousChapter;
   sleepEndChapterRef.current = sleepEndChapter;
+
+  // Keep external Duo config changes synchronized across Voice Dock & Immersive Mode
+  useEffect(() => {
+    const onDuo = (ev: Event) => {
+      const detail = (ev as CustomEvent).detail as DuoConfig | undefined;
+      const next = detail ?? loadDuoConfig();
+      setDuoConfigState(next);
+      duoConfigRef.current = next;
+    };
+    window.addEventListener(DUO_SYNC_EVENT, onDuo);
+    return () => window.removeEventListener(DUO_SYNC_EVENT, onDuo);
+  }, []);
+
+  // Keep audioRef synced with active ping-pong slot
+  useEffect(() => {
+    audioRef.current = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
+  });
 
   const persistLocalCursor = useCallback(
     (pg: number, si: number, wi: number | null, sec: number) => {
@@ -286,33 +339,35 @@ export function StudioNeuralPlayer({
     return p;
   }, [book.id, book.pdf_url]);
 
-  // Synchronously unlock <audio> inside the user click gesture before async TTS fetch
-  // (Never asynchronously calls pause() later, avoiding any race with cached 0ms playback!)
+  // Synchronously unlock BOTH ping-pong <audio> elements inside the user click gesture
   const unlockAudio = useCallback(() => {
-    const el = audioRef.current;
-    if (!el || audioUnlockedRef.current) return;
+    if (audioUnlockedRef.current) return;
+    const els = [audioARef.current, audioBRef.current].filter(Boolean) as HTMLAudioElement[];
+    if (!els.length) return;
     audioUnlockedRef.current = true;
-    try {
-      el.muted = true;
-      el.src = SILENT_WAV_DATA_URI;
-      const playPromise = el.play();
-      if (playPromise && typeof playPromise.then === "function") {
-        playPromise
-          .then(() => {
-            if (el.src === SILENT_WAV_DATA_URI) {
+    for (const el of els) {
+      try {
+        el.muted = true;
+        el.src = SILENT_WAV_DATA_URI;
+        const playPromise = el.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise
+            .then(() => {
+              if (el.src === SILENT_WAV_DATA_URI) {
+                el.muted = false;
+              }
+            })
+            .catch(() => {
               el.muted = false;
-            }
-          })
-          .catch(() => {
-            el.muted = false;
-            audioUnlockedRef.current = false;
-          });
-      } else {
+              audioUnlockedRef.current = false;
+            });
+        } else {
+          el.muted = false;
+        }
+      } catch {
         el.muted = false;
+        audioUnlockedRef.current = false;
       }
-    } catch {
-      el.muted = false;
-      audioUnlockedRef.current = false;
     }
   }, []);
 
@@ -423,6 +478,11 @@ export function StudioNeuralPlayer({
       wordRect,
       bbox: playing || showPausedCursor ? (currentSentence?.bbox ?? null) : null,
       voiceId,
+      duoConfig,
+      activeSpeakerRole,
+      activeSpeakerVoice,
+      bufferedAheadSec,
+      bufferedSentences,
       speed,
       sleepLabel,
       sleepHasDeadline: Boolean(sleepDeadlineMs),
@@ -459,6 +519,11 @@ export function StudioNeuralPlayer({
     currentSentence,
     pageSentences,
     voiceId,
+    duoConfig,
+    activeSpeakerRole,
+    activeSpeakerVoice,
+    bufferedAheadSec,
+    bufferedSentences,
     speed,
     sleepLabel,
     sleepDeadlineMs,
@@ -495,27 +560,38 @@ export function StudioNeuralPlayer({
       setPlaying(false);
       setLoadingClip(false);
 
-      // Abort any in-flight mobile TTS or prefetch requests immediately
+      // Abort active foreground fetch & stop rolling prefetch queue
+      bufferGenRef.current += 1;
       try {
         fetchAbortRef.current?.abort();
         fetchAbortRef.current = null;
       } catch {}
-      try {
-        prefetchAbortRef.current?.abort();
-        prefetchAbortRef.current = null;
-      } catch {}
 
-      const el = audioRef.current;
+      const activeEl = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
+      const standbyEl = activeSlotRef.current === 0 ? audioBRef.current : audioARef.current;
+      audioRef.current = activeEl;
       let savedSec = pausedTimeSecRef.current;
-      if (el) {
-        el.onended = null;
-        el.onerror = null;
-        el.onstalled = null;
-        if (preserveExactPosition && Number.isFinite(el.currentTime) && el.currentTime > 0) {
-          savedSec = el.currentTime;
+      if (activeEl) {
+        activeEl.onended = null;
+        activeEl.onerror = null;
+        activeEl.onstalled = null;
+        if (preserveExactPosition && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > 0) {
+          savedSec = activeEl.currentTime;
           pausedTimeSecRef.current = savedSec;
         }
-        el.pause();
+        activeEl.pause();
+      }
+      if (standbyEl) {
+        standbyEl.onended = null;
+        standbyEl.onerror = null;
+        standbyEl.onstalled = null;
+        standbyEl.pause();
+      }
+      if (!preserveExactPosition && standbyReadyRef.current) {
+        try {
+          URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+        } catch {}
+        standbyReadyRef.current = null;
       }
 
       if (!preserveExactPosition) {
@@ -589,7 +665,7 @@ export function StudioNeuralPlayer({
       fromPage: number,
       fromSent: number,
       dir: 1 | -1,
-    ): Promise<{ page: number; sent: number; text: string } | null> => {
+    ): Promise<{ page: number; sent: number; text: string; pageSentences: StudioSentence[] } | null> => {
       let pg = fromPage;
       let si = fromSent + dir;
       let scanned = 0;
@@ -597,7 +673,7 @@ export function StudioNeuralPlayer({
       while (pg >= 1 && pg <= m.numPages && scanned < 25) {
         const sents = await m.getPageSentences(pg);
         if (si >= 0 && si < sents.length) {
-          return { page: pg, sent: si, text: sents[si].text };
+          return { page: pg, sent: si, text: sents[si].text, pageSentences: sents };
         }
         pg += dir;
         scanned += 1;
@@ -605,7 +681,7 @@ export function StudioNeuralPlayer({
           const nextSents = await m.getPageSentences(pg);
           if (nextSents.length > 0) {
             const idx = dir > 0 ? 0 : nextSents.length - 1;
-            return { page: pg, sent: idx, text: nextSents[idx].text };
+            return { page: pg, sent: idx, text: nextSents[idx].text, pageSentences: nextSents };
           }
         }
       }
@@ -614,25 +690,269 @@ export function StudioNeuralPlayer({
     [],
   );
 
-  // Core playback engine with exact mid-sentence resume support (zero stale closures!)
+  // Preload the immediate next sentence into the standby <audio> element for 0.00ms gapless handoff
+  const primeStandbyAudio = useCallback(
+    (
+      nextPg: number,
+      nextSi: number,
+      nextVoice: string,
+      nextSpeed: number,
+      nextText: string,
+    ) => {
+      const clip = peekMemoryTtsClip(nextVoice, nextSpeed, nextText);
+      if (!clip) return;
+      const targetKey = `${nextPg}:${nextSi}:${nextVoice}:${nextSpeed}`;
+      if (standbyReadyRef.current?.key === targetKey) return;
+      const standbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
+      const standbyEl = standbySlot === 0 ? audioARef.current : audioBRef.current;
+      if (!standbyEl) return;
+
+      if (standbyReadyRef.current) {
+        try {
+          URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+        } catch {}
+        standbyReadyRef.current = null;
+      }
+      if (blobUrlsRef.current[standbySlot]) {
+        try {
+          URL.revokeObjectURL(blobUrlsRef.current[standbySlot]!);
+        } catch {}
+        blobUrlsRef.current[standbySlot] = null;
+      }
+
+      const objUrl = URL.createObjectURL(clip.audioBlob);
+      standbyEl.onended = null;
+      standbyEl.onerror = null;
+      standbyEl.onstalled = null;
+      standbyEl.muted = false;
+      standbyEl.src = objUrl;
+      standbyEl.preload = "auto";
+      standbyEl.playbackRate = clip.engine === "polly" ? nextSpeed : 1.0;
+      try {
+        standbyEl.load();
+      } catch {}
+      standbyReadyRef.current = {
+        key: targetKey,
+        clip,
+        objUrl,
+        slotIdx: standbySlot,
+      };
+    },
+    [],
+  );
+
+  // 3-Worker Parallel Rolling Lookahead Engine (12 sentences ~2-3 minutes buffered ahead!)
+  const kickRollingBuffer = useCallback(
+    (
+      m: StudioPdfModel,
+      fromPg: number,
+      fromSi: number,
+      soloVoice: string,
+      activeSpeed: number,
+      activeDuo: DuoConfig,
+      myBufGen: number,
+    ) => {
+      const LOOKAHEAD_SENTENCES = 12;
+      const PREFETCH_CONCURRENCY = 3;
+
+      void (async () => {
+        const items: Array<{
+          pg: number;
+          si: number;
+          text: string;
+          voice: string;
+        }> = [];
+        let pCur = fromPg;
+        let sCur = fromSi;
+        const chEnd = getChapterEndPage(fromPg, m.numPages);
+
+        for (let k = 0; k < LOOKAHEAD_SENTENCES; k++) {
+          if (myBufGen !== bufferGenRef.current) return;
+          const nxt = await resolveAdjacentCursor(m, pCur, sCur, 1);
+          if (!nxt) break;
+          if (nxt.page >= chEnd && !continuousChapterRef.current) break;
+          const speaker = resolveDuoSpeaker(
+            nxt.pageSentences,
+            nxt.page,
+            nxt.sent,
+            activeDuo,
+            soloVoice,
+          );
+          items.push({
+            pg: nxt.page,
+            si: nxt.sent,
+            text: nxt.text,
+            voice: speaker.voiceId,
+          });
+          pCur = nxt.page;
+          sCur = nxt.sent;
+        }
+
+        if (myBufGen !== bufferGenRef.current || items.length === 0) return;
+
+        const updateTelemetryAndStandby = () => {
+          if (myBufGen !== bufferGenRef.current) return;
+          let sec = 0;
+          let count = 0;
+          for (const it of items) {
+            const hit = peekMemoryTtsClip(it.voice, activeSpeed, it.text);
+            if (!hit) break;
+            sec += hit.duration;
+            count += 1;
+          }
+          setBufferedAheadSec(Math.round(sec));
+          setBufferedSentences(count);
+          const first = items[0];
+          if (first) {
+            primeStandbyAudio(first.pg, first.si, first.voice, activeSpeed, first.text);
+          }
+        };
+
+        updateTelemetryAndStandby();
+
+        // Filter to items not yet in RAM and not already in-flight
+        const queue = items.filter(
+          (it) =>
+            !peekMemoryTtsClip(it.voice, activeSpeed, it.text) &&
+            !isInflightTtsClip(it.voice, activeSpeed, it.text),
+        );
+        if (queue.length === 0) return;
+
+        let idTok: string | null = null;
+        try {
+          idTok = await idTokenGetter(false);
+        } catch {}
+        if (myBufGen !== bufferGenRef.current) return;
+
+        let cursor = 0;
+        const runWorker = async () => {
+          while (cursor < queue.length) {
+            if (myBufGen !== bufferGenRef.current) return;
+            const item = queue[cursor++];
+            if (!item) return;
+            if (peekMemoryTtsClip(item.voice, activeSpeed, item.text)) {
+              updateTelemetryAndStandby();
+              continue;
+            }
+            try {
+              await fetchOrCacheStudioTts({
+                text: item.text,
+                voice: item.voice,
+                speed: activeSpeed,
+                idToken: idTok,
+                bookId: book.id,
+                timeoutMs: 14_000,
+              });
+              updateTelemetryAndStandby();
+            } catch (err) {
+              const status = (err as { status?: number })?.status;
+              if (status === 401) {
+                try {
+                  idTok = await idTokenGetter(true);
+                } catch {}
+              }
+            }
+          }
+        };
+
+        await Promise.all(
+          Array.from(
+            { length: Math.min(PREFETCH_CONCURRENCY, queue.length) },
+            () => runWorker(),
+          ),
+        );
+      })();
+    },
+    [book.id, getChapterEndPage, idTokenGetter, primeStandbyAudio, resolveAdjacentCursor],
+  );
+
+  // Quietly pre-warm the first 2 sentences when the PDF model finishes loading (instant Play!)
+  useEffect(() => {
+    if (!model || playing || !book.id) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const sents = await model.getPageSentences(curPage);
+          if (cancelled || !sents.length) return;
+          const idTok = await idTokenGetter(false);
+          if (cancelled) return;
+          const duo = duoConfigRef.current;
+          const solo = voiceIdRef.current;
+          const spd = speedRef.current;
+          const warmIndices = [curSentIdx, curSentIdx + 1].filter((i) => i >= 0 && i < sents.length);
+          await Promise.all(
+            warmIndices.map((idx) => {
+              const sp = resolveDuoSpeaker(sents, curPage, idx, duo, solo);
+              return fetchOrCacheStudioTts({
+                text: sents[idx].text,
+                voice: sp.voiceId,
+                speed: spd,
+                idToken: idTok,
+                bookId: book.id,
+                timeoutMs: 12_000,
+              }).catch(() => {});
+            }),
+          );
+          if (!cancelled) {
+            let sec = 0;
+            let cnt = 0;
+            for (const idx of warmIndices) {
+              const sp = resolveDuoSpeaker(sents, curPage, idx, duo, solo);
+              const hit = peekMemoryTtsClip(sp.voiceId, spd, sents[idx].text);
+              if (hit) {
+                sec += hit.duration;
+                cnt += 1;
+              }
+            }
+            if (sec > 0) {
+              setBufferedAheadSec(Math.round(sec));
+              setBufferedSentences(cnt);
+            }
+          }
+        } catch {}
+      })();
+    }, 650);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [model, playing, book.id, curPage, curSentIdx, voiceId, speed, duoConfig, idTokenGetter]);
+
+  // Core playback engine with gapless dual-audio ping-pong, 3-worker advance buffer & Duo Co-Host support
   const playCursor = useCallback(
     async (
       targetPage: number,
       targetSent: number,
       overrides?: {
         voice?: string;
+        duo?: DuoConfig;
         speed?: number;
         resumeSeconds?: number;
         resumeWord?: number | null;
+        isSequentialAdvance?: boolean;
       },
     ) => {
       const myGen = ++jobGenRef.current;
+      const isSeq = Boolean(overrides?.isSequentialAdvance);
       playingRef.current = true;
       setPlaying(true);
-      setLoadingClip(true);
       setErrorMessage(null);
 
-      const activeVoice = overrides?.voice ?? voiceIdRef.current;
+      // NEVER kill our rolling advance buffer on normal sequential sentence-to-sentence advance!
+      if (!isSeq) {
+        bufferGenRef.current += 1;
+        if (standbyReadyRef.current) {
+          try {
+            URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+          } catch {}
+          standbyReadyRef.current = null;
+        }
+      }
+      const myBufGen = bufferGenRef.current;
+
+      const soloVoice = overrides?.voice ?? voiceIdRef.current;
+      const activeDuo = overrides?.duo ?? duoConfigRef.current;
       const activeSpeed = overrides?.speed ?? speedRef.current;
       const wantResumeSec =
         typeof overrides?.resumeSeconds === "number" && overrides.resumeSeconds > 0.05
@@ -681,6 +1001,24 @@ export function StudioNeuralPlayer({
       }
       if (si >= sents.length) si = 0;
 
+      const sentence = sents[si];
+      const speaker = resolveDuoSpeaker(sents, pg, si, activeDuo, soloVoice);
+      const activeVoice = speaker.voiceId;
+      setActiveSpeakerRole(speaker.role);
+      setActiveSpeakerVoice(activeVoice);
+
+      const targetKey = `${pg}:${si}:${activeVoice}:${activeSpeed}`;
+      const standbyHit =
+        wantResumeSec <= 0.05 &&
+        wantResumeWord === null &&
+        standbyReadyRef.current?.key === targetKey
+          ? standbyReadyRef.current
+          : null;
+      const memReady = Boolean(
+        standbyHit || peekMemoryTtsClip(activeVoice, activeSpeed, sentence.text),
+      );
+      setLoadingClip(!memReady);
+
       setCurPage(pg);
       curPageRef.current = pg;
       setCurSentIdx(si);
@@ -700,10 +1038,7 @@ export function StudioNeuralPlayer({
         95,
         Math.round(((pg - 1) / Math.max(1, m.numPages - 1)) * 100),
       );
-      // Always save exact local cursor (0 Firestore writes!)
       persistLocalCursor(pg, si, initWord, wantResumeSec);
-      // Throttle Firestore writes during active narration to page turns >= 30s apart
-      // (Full exact sentence/word/seconds still flushes immediately on pause/stop!)
       const nowMs = Date.now();
       if (
         pg !== lastFirestoreSyncRef.current.page &&
@@ -716,18 +1051,13 @@ export function StudioNeuralPlayer({
           current_word: initWord,
           current_voice_seconds: Number(wantResumeSec.toFixed(2)),
           current_percent: pct,
-          preferred_voice: activeVoice,
+          preferred_voice: soloVoice,
         });
       }
 
-      const sentence = sents[si];
-
-      // Abort previous in-flight fetches so mobile connections never pile up or choke
+      // Abort ONLY a superseded foreground fetch — NEVER abort rolling background prefetches!
       try {
         fetchAbortRef.current?.abort();
-      } catch {}
-      try {
-        prefetchAbortRef.current?.abort();
       } catch {}
       const mainAbort = new AbortController();
       fetchAbortRef.current = mainAbort;
@@ -753,12 +1083,13 @@ export function StudioNeuralPlayer({
         }
         pausedTimeSecRef.current = 0;
         loadedClipKeyRef.current = null;
-        await playCursor(nxt.page, nxt.sent);
+        await playCursor(nxt.page, nxt.sent, { isSequentialAdvance: true });
       };
       advanceAfterFinishRef.current = advanceAfterFinish;
 
-      // Resilient synthesis with automatic 401 token refresh + transient retry so phones never freeze in loading
+      // Resilient synthesis with instant RAM hit, in-flight prefetch join, 401 refresh & retries
       const fetchClipResilient = async () => {
+        if (standbyHit) return standbyHit.clip;
         let forceRefresh = false;
         let lastErr: unknown = null;
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -780,7 +1111,6 @@ export function StudioNeuralPlayer({
             if (myGen !== jobGenRef.current) return null;
             const status = (err as { status?: number })?.status;
             const msg = err instanceof Error ? err.message : String(err);
-            // Skip punctuation-only / non-speakable fragments automatically instead of stopping!
             if (msg.toLowerCase().includes("no speakable text")) {
               return "SKIP" as const;
             }
@@ -789,7 +1119,7 @@ export function StudioNeuralPlayer({
               continue;
             }
             if (attempt < 2) {
-              await new Promise((r) => setTimeout(r, 450 + attempt * 650));
+              await new Promise((r) => setTimeout(r, 350 + attempt * 500));
               continue;
             }
           }
@@ -848,23 +1178,57 @@ export function StudioNeuralPlayer({
         }
         wordMapRef.current = aligned;
 
-        if (blobUrlRef.current) {
-          URL.revokeObjectURL(blobUrlRef.current);
-        }
-        const objUrl = URL.createObjectURL(clip.audioBlob);
-        blobUrlRef.current = objUrl;
+        let audio: HTMLAudioElement | null = null;
 
-        const audio = audioRef.current;
+        if (standbyHit) {
+          // 0.00ms GAPLESS PING-PONG HANDOFF — audio is already decoded & loaded in standby slot!
+          const prevSlot = activeSlotRef.current;
+          const prevEl = prevSlot === 0 ? audioARef.current : audioBRef.current;
+          if (prevEl) {
+            prevEl.onended = null;
+            prevEl.onerror = null;
+            prevEl.onstalled = null;
+            prevEl.pause();
+          }
+          if (blobUrlsRef.current[prevSlot]) {
+            try {
+              URL.revokeObjectURL(blobUrlsRef.current[prevSlot]!);
+            } catch {}
+            blobUrlsRef.current[prevSlot] = null;
+          }
+          activeSlotRef.current = standbyHit.slotIdx;
+          blobUrlsRef.current[standbyHit.slotIdx] = standbyHit.objUrl;
+          standbyReadyRef.current = null;
+          audio = standbyHit.slotIdx === 0 ? audioARef.current : audioBRef.current;
+          audioRef.current = audio;
+        } else {
+          const curSlot = activeSlotRef.current;
+          audio = curSlot === 0 ? audioARef.current : audioBRef.current;
+          audioRef.current = audio;
+          if (!audio) {
+            setErrorMessage("Audio element unavailable.");
+            stopPlayback(false);
+            return;
+          }
+          if (blobUrlsRef.current[curSlot]) {
+            try {
+              URL.revokeObjectURL(blobUrlsRef.current[curSlot]!);
+            } catch {}
+          }
+          const objUrl = URL.createObjectURL(clip.audioBlob);
+          blobUrlsRef.current[curSlot] = objUrl;
+          audio.muted = false;
+          audio.src = objUrl;
+          audio.load();
+          audio.playbackRate = clip.engine === "polly" ? activeSpeed : 1.0;
+        }
+
         if (!audio) {
           setErrorMessage("Audio element unavailable.");
           stopPlayback(false);
           return;
         }
-        audio.muted = false;
-        audio.src = objUrl;
-        audio.load();
-        audio.playbackRate = clip.engine === "polly" ? activeSpeed : 1.0;
-        loadedClipKeyRef.current = `${pg}:${si}:${activeVoice}:${activeSpeed}`;
+        loadedClipKeyRef.current = targetKey;
 
         // Seek to exact resumed word or timestamp before starting playback!
         let seekTo = wantResumeSec;
@@ -877,15 +1241,15 @@ export function StudioNeuralPlayer({
         }
         if (seekTo > 0.05) {
           await new Promise<void>((resolve) => {
-            if (audio.readyState >= 1) {
+            if (audio!.readyState >= 1) {
               resolve();
               return;
             }
             const onMeta = () => {
-              audio.removeEventListener("loadedmetadata", onMeta);
+              audio!.removeEventListener("loadedmetadata", onMeta);
               resolve();
             };
-            audio.addEventListener("loadedmetadata", onMeta, { once: true });
+            audio!.addEventListener("loadedmetadata", onMeta, { once: true });
             setTimeout(resolve, 450);
           });
           if (myGen !== jobGenRef.current) return;
@@ -903,57 +1267,29 @@ export function StudioNeuralPlayer({
         };
         audio.onerror = () => {
           if (myGen === jobGenRef.current && playingRef.current) {
-            // Auto-recover once from a transient mobile audio decode hiccup instead of stopping!
             void playCursor(pg, si, {
-              resumeSeconds: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+              resumeSeconds: Number.isFinite(audio!.currentTime) ? audio!.currentTime : 0,
               resumeWord: curWordIdxRef.current,
             });
           }
         };
         audio.onstalled = () => {
-          if (myGen === jobGenRef.current && playingRef.current && audio.paused) {
-            void audio.play().catch(() => {});
+          if (myGen === jobGenRef.current && playingRef.current && audio!.paused) {
+            void audio!.play().catch(() => {});
           }
         };
 
         lastAudioTimeRef.current = { t: audio.currentTime || 0, at: Date.now() };
         await audio.play();
 
-        // Rolling 5-sentence Advance Lookahead Buffer AFTER active audio starts playing
-        // (Matches Desktop Chapter Reader Studio — eliminates "Synthesizing..." pauses!)
-        const prefAbort = new AbortController();
-        prefetchAbortRef.current = prefAbort;
-        const PREFETCH_AHEAD = 5;
-        void (async () => {
-          try {
-            let pCur = pg;
-            let sCur = si;
-            for (let ahead = 0; ahead < PREFETCH_AHEAD; ahead++) {
-              if (myGen !== jobGenRef.current || prefAbort.signal.aborted) return;
-              const nxt = await resolveAdjacentCursor(m, pCur, sCur, 1);
-              if (!nxt) return;
-              pCur = nxt.page;
-              sCur = nxt.sent;
-              const idTok = await idTokenGetter(false);
-              if (myGen !== jobGenRef.current || prefAbort.signal.aborted) return;
-              await fetchOrCacheStudioTts({
-                text: nxt.text,
-                voice: activeVoice,
-                speed: activeSpeed,
-                idToken: idTok,
-                bookId: book.id,
-                signal: prefAbort.signal,
-                timeoutMs: 12_000,
-              });
-            }
-          } catch {}
-        })();
+        // Keep 12 sentences (~2-3 min) continuously buffered in parallel via 3 workers + prime standby slot!
+        kickRollingBuffer(m, pg, si, soloVoice, activeSpeed, activeDuo, myBufGen);
       } catch (err) {
         if (myGen !== jobGenRef.current) return;
         setLoadingClip(false);
         const msg = err instanceof Error ? err.message : String(err);
 
-        // Fall back seamlessly to local device speechSynthesis whenever offline OR cloud neural TTS temporarily fails
+        // Fall back to gender-matched local device speechSynthesis ONLY if offline or cloud completely unavailable
         const canLocalSpeak =
           typeof window !== "undefined" &&
           "speechSynthesis" in window &&
@@ -963,6 +1299,8 @@ export function StudioNeuralPlayer({
           try {
             window.speechSynthesis.cancel();
             const utter = new SpeechSynthesisUtterance(sentence.text);
+            const matchedLocal = pickMatchingDeviceVoice(activeVoice);
+            if (matchedLocal) utter.voice = matchedLocal;
             utter.rate = Math.max(0.6, Math.min(2.0, activeSpeed));
             const words = sentence.words;
             activeWordsRef.current = words;
@@ -1007,6 +1345,8 @@ export function StudioNeuralPlayer({
       resolveAdjacentCursor,
       getChapterEndPage,
       stopPlayback,
+      persistLocalCursor,
+      kickRollingBuffer,
     ],
   );
 
@@ -1190,12 +1530,14 @@ export function StudioNeuralPlayer({
         }
         setHasPausedSession(false);
         unlockAudio();
-        const curKey = `${curPageRef.current}:${curSentIdxRef.current}:${voiceIdRef.current}:${speedRef.current}`;
+        const prefix = `${curPageRef.current}:${curSentIdxRef.current}:`;
+        const suffix = `:${speedRef.current}`;
         const el = audioRef.current;
-        // Fast exact-millisecond resume when paused mid-sentence on the same loaded clip!
+        // Fast exact-millisecond resume when paused mid-sentence on the same loaded clip (Solo OR Duo)!
         if (
           el &&
-          loadedClipKeyRef.current === curKey &&
+          loadedClipKeyRef.current?.startsWith(prefix) &&
+          loadedClipKeyRef.current?.endsWith(suffix) &&
           el.src &&
           el.src !== SILENT_WAV_DATA_URI &&
           Number.isFinite(el.duration) &&
@@ -1220,6 +1562,19 @@ export function StudioNeuralPlayer({
           };
           try {
             await el.play();
+            const m = modelRef.current;
+            if (m) {
+              const myBufGen = ++bufferGenRef.current;
+              kickRollingBuffer(
+                m,
+                curPageRef.current,
+                curSentIdxRef.current,
+                voiceIdRef.current,
+                speedRef.current,
+                duoConfigRef.current,
+                myBufGen,
+              );
+            }
             return;
           } catch {
             // Fall through to full playCursor resume below
@@ -1363,6 +1718,40 @@ export function StudioNeuralPlayer({
           return [];
         }
       },
+      async extractChapterExcerpt(startPage?: number, maxChars = 6500) {
+        const m = await ensureModel();
+        if (!m) return "";
+        const anchorPg = Math.max(1, Math.min(startPage ?? curPageRef.current, m.numPages));
+        // Find chapter bounds around anchorPg so the NotebookLM podcast covers the full current chapter!
+        const chStarts = (chapterMap ?? [])
+          .map((c) => c.source_page_start)
+          .filter((p) => typeof p === "number" && p > 0)
+          .sort((a, b) => a - b);
+        let lo = Math.max(1, anchorPg - 1);
+        let hi = Math.min(m.numPages, anchorPg + 5);
+        for (let i = 0; i < chStarts.length; i++) {
+          const s = chStarts[i];
+          const nextS = chStarts[i + 1] ?? m.numPages + 1;
+          if (anchorPg >= s && anchorPg < nextS) {
+            lo = Math.max(s, anchorPg - 2);
+            hi = Math.min(nextS - 1, lo + 7);
+            break;
+          }
+        }
+        const chunks: string[] = [];
+        let total = 0;
+        for (let p = lo; p <= hi && total < maxChars; p++) {
+          try {
+            const sents = await m.getPageSentences(p);
+            const joined = sents.map((s) => s.text).join(" ").trim();
+            if (joined) {
+              chunks.push(`[Page ${p}] ${joined}`);
+              total += joined.length;
+            }
+          } catch {}
+        }
+        return chunks.join("\n\n").slice(0, maxChars);
+      },
       setVoice(newVoice: string) {
         const normalized = normalizeStudioVoice(newVoice).id;
         setVoiceIdState(normalized);
@@ -1376,6 +1765,19 @@ export function StudioNeuralPlayer({
           });
         } else {
           loadedClipKeyRef.current = null;
+        }
+      },
+      setDuoConfig(patch: Partial<DuoConfig>) {
+        const next = saveDuoConfig({ ...duoConfigRef.current, ...patch });
+        setDuoConfigState(next);
+        duoConfigRef.current = next;
+        loadedClipKeyRef.current = null;
+        if (playingRef.current) {
+          unlockAudio();
+          void playCursor(curPageRef.current, curSentIdxRef.current, {
+            duo: next,
+            resumeWord: curWordIdxRef.current,
+          });
         }
       },
       setSpeed(newSpeed: number) {
@@ -1402,13 +1804,13 @@ export function StudioNeuralPlayer({
         setContinuousChapterState(v);
         continuousChapterRef.current = v;
       },
-      async sampleVoice() {
+      async sampleVoice(overrideVoiceId?: string) {
         unlockAudio();
         setSamplingVoice(true);
         setErrorMessage(null);
         try {
           const idTok = await idTokenGetter();
-          const info = normalizeStudioVoice(voiceIdRef.current);
+          const info = normalizeStudioVoice(overrideVoiceId || voiceIdRef.current);
           const clip = await fetchOrCacheStudioTts({
             text: `Hello, I am ${info.id}, ready to read ${book.title} clearly with you.`,
             voice: info.id,
@@ -1499,6 +1901,8 @@ export function StudioNeuralPlayer({
       idTokenGetter,
       book.id,
       book.title,
+      chapterMap,
+      kickRollingBuffer,
       precaching,
     ],
   );
@@ -1540,12 +1944,23 @@ export function StudioNeuralPlayer({
       window.removeEventListener("pagehide", flushNow);
       document.removeEventListener("visibilitychange", onVisibility);
       jobGenRef.current += 1;
+      bufferGenRef.current += 1;
       playingRef.current = false;
       flushNow();
-      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+      for (const u of blobUrlsRef.current) {
+        if (u) URL.revokeObjectURL(u);
+      }
+      if (standbyReadyRef.current) {
+        URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+      }
     };
   }, [saver, persistLocalCursor]);
 
-  // Headless audio element — all UI renders smoothly in BookAudioProvider's Chapter-Reader Dock
-  return <audio ref={audioRef} preload="auto" playsInline className="hidden" />;
+  // Dual headless <audio> elements for 0.00ms gapless ping-pong handoff!
+  return (
+    <>
+      <audio ref={audioARef} preload="auto" playsInline className="hidden" />
+      <audio ref={audioBRef} preload="auto" playsInline className="hidden" />
+    </>
+  );
 }

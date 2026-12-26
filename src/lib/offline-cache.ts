@@ -142,6 +142,72 @@ export function base64ToBlob(b64: string, mimeType = "audio/mpeg"): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
+export interface StudioTtsClipResult {
+  audioBlob: Blob;
+  duration: number;
+  words: string[];
+  wordStarts: number[];
+  voiceId: string;
+  speed: number;
+  engine?: string;
+}
+
+// Hot in-memory LRU cache (0ms hit — skips IndexedDB roundtrip for rolling advance buffer!)
+const MEMORY_TTS_CACHE = new Map<string, StudioTtsClipResult>();
+const MAX_MEMORY_TTS_CLIPS = 90;
+// Deduplicate concurrent network fetches so active playback joins an in-flight prefetch seamlessly!
+const INFLIGHT_TTS_MAP = new Map<string, Promise<StudioTtsClipResult>>();
+
+function memClipKey(voice: string, speed: number, text: string): string {
+  return `v1|${voice}|${speed.toFixed(2)}|${text.trim()}`;
+}
+
+function setMemoryClip(key: string, clip: StudioTtsClipResult) {
+  if (MEMORY_TTS_CACHE.has(key)) MEMORY_TTS_CACHE.delete(key);
+  MEMORY_TTS_CACHE.set(key, clip);
+  if (MEMORY_TTS_CACHE.size > MAX_MEMORY_TTS_CLIPS) {
+    const oldest = MEMORY_TTS_CACHE.keys().next().value;
+    if (oldest) MEMORY_TTS_CACHE.delete(oldest);
+  }
+}
+
+export function peekMemoryTtsClip(
+  voice: string,
+  speed: number,
+  text: string,
+): StudioTtsClipResult | null {
+  return MEMORY_TTS_CACHE.get(memClipKey(voice, speed, text)) ?? null;
+}
+
+export function isInflightTtsClip(
+  voice: string,
+  speed: number,
+  text: string,
+): boolean {
+  return INFLIGHT_TTS_MAP.has(memClipKey(voice, speed, text));
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export async function fetchOrCacheStudioTts(opts: {
   text: string;
   voice: string;
@@ -151,120 +217,132 @@ export async function fetchOrCacheStudioTts(opts: {
   shareToken?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<{
-  audioBlob: Blob;
-  duration: number;
-  words: string[];
-  wordStarts: number[];
-  voiceId: string;
-  speed: number;
-  engine?: string;
-}> {
-  const hit = await getCachedTtsClip(opts.voice, opts.speed, opts.text);
-  if (hit) {
-    return {
-      audioBlob: hit.audioBlob,
-      duration: hit.duration,
-      words: hit.words,
-      wordStarts: hit.wordStarts,
-      voiceId: hit.voiceId,
-      speed: hit.speed,
-      engine: "cache",
-    };
+}): Promise<StudioTtsClipResult> {
+  const mKey = memClipKey(opts.voice, opts.speed, opts.text);
+
+  // 1. Instant 0ms RAM hit (from rolling parallel lookahead buffer)
+  const memHit = MEMORY_TTS_CACHE.get(mKey);
+  if (memHit) return memHit;
+
+  // 2. Join an already in-flight prefetch/fetch instead of firing a duplicate request!
+  const inflight = INFLIGHT_TTS_MAP.get(mKey);
+  if (inflight) {
+    return raceWithSignal(inflight, opts.signal);
   }
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (opts.idToken) {
-    headers.Authorization = `Bearer ${opts.idToken}`;
-  }
-
-  // Enforce a hard network timeout so mobile cellular drops can NEVER hang voice loading forever
-  const timeoutMs = opts.timeoutMs ?? 15_000;
-  const ctrl = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    ctrl.abort();
-  }, timeoutMs);
-  const onExternalAbort = () => ctrl.abort();
-  if (opts.signal) {
-    if (opts.signal.aborted) {
-      clearTimeout(timer);
-      throw new DOMException("Aborted", "AbortError");
-    }
-    opts.signal.addEventListener("abort", onExternalAbort, { once: true });
-  }
-
-  let res: Response;
-  try {
-    res = await fetch("/api/studio-tts", {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        text: opts.text,
-        voice: opts.voice,
-        speed: opts.speed,
-        bookId: opts.bookId,
-        shareToken: opts.shareToken,
-      }),
-      signal: ctrl.signal,
-    });
-  } catch (err) {
-    if (timedOut) {
-      const te = new Error("Voice request timed out on slow connection") as Error & {
-        status?: number;
-        timedOut?: boolean;
+  const workPromise = (async (): Promise<StudioTtsClipResult> => {
+    // 3. Check persistent IndexedDB cache (survives page reloads & offline mode)
+    const hit = await getCachedTtsClip(opts.voice, opts.speed, opts.text);
+    if (hit) {
+      const cachedOut: StudioTtsClipResult = {
+        audioBlob: hit.audioBlob,
+        duration: hit.duration,
+        words: hit.words,
+        wordStarts: hit.wordStarts,
+        voiceId: hit.voiceId,
+        speed: hit.speed,
+        engine: "cache",
       };
-      te.status = 504;
-      te.timedOut = true;
-      throw te;
+      setMemoryClip(mKey, cachedOut);
+      return cachedOut;
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    opts.signal?.removeEventListener("abort", onExternalAbort);
-  }
 
-  let data: {
-    audioBase64?: string;
-    mimeType?: string;
-    duration?: number;
-    words?: string[];
-    wordStarts?: number[];
-    voiceId?: string;
-    speed?: number;
-    engine?: string;
-    error?: string;
-  } = {};
-  try {
-    data = (await res.json()) as typeof data;
-  } catch {
-    data = {};
-  }
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (opts.idToken) {
+      headers.Authorization = `Bearer ${opts.idToken}`;
+    }
 
-  if (!res.ok || !data.audioBase64) {
-    const err = new Error(
-      data.error ?? `Studio TTS HTTP ${res.status}`,
-    ) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
-  }
+    // Enforce a hard network timeout so mobile cellular drops can NEVER hang voice loading forever.
+    // Note: intentionally NOT tied to a single caller's AbortSignal so an in-flight prefetch can
+    // complete and serve playCursor immediately instead of throwing away 90% completed work!
+    const timeoutMs = opts.timeoutMs ?? 15_000;
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, timeoutMs);
 
-  const audioBlob = base64ToBlob(data.audioBase64, data.mimeType || "audio/mpeg");
-  const out = {
-    audioBlob,
-    duration: data.duration ?? 1,
-    words: data.words ?? opts.text.split(/\s+/),
-    wordStarts: data.wordStarts ?? [0],
-    voiceId: data.voiceId ?? opts.voice,
-    speed: data.speed ?? opts.speed,
-    engine: data.engine,
-  };
+    let res: Response;
+    try {
+      res = await fetch("/api/studio-tts", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          text: opts.text,
+          voice: opts.voice,
+          speed: opts.speed,
+          bookId: opts.bookId,
+          shareToken: opts.shareToken,
+        }),
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      if (timedOut) {
+        const te = new Error("Voice request timed out on slow connection") as Error & {
+          status?: number;
+          timedOut?: boolean;
+        };
+        te.status = 504;
+        te.timedOut = true;
+        throw te;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
 
-  void putCachedTtsClip(out, opts.text);
-  return out;
+    let data: {
+      audioBase64?: string;
+      mimeType?: string;
+      duration?: number;
+      words?: string[];
+      wordStarts?: number[];
+      voiceId?: string;
+      speed?: number;
+      engine?: string;
+      error?: string;
+    } = {};
+    try {
+      data = (await res.json()) as typeof data;
+    } catch {
+      data = {};
+    }
+
+    if (!res.ok || !data.audioBase64) {
+      const err = new Error(
+        data.error ?? `Studio TTS HTTP ${res.status}`,
+      ) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
+    }
+
+    const audioBlob = base64ToBlob(data.audioBase64, data.mimeType || "audio/mpeg");
+    const out: StudioTtsClipResult = {
+      audioBlob,
+      duration: data.duration ?? 1,
+      words: data.words ?? opts.text.split(/\s+/),
+      wordStarts: data.wordStarts ?? [0],
+      voiceId: data.voiceId ?? opts.voice,
+      speed: data.speed ?? opts.speed,
+      engine: data.engine,
+    };
+
+    setMemoryClip(mKey, out);
+    void putCachedTtsClip(out, opts.text);
+    return out;
+  })();
+
+  INFLIGHT_TTS_MAP.set(mKey, workPromise);
+  workPromise.finally(() => {
+    if (INFLIGHT_TTS_MAP.get(mKey) === workPromise) {
+      INFLIGHT_TTS_MAP.delete(mKey);
+    }
+  });
+
+  return raceWithSignal(workPromise, opts.signal);
 }
 
 // ---------------------------------------------------------------------------

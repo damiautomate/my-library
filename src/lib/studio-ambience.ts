@@ -190,6 +190,10 @@ export interface DirectedSoundScore {
   energy: "calm" | "lively" | "dramatic";
   source: "ai" | "local";
   decision?: "stay" | "transition";
+  scoring?: boolean;
+  fallbackReason?: string;
+  continuityCount?: number;
+  page?: number;
 }
 
 export const AMBIENCE_DIRECTOR_EVENT = "ml:studio-ambience-director";

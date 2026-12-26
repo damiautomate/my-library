@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Music2, Pin, PinOff, RefreshCw, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
+import { createPortal } from "react-dom";
+import { Music2, Pin, PinOff, RefreshCw, Sparkles, Trash2, Upload, Volume2, X as XIcon } from "lucide-react";
 import {
   AMBIENCE_CATEGORIES,
   AMBIENCE_DIRECTOR_EVENT,
@@ -41,6 +42,11 @@ import type { PdfJsDocLike } from "@/lib/studio-pdf-model";
 export const AMBIENCE_RESCORE_EVENT = "ml:studio-ambience-rescore";
 const VALID_ID_SET = new Set<string>(CONCRETE_SOUNDSCAPE_IDS);
 const AI_SCORE_MEM_CACHE = new Map<string, DirectedSoundScore>();
+let latestDirectedScore: DirectedSoundScore | null = null;
+
+export function getLatestDirectedScore(): DirectedSoundScore | null {
+  return latestDirectedScore;
+}
 
 interface ContinuityLogItem {
   chapter: string;
@@ -92,6 +98,7 @@ function getBookCtx(book: Book | null) {
 }
 
 function broadcastDirectedScore(score: DirectedSoundScore | null) {
+  latestDirectedScore = score;
   if (typeof window === "undefined") return;
   try {
     window.dispatchEvent(
@@ -166,7 +173,12 @@ export function AmbienceEngineHost({
 
   const vibeBias: AmbienceVibeBias = settings.vibeBias ?? "balanced";
   const isPinned = Boolean(settings.pinned && settings.pinnedPreset);
-  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 4)}|${vibeBias}`;
+  const hasPdfDoc = Boolean(sharedPdfDoc);
+  const hasLiveSentence = Boolean(sentenceText && sentenceText.trim().length >= 25);
+  const sceneKey = `${book?.id ?? "none"}|${(chapterTitle || "").trim().toLowerCase()}|${Math.floor((Math.max(1, activePage) - 1) / 2)}|${vibeBias}`;
+  const lastScoredWithRichTextRef = useRef<string>("");
+  const directedRef = useRef<DirectedSoundScore>(directed);
+  directedRef.current = directed;
 
   const applyScore = useCallback((next: DirectedSoundScore, force = false) => {
     const chapChanged = (chapterTitle || "") !== lastChapRef.current;
@@ -209,8 +221,14 @@ export function AmbienceEngineHost({
         },
       ].slice(-6);
     }
-    setDirected(next);
-    broadcastDirectedScore(next);
+    const enriched: DirectedSoundScore = {
+      ...next,
+      scoring: false,
+      continuityCount: continuityLogRef.current.length,
+      page: next.page ?? activePage,
+    };
+    setDirected(enriched);
+    broadcastDirectedScore(enriched);
   }, [activePage, chapterTitle, vibeBias]);
 
   // Listen to settings/audition/manual-rescore updates from any AmbienceControl instance
@@ -248,7 +266,7 @@ export function AmbienceEngineHost({
     };
   }, []);
 
-  // Live AI Dynamic Score Director: evaluates at chapter turns & periodic checkpoints with full continuity memory
+  // Live AI Dynamic Score Director: evaluates at chapter turns & every 2 pages with full continuity memory
   useEffect(() => {
     if (settings.preset !== "auto" || !book || isPinned) return;
     const isForced = rescoreTick > 0;
@@ -276,7 +294,8 @@ export function AmbienceEngineHost({
     }
 
     const memKey = `${sceneKey}|${lastPresetRef.current || "init"}|${chapChanged ? "ch" : "same"}`;
-    if (!isForced) {
+    const alreadyRich = lastScoredWithRichTextRef.current === memKey;
+    if (!isForced && alreadyRich) {
       const memHit = AI_SCORE_MEM_CACHE.get(memKey);
       if (memHit) {
         applyScore(memHit, true);
@@ -289,12 +308,12 @@ export function AmbienceEngineHost({
     abortRef.current = ac;
     const timer = window.setTimeout(() => {
       void (async () => {
-        let excerpt = sentenceText || "";
+        let pageText = "";
         if (sharedPdfDoc && activePage >= 1) {
           try {
             const parts: string[] = [];
             for (const pgNo of [activePage, activePage + 1]) {
-              if (parts.join(" ").length >= 1450) break;
+              if (parts.join(" ").length >= 2100) break;
               if (totalPages && pgNo > totalPages) break;
               const pg = await sharedPdfDoc.getPage(pgNo);
               const tc = await pg.getTextContent();
@@ -305,11 +324,22 @@ export function AmbienceEngineHost({
                 .trim();
               if (joined) parts.push(joined);
             }
-            const combined = parts.join(" ").trim();
-            if (combined) excerpt = combined.slice(0, 1500);
+            pageText = parts.join(" ").trim();
           } catch {}
         }
+        const liveLine = sentenceText?.trim() ? `Spoken right now: "${sentenceText.trim()}"\n` : "";
+        const excerpt = `${liveLine}${pageText}`.trim().slice(0, 2400);
+        const hasRichText = excerpt.length >= 60;
         if (ac.signal.aborted) return;
+
+        // Broadcast active "AI Reading..." status so the UI visibly shows AI working
+        broadcastDirectedScore({
+          ...directedRef.current,
+          scoring: true,
+          page: activePage,
+          continuityCount: continuityLogRef.current.length,
+        });
+
         const headers: Record<string, string> = { "Content-Type": "application/json" };
         if (idTokenGetter) {
           try {
@@ -343,7 +373,14 @@ export function AmbienceEngineHost({
             forceRefresh: isForced,
           }),
         });
-        if (!resp.ok || ac.signal.aborted) return;
+        if (!resp.ok || ac.signal.aborted) {
+          broadcastDirectedScore({
+            ...directedRef.current,
+            scoring: false,
+            fallbackReason: !resp.ok ? `HTTP ${resp.status}` : undefined,
+          });
+          return;
+        }
         const data = (await resp.json()) as {
           ok?: boolean;
           decision?: "stay" | "transition";
@@ -354,6 +391,7 @@ export function AmbienceEngineHost({
           reason?: string;
           sceneAnalysis?: string;
           source?: "ai" | "local";
+          fallbackReason?: string;
         };
         if (data?.ok && data.preset && VALID_ID_SET.has(data.preset)) {
           const picked: DirectedSoundScore = {
@@ -365,19 +403,29 @@ export function AmbienceEngineHost({
             sceneAnalysis: data.sceneAnalysis,
             energy: data.energy || "lively",
             source: data.source || "ai",
+            fallbackReason: data.fallbackReason,
+            scoring: false,
+            page: activePage,
           };
-          AI_SCORE_MEM_CACHE.set(memKey, picked);
+          if (hasRichText && picked.source === "ai") {
+            AI_SCORE_MEM_CACHE.set(memKey, picked);
+            lastScoredWithRichTextRef.current = memKey;
+          }
           applyScore(picked, true);
         }
-      })().catch(() => {});
-    }, isForced ? 50 : 750);
+      })().catch(() => {
+        if (!ac.signal.aborted) {
+          broadcastDirectedScore({ ...directedRef.current, scoring: false });
+        }
+      });
+    }, isForced ? 50 : 500);
 
     return () => {
       window.clearTimeout(timer);
       ac.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings.preset, isPinned, book?.id, sceneKey, rescoreTick]);
+  }, [settings.preset, isPinned, book?.id, sceneKey, rescoreTick, hasPdfDoc, hasLiveSentence]);
 
   // Synchronize Web Audio engine smoothly
   useEffect(() => {
@@ -455,9 +503,22 @@ export function AmbienceControl({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [isNarrow, setIsNarrow] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 639px)");
+    const update = () => setIsNarrow(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
 
   const fallbackMatch = useMemo(() => matchSoundscapeForScene(getBookCtx(book)), [book]);
-  const [directorScore, setDirectorScore] = useState<DirectedSoundScore>(fallbackMatch);
+  const [directorScore, setDirectorScore] = useState<DirectedSoundScore>(
+    () => latestDirectedScore ?? fallbackMatch,
+  );
   const autoMatch = directorScore;
   const autoMeta = useMemo(
     () => AMBIENCE_PRESETS.find((p) => p.id === autoMatch.id) ?? AMBIENCE_PRESETS[2],
@@ -492,13 +553,14 @@ export function AmbienceControl({
     };
   }, [open]);
 
-  // Close popover on outside click or Escape
+  // Close popover on outside click or Escape (portal-safe!)
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+      const t = e.target as Node;
+      if (popoverRef.current?.contains(t)) return;
+      if (panelRef.current?.contains(t)) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -643,25 +705,28 @@ export function AmbienceControl({
         ) : null}
       </button>
 
-      {open && (
-        <>
-          {/* Click-outside backdrop when centered (Immersive Mode or Mobile) */}
-          <div
-            aria-hidden="true"
-            onClick={() => setOpen(false)}
-            className={
-              modal
-                ? "fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px]"
-                : "fixed inset-0 z-[70] bg-black/45 backdrop-blur-[2px] sm:hidden"
-            }
-          />
-          <div
-            className={
-              modal
-                ? "fixed left-1/2 top-1/2 z-[80] flex max-h-[min(86dvh,640px)] w-[min(456px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2.5 overflow-y-auto rounded-2xl border ml-hairline bg-surface p-3.5 text-ink-900 shadow-paper-lg"
-                : "fixed left-1/2 top-1/2 z-[80] flex max-h-[min(86dvh,620px)] w-[min(456px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2.5 overflow-y-auto rounded-2xl border ml-hairline bg-surface p-3.5 text-ink-900 shadow-paper-lg sm:absolute sm:bottom-10 sm:left-auto sm:right-0 sm:top-auto sm:max-h-[min(560px,calc(100dvh-96px))] sm:w-[min(448px,92vw)] sm:translate-x-0 sm:translate-y-0"
-            }
-          >
+      {open && (() => {
+        const usePortalModal = modal || isNarrow;
+        const menuContent = (
+          <>
+            {/* Click-outside backdrop when centered (Immersive Mode or Mobile) */}
+            {usePortalModal && (
+              <div
+                aria-hidden="true"
+                onClick={() => setOpen(false)}
+                className="fixed inset-0 z-[120] bg-black/60 backdrop-blur-[3px]"
+              />
+            )}
+            <div
+              ref={panelRef}
+              role="dialog"
+              aria-label="Soundscapes"
+              className={
+                usePortalModal
+                  ? "fixed left-1/2 top-1/2 z-[130] flex max-h-[min(86dvh,640px)] w-[min(460px,94vw)] -translate-x-1/2 -translate-y-1/2 flex-col gap-2.5 overflow-y-auto rounded-2xl border ml-hairline bg-surface p-3.5 text-ink-900 shadow-paper-lg"
+                  : "absolute bottom-10 right-0 z-[90] flex max-h-[min(560px,calc(100dvh-96px))] w-[min(452px,92vw)] flex-col gap-2.5 overflow-y-auto rounded-2xl border ml-hairline bg-surface p-3.5 text-ink-900 shadow-paper-lg"
+              }
+            >
           {/* Header */}
           <div className="flex shrink-0 items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
@@ -772,15 +837,44 @@ export function AmbienceControl({
             })}
           </div>
 
-          {/* AI Mix Energy Bias Selector (shown when AI Dynamic Score is active) */}
+          {/* Live AI Director Status, Scene Analysis & Mix Energy Bias */}
           {settings.preset === "auto" && (
-            <div className="flex shrink-0 flex-col gap-1 rounded-xl border ml-hairline bg-parchment-50/70 px-2.5 py-2">
-              {autoMatch.reason && (
-                <p className="truncate text-[10px] italic text-ink-600">
-                  “{autoMatch.reason}”
+            <div className="flex shrink-0 flex-col gap-1.5 rounded-xl border ml-hairline bg-parchment-50/80 px-2.5 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span
+                  className={
+                    "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold " +
+                    (autoMatch.scoring
+                      ? "animate-pulse bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                      : autoMatch.source === "ai"
+                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "bg-amber-500/15 text-amber-700 dark:text-amber-300")
+                  }
+                >
+                  <Sparkles size={10} />
+                  {autoMatch.scoring
+                    ? `AI Reading Page ${autoMatch.page ?? ""}…`
+                    : autoMatch.source === "ai"
+                      ? autoMatch.decision === "stay"
+                        ? "AI Live · Holding Continuity"
+                        : "AI Live · Scored Scene"
+                      : "Local Scene Matcher"}
+                </span>
+                <span className="text-[10px] font-medium text-ink-500">
+                  {autoMatch.continuityCount ? `Memory: ${autoMatch.continuityCount} cue${autoMatch.continuityCount === 1 ? "" : "s"}` : "Listening to passage"}
+                </span>
+              </div>
+              {(autoMatch.sceneAnalysis || autoMatch.reason) && (
+                <p className="line-clamp-2 text-[11px] leading-snug text-ink-700">
+                  {autoMatch.sceneAnalysis || autoMatch.reason}
                 </p>
               )}
-              <div className="flex items-center gap-1">
+              {autoMatch.source === "local" && autoMatch.fallbackReason && (
+                <p className="truncate text-[10px] text-amber-700 dark:text-amber-300">
+                  AI fallback: {autoMatch.fallbackReason}
+                </p>
+              )}
+              <div className="flex items-center gap-1 pt-0.5">
                 <span className="mr-1 text-[10px] font-bold uppercase tracking-wider text-ink-500">
                   AI Mix
                 </span>
@@ -995,9 +1089,13 @@ export function AmbienceControl({
               className="h-3.5 w-3.5 rounded accent-oxblood-600"
             />
           </label>
-          </div>
-        </>
-      )}
+            </div>
+          </>
+        );
+        return usePortalModal && typeof document !== "undefined"
+          ? createPortal(menuContent, document.body)
+          : menuContent;
+      })()}
     </div>
   );
 }

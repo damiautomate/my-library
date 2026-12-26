@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   BookOpen,
   Maximize2,
@@ -10,6 +11,7 @@ import {
   Pin,
   PinOff,
   Play,
+  Radio,
   RefreshCw,
   SkipBack,
   SkipForward,
@@ -27,10 +29,18 @@ import {
 } from "@/lib/studio-ambience";
 import {
   AmbienceControl,
+  getLatestDirectedScore,
   toggleAmbiencePin,
   triggerAmbienceRescore,
 } from "./AmbienceControl";
+import { DuoControl } from "./DuoControl";
+import {
+  ChapterPodcastStage,
+  type PodcastRuntimeUpdate,
+} from "./ChapterPodcastStage";
+import type { PodcastStyle } from "@/app/api/ai/chapter-podcast/route";
 import { createNote, emptyAnchor } from "@/lib/notes";
+import { DEFAULT_DUO_CONFIG, resolveDuoSpeaker } from "@/lib/studio-duo";
 import { STUDIO_SPEEDS, STUDIO_VOICES } from "@/lib/studio-voices";
 import type { Book } from "@/lib/types";
 import type { StudioNarrationState, StudioNeuralHandle } from "./StudioNeuralPlayer";
@@ -71,6 +81,16 @@ function bookInitials(title: string): string {
   return (words[0][0] + words[1][0]).toUpperCase();
 }
 
+function formatBuffered(sec: number): string {
+  if (sec < 5) return "";
+  if (sec >= 60) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}m ${s}s buffered`;
+  }
+  return `${sec}s buffered`;
+}
+
 export function ImmersiveListeningModal({
   open,
   onClose,
@@ -79,7 +99,11 @@ export function ImmersiveListeningModal({
   chapterTitle,
   studioState,
   studioHandle,
+  idTokenGetter,
   playing,
+  initialPodcastStyle = null,
+  onPodcastConsumed,
+  onPodcastPlayingChange,
   onTogglePlay,
   onStepSentence,
   onOpenSleep,
@@ -91,7 +115,11 @@ export function ImmersiveListeningModal({
   chapterTitle: string;
   studioState: StudioNarrationState | null;
   studioHandle: StudioNeuralHandle | null;
+  idTokenGetter?: (forceRefresh?: boolean) => Promise<string | null>;
   playing: boolean;
+  initialPodcastStyle?: PodcastStyle | null;
+  onPodcastConsumed?: () => void;
+  onPodcastPlayingChange?: (playing: boolean) => void;
   onTogglePlay: () => void;
   onStepSentence: (dir: 1 | -1) => void;
   onOpenSleep: () => void;
@@ -107,12 +135,18 @@ export function ImmersiveListeningModal({
     return saved === "flowing" || saved === "single" || saved === "hidden" ? saved : "flowing";
   });
   const [ambSettings, setAmbSettings] = useState<AmbienceSettings>(() => loadAmbienceSettings());
-  const [director, setDirector] = useState<DirectedSoundScore | null>(null);
+  const [director, setDirector] = useState<DirectedSoundScore | null>(() => getLatestDirectedScore());
   const [pageSentences, setPageSentences] = useState<Array<{ index: number; text: string }>>([]);
   const [savedKeys, setSavedKeys] = useState<Set<string>>(() => new Set());
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [sleepModalOpen, setSleepModalOpen] = useState(false);
+  const [podcastStyle, setPodcastStyle] = useState<PodcastStyle | null>(null);
+  const [podcastRuntime, setPodcastRuntime] = useState<PodcastRuntimeUpdate>({
+    playing: false,
+    speakerRole: "A",
+    wordPulse: 0,
+  });
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -136,6 +170,30 @@ export function ImmersiveListeningModal({
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2200);
   }, []);
 
+  // Enter AI Chapter Podcast immediately when launched from Voice Dock Duo menu
+  useEffect(() => {
+    if (open && initialPodcastStyle) {
+      setPodcastStyle(initialPodcastStyle);
+      onPodcastConsumed?.();
+    }
+    if (!open && podcastStyle) {
+      setPodcastStyle(null);
+      setPodcastRuntime({ playing: false, speakerRole: "A", wordPulse: 0 });
+      onPodcastPlayingChange?.(false);
+    }
+  }, [open, initialPodcastStyle, onPodcastConsumed, onPodcastPlayingChange, podcastStyle]);
+
+  const handlePodcastRuntimeChange = useCallback(
+    (rt: PodcastRuntimeUpdate) => {
+      setPodcastRuntime(rt);
+      if (rt.wordPulse > 0) {
+        lastWordPulseRef.current = rt.wordPulse;
+      }
+      onPodcastPlayingChange?.(rt.playing);
+    },
+    [onPodcastPlayingChange],
+  );
+
   // Pulse visual energy on every spoken word tick
   useEffect(() => {
     if (open && playing) {
@@ -147,6 +205,8 @@ export function ImmersiveListeningModal({
   useEffect(() => {
     if (!open) return;
     setAmbSettings(loadAmbienceSettings());
+    const latest = getLatestDirectedScore();
+    if (latest) setDirector(latest);
     const onSync = () => setAmbSettings(loadAmbienceSettings());
     const onDir = (ev: Event) => {
       const detail = (ev as CustomEvent).detail as DirectedSoundScore | null;
@@ -200,7 +260,20 @@ export function ImmersiveListeningModal({
     return found ? { short: found.short, emoji: found.emoji, cat: found.cat } : { short: "Ambience", emoji: "🎵", cat: "default" };
   }, [ambSettings.preset, activeSoundId]);
 
-  const palette = CAT_PALETTES[soundMeta.cat] ?? CAT_PALETTES.default;
+  const duoConfig = studioState?.duoConfig ?? DEFAULT_DUO_CONFIG;
+  const effectivePlaying = podcastStyle ? podcastRuntime.playing : playing;
+  const activeRole: "A" | "B" = podcastStyle
+    ? podcastRuntime.speakerRole
+    : (studioState?.activeSpeakerRole ?? "A");
+
+  const palette = useMemo(() => {
+    if (podcastStyle || duoConfig.enabled) {
+      return activeRole === "B"
+        ? { primary: "#f59e0b", secondary: "#f43f5e", accent: "#fde047", glow: "rgba(245,158,11,0.85)" }
+        : { primary: "#38bdf8", secondary: "#818cf8", accent: "#c084fc", glow: "rgba(56,189,248,0.85)" };
+    }
+    return CAT_PALETTES[soundMeta.cat] ?? CAT_PALETTES.default;
+  }, [podcastStyle, duoConfig.enabled, activeRole, soundMeta.cat]);
 
   const chooseStyle = useCallback((next: ImmersiveStyle) => {
     setStyle(next);
@@ -368,16 +441,16 @@ export function ImmersiveListeningModal({
       const eng = getStudioAmbienceEngine();
       const ambLevel = eng.getAudioLevel();
       const sinceWord = (now - lastWordPulseRef.current) * 0.001;
-      const wordBurst = playing ? Math.exp(-sinceWord * 4.2) * 0.55 : 0;
-      const cadence = playing
+      const wordBurst = effectivePlaying ? Math.exp(-sinceWord * 4.2) * 0.55 : 0;
+      const cadence = effectivePlaying
         ? Math.max(0, Math.sin(t * 7.2) * 0.35 + Math.sin(t * 12.6) * 0.25 + Math.cos(t * 3.4) * 0.2)
         : 0;
-      const targetSpeech = playing
+      const targetSpeech = effectivePlaying
         ? Math.min(1, 0.22 + cadence * 0.52 + wordBurst + ambLevel * 0.35)
         : Math.max(0.06, ambLevel * 0.5);
       const targetMusic = Math.min(
         1,
-        Math.max(0.08, ambLevel * 1.15 + (playing ? 0.18 + 0.1 * Math.sin(t * 1.1) : 0.04)),
+        Math.max(0.08, ambLevel * 1.15 + (effectivePlaying ? 0.18 + 0.1 * Math.sin(t * 1.1) : 0.04)),
       );
       speechEnergyRef.current += (targetSpeech - speechEnergyRef.current) * 0.18;
       musicEnergyRef.current += (targetMusic - musicEnergyRef.current) * 0.12;
@@ -562,7 +635,7 @@ export function ImmersiveListeningModal({
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", resize);
     };
-  }, [open, style, captionMode, playing, palette]);
+  }, [open, style, captionMode, effectivePlaying, palette]);
 
   if (!open) return null;
 
@@ -575,8 +648,12 @@ export function ImmersiveListeningModal({
       ? pageSentences[activeSentIdx - 1].text
       : chapterTitle;
   const nextText = pageSentences[activeSentIdx + 1]?.text ?? "";
-  const voiceInfo = STUDIO_VOICES.find((v) => v.id === studioState?.voiceId);
-  const voiceShort = voiceInfo?.short ?? studioState?.voiceId ?? "Neural Voice";
+  const activeVoiceId = duoConfig.enabled
+    ? (studioState?.activeSpeakerVoice || (activeRole === "B" ? duoConfig.hostB : duoConfig.hostA))
+    : (studioState?.voiceId ?? "Ava");
+  const voiceInfo = STUDIO_VOICES.find((v) => v.id === activeVoiceId);
+  const voiceShort = voiceInfo?.short ?? activeVoiceId ?? "Neural Voice";
+  const bufferedLabel = formatBuffered(studioState?.bufferedAheadSec ?? 0);
 
   const renderKaraokeText = (text: string) => {
     const words = text.trim().split(/\s+/).filter(Boolean);
@@ -650,7 +727,7 @@ export function ImmersiveListeningModal({
           </div>
         </div>
 
-        {/* 5-Style Switcher Pills (centered on its own row on narrow phones) */}
+        {/* 5-Style Switcher Pills + NotebookLM Podcast Toggle */}
         <nav
           aria-label="Immersive visual styles"
           className="order-3 flex w-full justify-center sm:order-none sm:w-auto"
@@ -660,11 +737,17 @@ export function ImmersiveListeningModal({
               <button
                 key={st.id}
                 type="button"
-                onClick={() => chooseStyle(st.id)}
+                onClick={() => {
+                  if (podcastStyle) {
+                    setPodcastStyle(null);
+                    onPodcastPlayingChange?.(false);
+                  }
+                  chooseStyle(st.id);
+                }}
                 title={st.title}
                 className={
                   "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-all " +
-                  (style === st.id
+                  (!podcastStyle && style === st.id
                     ? "bg-white/18 text-white shadow-sm"
                     : "text-white/60 hover:bg-white/10 hover:text-white")
                 }
@@ -673,6 +756,27 @@ export function ImmersiveListeningModal({
                 <span className="hidden sm:inline">{st.label}</span>
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                if (podcastStyle) {
+                  setPodcastStyle(null);
+                  onPodcastPlayingChange?.(false);
+                } else {
+                  setPodcastStyle("deep_dive");
+                }
+              }}
+              title="AI Chapter Podcast — Two co-hosts discuss this chapter (NotebookLM-style)"
+              className={
+                "inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-[11px] font-semibold transition-all " +
+                (podcastStyle
+                  ? "bg-gradient-to-r from-indigo-500 to-violet-500 text-white shadow-sm"
+                  : "text-violet-300 hover:bg-violet-500/20 hover:text-white")
+              }
+            >
+              <Radio size={11} />
+              <span>Podcast</span>
+            </button>
           </div>
         </nav>
 
@@ -707,14 +811,58 @@ export function ImmersiveListeningModal({
         </div>
       </header>
 
-      {/* Main Center Stage per Active Style */}
+      {/* Main Center Stage per Active Style (or NotebookLM AI Chapter Podcast) */}
       <main className="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-3 sm:px-8">
-        {style === "aura" && (
+        {podcastStyle ? (
+          <ChapterPodcastStage
+            book={book}
+            userId={userId}
+            chapterTitle={chapterTitle}
+            activePage={activePage}
+            duoConfig={duoConfig}
+            speed={studioState?.speed ?? 1.0}
+            studioHandle={studioHandle}
+            idTokenGetter={idTokenGetter}
+            initialStyle={podcastStyle}
+            onExitPodcast={() => {
+              setPodcastStyle(null);
+              onPodcastPlayingChange?.(false);
+            }}
+            onRuntimeChange={handlePodcastRuntimeChange}
+            onToast={showToast}
+          />
+        ) : null}
+
+        {!podcastStyle && style === "aura" && (
           <div className="flex w-full max-w-3xl flex-col items-center text-center">
-            <div className={`flex items-end justify-center pb-3 ${captionMode === "hidden" ? "h-72" : "h-44 sm:h-52"}`}>
-              <span className="rounded-full border border-white/12 bg-black/30 px-3 py-1 text-[10px] font-bold uppercase tracking-[0.2em] text-white/65 backdrop-blur-md">
-                {voiceShort} · {studioState?.loading ? "Buffering…" : playing ? "Speaking" : "Paused"}
-              </span>
+            <div className={`flex flex-col items-center justify-end gap-1.5 pb-3 ${captionMode === "hidden" ? "h-72" : "h-44 sm:h-52"}`}>
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <span
+                  className={
+                    "rounded-full border px-3 py-1 text-[10px] font-bold uppercase tracking-[0.18em] backdrop-blur-md " +
+                    (duoConfig.enabled
+                      ? activeRole === "B"
+                        ? "border-amber-400/45 bg-amber-500/20 text-amber-100"
+                        : "border-sky-400/45 bg-sky-500/20 text-sky-100"
+                      : "border-white/12 bg-black/30 text-white/70")
+                  }
+                >
+                  {duoConfig.enabled ? `🎙️ ${voiceShort} · Host ${activeRole}` : voiceShort} ·{" "}
+                  {studioState?.loading ? "Buffering…" : playing ? "Speaking" : "Paused"}
+                </span>
+                {bufferedLabel && (
+                  <span className="rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-1 font-mono text-[10px] font-semibold text-emerald-200 backdrop-blur-md">
+                    {bufferedLabel}
+                  </span>
+                )}
+              </div>
+              {ambSettings.preset === "auto" && (director?.scoring || director?.sceneAnalysis) && (
+                <span className="max-w-md truncate text-[11px] text-white/55">
+                  {director.scoring
+                    ? `✨ AI Director reading page ${activePage}…`
+                    : `${director.source === "ai" ? "✨ AI Live" : "🎵"} · ${director.sceneAnalysis}`}
+                </span>
+              )}
             </div>
             {captionMode !== "hidden" && (
               <div className="w-full space-y-3">
@@ -750,18 +898,32 @@ export function ImmersiveListeningModal({
           </div>
         )}
 
-        {style === "cinema" && (
+        {!podcastStyle && style === "cinema" && (
           <div className="flex h-full w-full max-w-3xl flex-col items-center justify-between py-2 text-center">
             <div>
-              <div className="text-[11px] font-bold uppercase tracking-[0.24em] text-white/45">
-                Cinema OLED · Page {activePage}
+              <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] font-bold uppercase tracking-[0.22em] text-white/45">
+                <span>Cinema OLED · Page {activePage}</span>
+                {duoConfig.enabled && (
+                  <span className={activeRole === "B" ? "text-amber-300" : "text-sky-300"}>
+                    · 🎙️ {voiceShort}
+                  </span>
+                )}
+                {bufferedLabel && (
+                  <span className="font-mono text-[10px] tracking-normal text-emerald-300/80">
+                    · {bufferedLabel}
+                  </span>
+                )}
               </div>
               <div className="mt-1 font-serif text-2xl text-white sm:text-3xl">
                 {chapterTitle || book?.title}
               </div>
-              {director?.reason && (
-                <div className="mt-1 text-xs italic text-white/50">
-                  {isPinned ? `📌 Pinned on ${soundMeta.short}` : director.reason}
+              {(director?.scoring || director?.sceneAnalysis || director?.reason) && (
+                <div className="mx-auto mt-1.5 max-w-xl text-xs italic text-white/55">
+                  {isPinned
+                    ? `📌 Pinned on ${soundMeta.short}`
+                    : director?.scoring
+                      ? `✨ AI Sound Director analyzing page ${activePage}…`
+                      : `${director?.source === "ai" ? "✨ AI Live: " : ""}${director?.sceneAnalysis || director?.reason}`}
                 </div>
               )}
             </div>
@@ -785,7 +947,7 @@ export function ImmersiveListeningModal({
           </div>
         )}
 
-        {style === "vinyl" && (
+        {!podcastStyle && style === "vinyl" && (
           <div className="flex w-full max-w-4xl flex-col items-center justify-center gap-6 md:flex-row md:gap-12">
             <div
               ref={vinylRef}
@@ -838,13 +1000,29 @@ export function ImmersiveListeningModal({
           </div>
         )}
 
-        {style === "split" && (
+        {!podcastStyle && style === "split" && (
           <div className="grid h-full max-h-[540px] w-full max-w-5xl grid-cols-1 gap-4 md:grid-cols-12">
             <div className="flex flex-col justify-between gap-3 rounded-2xl border border-white/12 bg-slate-950/60 p-4 backdrop-blur-xl md:col-span-5">
               <div>
-                <span className="inline-block rounded-full border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-indigo-300">
-                  {voiceShort} · {playing ? "Live Sync" : "Paused"}
-                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={
+                      "inline-block rounded-full border px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider " +
+                      (duoConfig.enabled
+                        ? activeRole === "B"
+                          ? "border-amber-400/45 bg-amber-500/20 text-amber-200"
+                          : "border-sky-400/45 bg-sky-500/20 text-sky-200"
+                        : "border-indigo-400/35 bg-indigo-500/15 text-indigo-300")
+                    }
+                  >
+                    {duoConfig.enabled ? `🎙️ ${voiceShort} · Host ${activeRole}` : voiceShort} · {playing ? "Live Sync" : "Paused"}
+                  </span>
+                  {bufferedLabel && (
+                    <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                      {bufferedLabel}
+                    </span>
+                  )}
+                </div>
                 <h2 className="mt-2 font-serif text-xl font-bold text-white">
                   {chapterTitle || book?.title}
                 </h2>
@@ -875,13 +1053,21 @@ export function ImmersiveListeningModal({
                     {soundMeta.emoji} {soundMeta.short}
                   </span>
                   <span className="rounded-full bg-white/10 px-2 py-0.5 text-[10px] text-white/80">
-                    {isPinned ? "📌 Pinned" : ambSettings.preset === "auto" ? "✨ AI Continuity" : "Manual"}
+                    {isPinned
+                      ? "📌 Pinned"
+                      : ambSettings.preset === "auto"
+                        ? director?.scoring
+                          ? "✨ AI Reading…"
+                          : director?.source === "ai"
+                            ? "✨ AI Live"
+                            : "Auto Scene"
+                        : "Manual"}
                   </span>
                 </div>
-                <p className="mt-1 text-[11px] text-white/55">
+                <p className="mt-1 line-clamp-2 text-[11px] text-white/60">
                   {isPinned
                     ? "Held steady until you release the pin."
-                    : director?.reason || "AI Sound Director follows this chapter's mood."}
+                    : director?.sceneAnalysis || director?.reason || "AI Sound Director follows this chapter's mood."}
                 </p>
               </div>
             </div>
@@ -903,6 +1089,9 @@ export function ImmersiveListeningModal({
                   pageSentences.map((s) => {
                     const isCur = s.index === activeSentIdx;
                     const isSaved = savedKeys.has(`${activePage}:${s.index}`);
+                    const rowSpeaker = duoConfig.enabled
+                      ? resolveDuoSpeaker(pageSentences, activePage, s.index, duoConfig, studioState?.voiceId ?? "Ava")
+                      : null;
                     return (
                       <div
                         key={s.index}
@@ -917,9 +1106,23 @@ export function ImmersiveListeningModal({
                               : "border-transparent bg-white/[0.02] hover:bg-white/[0.07]")
                         }
                       >
-                        <p className={`text-xs leading-relaxed sm:text-sm ${isCur ? "font-medium text-white" : "text-white/60"}`}>
-                          {isCur ? renderKaraokeText(s.text) : s.text}
-                        </p>
+                        <div className="min-w-0 flex-1">
+                          {rowSpeaker && (
+                            <span
+                              className={
+                                "mb-1 inline-block rounded-full px-1.5 py-0.5 text-[9px] font-bold " +
+                                (rowSpeaker.role === "B"
+                                  ? "bg-amber-500/25 text-amber-200"
+                                  : "bg-sky-500/25 text-sky-200")
+                              }
+                            >
+                              {rowSpeaker.shortName}
+                            </span>
+                          )}
+                          <p className={`text-xs leading-relaxed sm:text-sm ${isCur ? "font-medium text-white" : "text-white/60"}`}>
+                            {isCur ? renderKaraokeText(s.text) : s.text}
+                          </p>
+                        </div>
                         <button
                           type="button"
                           onClick={(e) => {
@@ -940,7 +1143,7 @@ export function ImmersiveListeningModal({
           </div>
         )}
 
-        {style === "zen" && (
+        {!podcastStyle && style === "zen" && (
           <div className="flex w-full max-w-2xl flex-col items-center text-center">
             <div className="h-44" />
             {captionMode !== "hidden" && (
@@ -952,18 +1155,18 @@ export function ImmersiveListeningModal({
         )}
       </main>
 
-      {/* Inline Centered Sleep Timer Dialog (keeps you right inside Immersive Mode!) */}
-      {sleepModalOpen && (
+      {/* Portaled Centered Sleep Timer Dialog (never trapped by backdrop-blur!) */}
+      {sleepModalOpen && typeof document !== "undefined" && createPortal(
         <>
           <div
             aria-hidden="true"
             onClick={() => setSleepModalOpen(false)}
-            className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px]"
+            className="fixed inset-0 z-[120] bg-black/60 backdrop-blur-[3px]"
           />
           <div
             role="dialog"
             aria-label="Sleep Timer"
-            className="fixed left-1/2 top-1/2 z-[80] w-[min(340px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-white/15 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur-xl"
+            className="fixed left-1/2 top-1/2 z-[130] w-[min(340px,92vw)] -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-white/15 bg-slate-900/95 p-4 text-white shadow-2xl backdrop-blur-xl"
           >
             <div className="flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-sm font-semibold">
@@ -1037,7 +1240,8 @@ export function ImmersiveListeningModal({
               📖 Stop at End of Current Chapter
             </button>
           </div>
-        </>
+        </>,
+        document.body,
       )}
 
       {/* Bottom Transport Dock */}
@@ -1057,9 +1261,25 @@ export function ImmersiveListeningModal({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/12 bg-slate-950/65 px-3 py-2.5 backdrop-blur-xl">
-          {/* Left: Centered-Modal Soundscapes + Pin + AI Re-score */}
+          {/* Left: Centered-Modal Soundscapes + Pin + AI Re-score + Duo Co-Host */}
           <div className="flex items-center gap-1.5">
-            <AmbienceControl book={book} voicePlaying={playing} modal immersive />
+            <AmbienceControl book={book} voicePlaying={effectivePlaying} modal immersive />
+            <DuoControl
+              duoConfig={duoConfig}
+              activeSpeakerRole={activeRole}
+              onChangeDuo={(patch) => {
+                studioHandle?.setDuoConfig(patch);
+                if (patch.enabled === true) {
+                  showToast(`🎙️ Duo Co-Read on (${patch.hostA ?? duoConfig.hostA} & ${patch.hostB ?? duoConfig.hostB})`);
+                } else if (patch.enabled === false) {
+                  showToast("👤 Switched back to Solo Narrator");
+                }
+              }}
+              onSampleVoice={(v) => void studioHandle?.sampleVoice(v)}
+              onLaunchPodcast={(st) => setPodcastStyle(st)}
+              modal
+              immersive
+            />
             <button
               type="button"
               onClick={handleTogglePin}
@@ -1072,7 +1292,7 @@ export function ImmersiveListeningModal({
               }
             >
               {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
-              <span>{isPinned ? "Pinned" : "Pin"}</span>
+              <span className="hidden sm:inline">{isPinned ? "Pinned" : "Pin"}</span>
             </button>
             {ambSettings.preset === "auto" && !isPinned && (
               <button
@@ -1084,7 +1304,7 @@ export function ImmersiveListeningModal({
                 title="Ask AI to pick a fresh soundscape"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-white/12 bg-white/8 text-white/90 hover:bg-white/16"
               >
-                <RefreshCw size={12} />
+                <RefreshCw size={12} className={director?.scoring ? "animate-spin" : ""} />
               </button>
             )}
           </div>
