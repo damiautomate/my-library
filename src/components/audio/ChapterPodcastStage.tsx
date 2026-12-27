@@ -482,9 +482,11 @@ export function ChapterPodcastStage({
 
       try {
         await nextEl.play();
-      } catch {
+      } catch (playErr) {
         setPlaying(false);
         playingRef.current = false;
+        const pname = playErr instanceof Error ? playErr.name : "autoplay paused";
+        setAudioError(`Tap ▶ Play to start audio (${pname})`);
         onRuntimeChange({ playing: false, speakerRole: turn.speaker, wordPulse: 0 });
       }
 
