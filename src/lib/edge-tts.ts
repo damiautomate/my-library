@@ -721,20 +721,11 @@ export async function synthesizeStudioNeural(opts: {
     };
   }
 
-  // NEVER substitute a different speaker (e.g. Andrew -> Steffan or Ava -> Aria)!
-  // Only fall back to the exact same speaker's Multilingual twin when Microsoft offers one.
-  const sameSpeakerTwin: Record<string, string> = {
-    "en-US-AndrewNeural": "en-US-AndrewMultilingualNeural",
-    "en-US-AvaNeural": "en-US-AvaMultilingualNeural",
-    "en-US-BrianNeural": "en-US-BrianMultilingualNeural",
-    "en-US-EmmaNeural": "en-US-EmmaMultilingualNeural",
-  };
-  const twinVoice = sameSpeakerTwin[voiceInfo.edgeVoice] ?? voiceInfo.edgeVoice;
-
+  // STRICT SPEAKER IDENTITY LOCK: NEVER substitute a different speaker or Multilingual variant
+  // (AndrewMultilingual has a noticeably different timbre/cadence than AndrewNeural).
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < 5; attempt++) {
-    // Always keep the user's exact speaker voice; try same-speaker Multilingual twin only on final retry
-    const tryEdgeVoice = attempt === 4 ? twinVoice : voiceInfo.edgeVoice;
+    const tryEdgeVoice = voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,

@@ -14,7 +14,16 @@ export type PodcastScope =
   | "selected_chapters"
   | "highlights"
   | "whole_book";
-export type PodcastLength = "short" | "standard" | "extended" | "long";
+export type PodcastLength =
+  | "focused"
+  | "deep"
+  | "masterclass"
+  // Legacy aliases accepted seamlessly for backwards compatibility
+  | "short"
+  | "standard"
+  | "extended"
+  | "long";
+export type PodcastQuality = "smart" | "fast";
 
 export interface PodcastTurn {
   speaker: "A" | "B";
@@ -29,61 +38,58 @@ export interface ChapterPodcastPayload {
   scope: PodcastScope;
   scopeLabel: string;
   length: PodcastLength;
+  quality: PodcastQuality;
   estimatedMinutes: number;
   takeaways: string[];
   turns: PodcastTurn[];
 }
 
 const PODCAST_CACHE = new Map<string, { at: number; data: ChapterPodcastPayload }>();
-const CACHE_TTL_MS = 3 * 60 * 60 * 1000;
+const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const CACHE_MAX = 80;
 
-const LENGTH_SPEC: Record<
-  PodcastLength,
+type CanonicalDepth = "focused" | "deep" | "masterclass";
+
+function normalizeDepth(raw: string | undefined, style: PodcastStyle): CanonicalDepth {
+  if (raw === "focused" || raw === "short") return "focused";
+  if (raw === "masterclass" || raw === "long") return "masterclass";
+  if (raw === "deep" || raw === "standard" || raw === "extended") return "deep";
+  if (style === "quick_recap") return "focused";
+  return "deep";
+}
+
+const DEPTH_SPEC: Record<
+  CanonicalDepth,
   {
-    label: string;
-    minutes: number;
     turnsMin: number;
     turnsMax: number;
-    wordsPerTurn: string;
+    pacingGuide: string;
     maxTokens: number;
     twoAct: boolean;
   }
 > = {
-  short: {
-    label: "~2 min Quick Episode",
-    minutes: 2,
-    turnsMin: 7,
-    turnsMax: 9,
-    wordsPerTurn: "18 to 38 words",
-    maxTokens: 1350,
+  focused: {
+    turnsMin: 8,
+    turnsMax: 11,
+    pacingGuide:
+      "8 to 11 rich, unhurried turns (total ~1,050–1,450 words). Let core arguments breathe (65–145 words on main thoughts; 25–65 words on probing follow-ups). Never rush into shallow 1-line ping-pong.",
+    maxTokens: 2600,
     twoAct: false,
   },
-  standard: {
-    label: "~4 min Standard Studio Episode",
-    minutes: 4,
+  deep: {
     turnsMin: 12,
-    turnsMax: 15,
-    wordsPerTurn: "22 to 52 words",
-    maxTokens: 2100,
+    turnsMax: 16,
+    pacingGuide:
+      "12 to 16 substantive, unhurried turns (total ~1,800–2,600 words). Let a speaker hold the floor for 75–175 words (4–8 crisp sentences) when developing a real line of thought, analogy, or honest life struggle — contrasted with sharp 25–75 word challenges, follow-up questions, and counter-angles. Follow ONE clear evolving thread so the listener never feels lost.",
+    maxTokens: 4200,
     twoAct: false,
   },
-  extended: {
-    label: "~7-8 min Extended Deep Dive",
-    minutes: 8,
-    turnsMin: 21,
-    turnsMax: 26,
-    wordsPerTurn: "26 to 62 words",
-    maxTokens: 3600,
-    twoAct: false,
-  },
-  long: {
-    label: "~12-15 min Full Studio Show (2 seamless acts)",
-    minutes: 13,
-    turnsMin: 36,
-    turnsMax: 44,
-    wordsPerTurn: "28 to 68 words",
-    maxTokens: 3400,
+  masterclass: {
+    turnsMin: 22,
+    turnsMax: 30,
+    pacingGuide:
+      "Unhurried two-act seminar (22 to 30 deeply developed turns total, ~3,400–4,800 words). Zero time cap — unpack every major tension, hidden assumption, real-world friction, counter-example, and lasting personal shift with complete intellectual honesty.",
+    maxTokens: 4000,
     twoAct: true,
   },
 };
@@ -91,20 +97,20 @@ const LENGTH_SPEC: Record<
 function scopeInstruction(scope: PodcastScope, scopeLabel: string): string {
   switch (scope) {
     case "whole_book":
-      return `SCOPE: WHOLE BOOK OVERVIEW ("${scopeLabel || "Entire Book"}").
-Weave the book's overarching big thesis, how its chapters build on one another from start to finish, the most memorable metaphors/stories across sections, and the lasting transformation the author wants for the reader.`;
+      return `SOURCE SCOPE: WHOLE BOOK ("${scopeLabel || "Entire Book"}").
+Synthesize the book's deepest unifying worldview — the hidden architecture connecting its opening tension to its final conclusion. Do NOT walk through chapters one by one like a table of contents! Instead, pull out the 3–4 load-bearing ideas that genuinely reshape how a person sees life, show how they interlock, and wrestle with what it costs to live by them.`;
     case "selected_chapters":
-      return `SCOPE: SELECTED CHAPTERS ("${scopeLabel}").
-Connect and compare the specific chapters chosen by the listener — trace how the themes across these chapters reinforce or sharpen each other.`;
+      return `SOURCE SCOPE: SELECTED CHAPTERS ("${scopeLabel}").
+Put the chosen chapters into deep conversation with each other — surface the hidden link, escalation, or tension between them rather than recapping each chapter separately.`;
     case "highlights":
-      return `SCOPE: LISTENER'S PERSONAL HIGHLIGHTS & NOTES ("${scopeLabel || "My Highlights & Notes"}").
-The provided text consists of passages the listener personally highlighted, boxed, or wrote reflections on! Celebrate what caught their eye, connect the dots between their saved quotes, deepen their reflections, and show how their chosen lines fit into an actionable blueprint.`;
+      return `SOURCE SCOPE: LISTENER'S PERSONAL HIGHLIGHTS & NOTES ("${scopeLabel || "My Highlights & Notes"}").
+These exact lines caught the listener's attention while reading! Notice the pattern in what moved them — what hunger, question, or conviction runs through their highlights? Go two layers deeper into the ideas they marked, challenge where those insights get tested in real life, and connect them into a cohesive personal turning point.`;
     case "chapter":
-      return `SCOPE: FULL CURRENT CHAPTER ("${scopeLabel}").
-Cover the full arc of this chapter from its opening premise through its key illustrations to its conclusion — not just a single page.`;
+      return `SOURCE SCOPE: FULL CHAPTER ("${scopeLabel}").
+Engage the deepest core argument and spiritual/intellectual weight of this chapter — trace the real human problem it confronts, why shallow answers fail, and what genuine transformation looks like.`;
     default:
-      return `SCOPE: CURRENT SECTION ("${scopeLabel}").
-Zoom closely into the immediate passage the listener is reading right now, unpacking the exact nuances, phrases, and practical insight in these pages.`;
+      return `SOURCE SCOPE: CURRENT PASSAGE ("${scopeLabel}").
+Zoom deep into the piercing reality hidden inside these pages — unpack the unspoken assumptions, everyday counterfeits, and lived implications buried inside the text.`;
   }
 }
 
@@ -114,19 +120,19 @@ function styleInstruction(
   style: PodcastStyle,
 ): string {
   if (style === "quick_recap") {
-    return `STYLE: High-Signal Executive Recap.
-Cut straight to the sharpest insights, core principles, and crystal-clear takeaways with crisp momentum and zero fluff.`;
+    return `CONVERSATIONAL LENS: Sharp Clarity & First Principles.
+Strip away all noise to uncover the single deepest truth underneath this text — why conventional thinking gets it backwards, and the clearest mental model the listener can carry out the door.`;
   }
   if (style === "debate") {
-    return `STYLE: Constructive Studio Debate.
-${hostAName} passionately champions the author's boldest claims from the text, while ${hostBName} plays sharp, empathetic devil's advocate — stress-testing those claims against real-life friction, edge cases, and hard objections before both converge on balanced wisdom.`;
+    return `CONVERSATIONAL LENS: Honest Intellectual Wrestling & Steel-Manning.
+${hostAName} makes the strongest, most compelling case for the text's radical claim; ${hostBName} refuses easy slogans and presses with genuine real-world friction, honest doubts, psychological blind spots, and tough "what if" scenarios — not to score points, but so both arrive at a harder-won, more authentic truth.`;
   }
   if (style === "coach") {
-    return `STYLE: Practical Action Coach.
-Turn the author's ideas into concrete daily habits, real-world scenarios, reflection questions, and a simple "do this this week" game plan. ${hostAName} extracts the principle from the text; ${hostBName} translates it into step-by-step practice.`;
+    return `CONVERSATIONAL LENS: Deep Inner Transformation to Lived Practice.
+Bridge the painful gap between *admiring* a profound idea and actually *living* it on an ordinary Tuesday. ${hostAName} exposes why good intentions collapse under pressure; ${hostBName} helps trace concrete inward shifts, diagnostic self-questions, and durable practices that rewire daily habits.`;
   }
-  return `STYLE: NotebookLM-Style Deep Dive Audio Overview.
-${hostAName} is the curious, perceptive anchor who frames the author's big ideas and quotes striking lines; ${hostBName} brings vivid analogies, "wait — pause on that!" reactions, emotional warmth, and surprising connections that make the material come alive.`;
+  return `CONVERSATIONAL LENS: Deep Soulful & Intellectual Exploration.
+Two deeply thoughtful, widely read, emotionally honest friends sitting down with zero rush to genuinely think through the big truths stirred up by this passage. ${hostAName} has a gift for naming the hidden tension beneath ordinary life and tracing root causes; ${hostBName} brings razor-sharp distinctions, vivid lived metaphors, candid self-examination, and piercing follow-up questions that elevate the whole conversation.`;
 }
 
 function buildSystemPrompt(opts: {
@@ -135,9 +141,9 @@ function buildSystemPrompt(opts: {
   style: PodcastStyle;
   scope: PodcastScope;
   scopeLabel: string;
+  pacingGuide: string;
   turnsMin: number;
   turnsMax: number;
-  wordsPerTurn: string;
   customFocus: string;
   actMode: "single" | "act1" | "act2";
   act1Tail?: string;
@@ -148,9 +154,9 @@ function buildSystemPrompt(opts: {
     style,
     scope,
     scopeLabel,
+    pacingGuide,
     turnsMin,
     turnsMax,
-    wordsPerTurn,
     customFocus,
     actMode,
     act1Tail,
@@ -158,42 +164,43 @@ function buildSystemPrompt(opts: {
 
   const actRules =
     actMode === "act1"
-      ? `ACT 1 OF 2 (OPENING & DEEP EXPLORATION — ${turnsMin} to ${turnsMax} turns):
-- Start immediately with a magnetic opening hook and unpack the FIRST HALF of the material's core themes, stories, and tensions.
-- End Act 1 on a natural mid-show bridge/cliffhanger question (do NOT wrap up or say goodbye yet — Act 2 continues seamlessly immediately after your last line!).`
+      ? `ACT 1 OF 2 (${turnsMin} to ${turnsMax} deeply developed turns):
+- Cover Movement 1 (The Uncomfortable Human Diagnosis) and Movement 2 (Exposing the Counterfeit & Tracing the Root Mechanism).
+- End Act 1 on a genuine, unresolved intellectual/personal question that Act 2 will immediately wrestle with — do NOT wrap up or summarize yet!`
       : actMode === "act2"
-        ? `ACT 2 OF 2 (SEAMLESS CONTINUATION & FINALE — ${turnsMin} to ${turnsMax} turns):
-- Pick up IMMEDIATELY in mid-conversation right after Act 1's final turns below — ZERO re-introductions, ZERO "welcome back", ZERO repeating points already covered!
-- Unpack the SECOND HALF of the material, deeper implications, counter-examples, practical real-life application, and land a memorable closing takeaway.
-FINAL TURNS OF ACT 1 TO CONTINUE FROM:
+        ? `ACT 2 OF 2 — SEAMLESS CONTINUATION (${turnsMin} to ${turnsMax} deeply developed turns):
+- Continue IMMEDIATELY mid-thought right after Act 1's final turns below — ZERO re-introductions, ZERO "welcome back", ZERO repeating earlier arguments!
+- Deliver Movement 3 (Honest Real-Life Friction, Hard Objections & Counter-Examples) and Movement 4 (The Piercing Reframing & Lasting Shift).
+FINAL TURNS OF ACT 1 TO CONTINUE DIRECTLY FROM:
 ${act1Tail ?? ""}`
-        : `EPISODE LENGTH: Produce ${turnsMin} to ${turnsMax} lively back-and-forth turns.`;
+        : `DEPTH & PACING: ${pacingGuide}`;
 
   const focusBlock = customFocus
-    ? `\nLISTENER'S SPECIFIC FOCUS / INSTRUCTION:\n"${customFocus}"\nHonor this angle throughout the entire conversation!`
+    ? `\nLISTENER'S SPECIFIC QUESTION / ANGLE:\n"${customFocus}"\nMake this the central compass of the entire conversation!`
     : "";
 
   const jsonShape =
     actMode === "act2"
       ? `{
-  "extraTakeaways": ["<optional 1-2 additional takeaways from Act 2>"],
+  "extraTakeaways": ["<1-2 piercing distilled insights from Act 2>"],
   "turns": [
     { "speaker": "A", "text": "...", "highlight": false },
     { "speaker": "B", "text": "...", "highlight": true }
   ]
 }`
       : `{
-  "episodeTitle": "<short punchy 4-9 word episode title>",
-  "hook": "<1 crisp sentence teaser of what the hosts unpack>",
-  "takeaways": ["<takeaway 1>", "<takeaway 2>", "<takeaway 3>", "<optional takeaway 4>"],
+  "episodeTitle": "<evocative 4-9 word title that captures the real human tension>",
+  "hook": "<1 sharp, thought-provoking sentence framing the central question>",
+  "takeaways": ["<deep non-obvious insight 1>", "<deep non-obvious insight 2>", "<deep non-obvious insight 3>", "<deep non-obvious insight 4>"],
   "turns": [
     { "speaker": "A", "text": "...", "highlight": false },
     { "speaker": "B", "text": "...", "highlight": true }
   ]
 }`;
 
-  return `You are the executive producer of an acclaimed two-host book podcast (like Google NotebookLM's Audio Overview).
-You script crisp, natural, unscripted-sounding spoken dialogue between two smart co-hosts:
+  return `You are producing a genuinely remarkable, intellectually serious, life-transforming two-person audio conversation — like two deeply wise, articulate friends (think C.S. Lewis, Tim Keller, Malcolm Gladwell, and an honest investigative thinker over late-night coffee) wrestling together with the deepest ideas sparked by a book.
+
+CO-HOSTS:
 - Speaker "A": ${hostAName}
 - Speaker "B": ${hostBName}
 
@@ -201,35 +208,53 @@ ${scopeInstruction(scope, scopeLabel)}
 ${styleInstruction(hostAName, hostBName, style)}
 ${actRules}${focusBlock}
 
-CRITICAL RULES FOR GREAT AUDIO:
-1. WRITE FOR THE EAR, NOT THE EYE:
-   - Use natural contractions, conversational rhythm, genuine reactions ("Hold on — read that line back for a second...", "Right, and that actually flips how most people think about it...").
-   - ZERO robotic intros like "Welcome to today's episode of..." or "In this podcast we will discuss...". Jump straight into the idea!
-   - NEVER include stage directions, asterisks, brackets, markdown, emojis, or speaker labels inside "text" (the neural TTS engine reads "text" verbatim!).
-2. STAY STRICTLY GROUNDED IN THE PROVIDED MATERIAL:
-   - Reference actual concepts, arguments, quotes, and examples from the text. Never fabricate stories not supported by the passage.
-   - Keep each turn punchy & natural: ${wordsPerTurn} per turn so the back-and-forth flows dynamically with zero stiff monologues.
-   - Alternate cleanly between Speaker "A" and Speaker "B" so it feels like a genuine dialogue.
-3. MARK 2 TO 5 STANDOUT INSIGHT TURNS with "highlight": true (memorable lines worth saving to Book Notes!).
+=== WHAT MAKES THIS CONVERSATION EXTRAORDINARY (FOLLOW STRICTLY) ===
+
+1. ZERO BOOK-REPORT SUMMARIZING:
+   - DO NOT narrate what the author wrote sentence-by-sentence!
+   - NEVER write lazy reportage like: "The author kicks off by...", "[Author] emphasizes that...", "[Author] suggests that...", "[Author] stresses that...", "In this chapter we learn...", "He also shares a story about...".
+   - Instead, SPEAK FROM INSIDE THE IDEAS. Mention the author or a striking phrase from the text naturally and sparingly (at most 2–3 times in the whole episode) — spend 85% of the conversation actually *thinking*, probing *why* this is true in human nature, exposing the subtle ways people fool themselves, illustrating it with vivid concrete modern-life scenarios, and uncovering meaning that makes the listener stop and rethink their own life!
+
+2. HARD BAN ON SHALLOW AI CLICHÉS & FAKE EXCITEMENT:
+   - NEVER open a turn with ANY of these hollow crutches:
+     "Right, and...", "Right!", "Exactly!", "Absolutely!", "100%!", "Wait—pause on that line...", "Here's what caught me off guard...", "That's such a powerful...", "It's fascinating how...", "That really hits home...", "Let's dive in...", "Welcome to...".
+   - Instead, open turns the way real brilliant people actually talk:
+     • Going one layer deeper: "I think the trap is actually much subtler than laziness..."
+     • Honest self-indictment: "What actually unsettled me sitting with this is how easily I mistake..."
+     • Challenging an assumption: "Hold on though — if you actually try to live that out when your calendar is on fire..."
+     • Sharp distinction: "There's a massive difference between admiring a fire from across the room and stepping close enough to be changed by it..."
+
+3. CLEAR, FOLLOWABLE 4-MOVEMENT INTELLECTUAL ARC (NEVER RANDOM OR CHOPPY):
+   Make the thread effortless and gripping to follow from beginning to end:
+   - Movement 1 (The Real Tension): Start directly inside a relatable, slightly uncomfortable human reality the text exposes. Clearly name the big question we are really trying to solve.
+   - Movement 2 (Beneath the Obvious): Peel back the surface. Expose the clever counterfeit people settle for instead of the real thing, and explain the deeper inner mechanism behind *why* it happens.
+   - Movement 3 (Honest Friction & Pushback): Test the idea against real-world pain, distraction, fear, or skepticism. Let the hosts genuinely push each other with nuanced objections and concrete everyday illustrations.
+   - Movement 4 (The Transformative Shift): Bring every thread together into a clear, unforgettable shift in posture, vision, and lived action — honest, grounded, and deeply resonant.
+
+4. LET THOUGHTS BREATHE (NO CHOPPY PING-PONG):
+   - Do NOT chop every idea into tiny 20-word back-and-forth reactions!
+   - Give speakers room to finish a complete, coherent line of thought (often 75 to 170 words, 4–7 well-crafted spoken sentences) when building an insight or illustration, balanced naturally with tighter 25–65 word questions, reframes, or pushbacks.
+   - Write strictly for the spoken ear: natural contractions, clear logical transitions ("And notice what happens next when...", "Which brings me to the question I can't shake..."), ZERO markdown, ZERO asterisks, ZERO brackets, ZERO emojis, ZERO speaker labels inside "text".
+   - Stay faithfully rooted in the actual substance and convictions of the provided text — deepen its meaning without distorting or contradicting its core truth, and never invent fake quotes.
+
+5. MARK 3 TO 5 TRULY MEMORABLE, LIFE-SHAPING TURNS with "highlight": true.
 
 Respond ONLY with strict JSON matching:
 ${jsonShape}`;
 }
 
-function cleanTurns(
-  rawTurns: unknown,
-): PodcastTurn[] {
+function cleanTurns(rawTurns: unknown): PodcastTurn[] {
   if (!Array.isArray(rawTurns)) return [];
   const out: PodcastTurn[] = [];
   for (const item of rawTurns) {
     const t = item as { speaker?: string; text?: string; highlight?: boolean };
     const txt = String(t?.text ?? "")
       .replace(/\*+/g, "")
-      .replace(/\[[^\]]{1,36}\]/g, "")
+      .replace(/\[[^\]]{1,40}\]/g, "")
       .replace(/^(?:Host\s*[AB]|Speaker\s*[AB]|[A-Z][a-z]+):\s*/i, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (txt.length < 6) continue;
+    if (txt.length < 10) continue;
     const sp: "A" | "B" =
       String(t?.speaker ?? "").trim().toUpperCase() === "B" ? "B" : "A";
     out.push({ speaker: sp, text: txt, highlight: Boolean(t?.highlight) });
@@ -265,6 +290,7 @@ export async function POST(req: NextRequest) {
     scope?: string;
     scopeLabel?: string;
     length?: string;
+    quality?: string;
     customFocus?: string;
     forceRefresh?: boolean;
   };
@@ -290,16 +316,6 @@ export async function POST(req: NextRequest) {
       ? body.scope
       : "chapter";
 
-  const length: PodcastLength =
-    body.length === "short" ||
-    body.length === "standard" ||
-    body.length === "extended" ||
-    body.length === "long"
-      ? body.length
-      : body.style === "quick_recap"
-        ? "short"
-        : "standard";
-
   const style: PodcastStyle =
     body.style === "quick_recap" ||
     body.style === "debate" ||
@@ -307,14 +323,17 @@ export async function POST(req: NextRequest) {
       ? body.style
       : "deep_dive";
 
+  const depth: CanonicalDepth = normalizeDepth(body.length, style);
+  const quality: PodcastQuality = body.quality === "fast" ? "fast" : "smart";
+
   const maxChars =
     scope === "whole_book"
-      ? 40_000
+      ? 42_000
       : scope === "selected_chapters"
         ? 30_000
         : scope === "chapter" || scope === "highlights"
-          ? 20_000
-          : 7_000;
+          ? 22_000
+          : 8_000;
   const excerpt = String(body.excerpt ?? "").trim().slice(0, maxChars);
 
   const scopeLabel =
@@ -343,11 +362,13 @@ export async function POST(req: NextRequest) {
   }
 
   const cacheKey = [
+    "v3",
     bookTitle.toLowerCase(),
     scope,
     scopeLabel.toLowerCase(),
     scope === "section" ? String(Math.floor((page - 1) / 3)) : "0",
-    length,
+    depth,
+    quality,
     style,
     customFocus.toLowerCase(),
     hostAName,
@@ -361,13 +382,13 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  const spec = LENGTH_SPEC[length];
+  const spec = DEPTH_SPEC[depth];
   const baseUserPrompt = [
     `Book: "${bookTitle}"${authors.length ? ` by ${authors.join(", ")}` : ""}`,
     `Scope: ${scopeLabel}`,
     `Hosts: Speaker A = ${hostAName}, Speaker B = ${hostBName}`,
-    customFocus ? `Listener Focus: ${customFocus}` : "",
-    `\nSOURCE MATERIAL:\n"""\n${excerpt}\n"""`,
+    customFocus ? `Listener's Guiding Question / Focus: ${customFocus}` : "",
+    `\nSOURCE TEXT TO THINK DEEPLY WITH (do NOT merely summarize — go beneath the surface into real, transformative thought):\n"""\n${excerpt}\n"""`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -386,17 +407,17 @@ export async function POST(req: NextRequest) {
           style,
           scope,
           scopeLabel,
+          pacingGuide: spec.pacingGuide,
           turnsMin: spec.turnsMin,
           turnsMax: spec.turnsMax,
-          wordsPerTurn: spec.wordsPerTurn,
           customFocus,
           actMode: "single",
         }),
         user: baseUserPrompt,
         maxTokens: spec.maxTokens,
-        tier: "fast",
+        tier: quality,
         jsonMode: true,
-        temperature: 0.78,
+        temperature: 0.76,
         feature: "chapter-podcast",
       });
       const parsed = parseAiJson(raw);
@@ -408,7 +429,7 @@ export async function POST(req: NextRequest) {
         .filter(Boolean)
         .slice(0, 5);
     } else {
-      // Seamless 2-act generation for 12-15 min full studio shows (~36-44 turns without truncation)
+      // Unhurried 2-Act Masterclass Seminar (~3,400-4,800 words of deep sustained thought)
       const act1Raw = await complete({
         system: buildSystemPrompt({
           hostAName,
@@ -416,17 +437,17 @@ export async function POST(req: NextRequest) {
           style,
           scope,
           scopeLabel,
-          turnsMin: 18,
-          turnsMax: 22,
-          wordsPerTurn: spec.wordsPerTurn,
+          pacingGuide: spec.pacingGuide,
+          turnsMin: 11,
+          turnsMax: 15,
           customFocus,
           actMode: "act1",
         }),
         user: baseUserPrompt,
         maxTokens: spec.maxTokens,
-        tier: "fast",
+        tier: quality,
         jsonMode: true,
-        temperature: 0.78,
+        temperature: 0.76,
         feature: "chapter-podcast",
       });
       const parsed1 = parseAiJson(act1Raw);
@@ -439,9 +460,12 @@ export async function POST(req: NextRequest) {
         .slice(0, 4);
 
       const act1Tail = act1Turns
-        .slice(-4)
-        .map((t) => `${t.speaker === "A" ? hostAName : hostBName} (${t.speaker}): ${t.text}`)
-        .join("\n");
+        .slice(-3)
+        .map(
+          (t) =>
+            `${t.speaker === "A" ? hostAName : hostBName} (${t.speaker}): ${t.text}`,
+        )
+        .join("\n\n");
 
       const act2Raw = await complete({
         system: buildSystemPrompt({
@@ -450,18 +474,18 @@ export async function POST(req: NextRequest) {
           style,
           scope,
           scopeLabel,
-          turnsMin: 18,
-          turnsMax: 22,
-          wordsPerTurn: spec.wordsPerTurn,
+          pacingGuide: spec.pacingGuide,
+          turnsMin: 11,
+          turnsMax: 15,
           customFocus,
           actMode: "act2",
           act1Tail,
         }),
         user: baseUserPrompt,
         maxTokens: spec.maxTokens,
-        tier: "fast",
+        tier: quality,
         jsonMode: true,
-        temperature: 0.78,
+        temperature: 0.76,
         feature: "chapter-podcast",
       });
       const parsed2 = parseAiJson(act2Raw);
@@ -483,21 +507,22 @@ export async function POST(req: NextRequest) {
       (sum, t) => sum + t.text.split(/\s+/).filter(Boolean).length,
       0,
     );
-    const estimatedMinutes = Math.max(1, Math.round(totalWords / 155));
+    const estimatedMinutes = Math.max(2, Math.round(totalWords / 150));
 
     const payload: ChapterPodcastPayload = {
       episodeTitle:
         episodeTitle.slice(0, 110) ||
         (scope === "whole_book"
-          ? `Full Book Breakdown: ${bookTitle}`
-          : `Unpacking ${scopeLabel}`),
+          ? `Deep Conversation: ${bookTitle}`
+          : `Thinking Deeply: ${scopeLabel}`),
       hook:
-        hook.slice(0, 220) ||
-        `${hostAName} & ${hostBName} unpack ${scopeLabel}.`,
+        hook.slice(0, 240) ||
+        `${hostAName} & ${hostBName} think deeply through ${scopeLabel}.`,
       style,
       scope,
       scopeLabel,
-      length,
+      length: depth,
+      quality,
       estimatedMinutes,
       takeaways,
       turns,

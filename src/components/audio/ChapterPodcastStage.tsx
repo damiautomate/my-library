@@ -20,6 +20,7 @@ import {
 import type {
   ChapterPodcastPayload,
   PodcastLength,
+  PodcastQuality,
   PodcastScope,
   PodcastStyle,
 } from "@/app/api/ai/chapter-podcast/route";
@@ -121,10 +122,19 @@ const LENGTH_OPTIONS: Array<{
   mins: string;
   mult: number;
 }> = [
-  { id: "short", label: "Quick", mins: "~2m", mult: 0.75 },
-  { id: "standard", label: "Standard", mins: "~4m", mult: 1.0 },
-  { id: "extended", label: "Extended", mins: "~8m", mult: 1.65 },
-  { id: "long", label: "Full Show", mins: "~13m", mult: 2.5 },
+  { id: "focused", label: "⚡ Focused", mins: "Sharp insight", mult: 0.72 },
+  { id: "deep", label: "🧠 Deep", mins: "Unhurried", mult: 1.0 },
+  { id: "masterclass", label: "🔥 Masterclass", mins: "2-Act seminar", mult: 1.9 },
+];
+
+const QUALITY_OPTIONS: Array<{
+  id: PodcastQuality;
+  label: string;
+  desc: string;
+  baseCost: number;
+}> = [
+  { id: "smart", label: "💎 Deep Mind", desc: "Smart AI · Best", baseCost: 0.038 },
+  { id: "fast", label: "⚡ Light Mind", desc: "Budget AI", baseCost: 0.0018 },
 ];
 
 export interface PodcastRuntimeUpdate {
@@ -164,8 +174,9 @@ export function ChapterPodcastStage({
   const [scope, setScope] = useState<PodcastScope>("chapter");
   const [style, setStyle] = useState<PodcastStyle>(initialStyle);
   const [length, setLength] = useState<PodcastLength>(
-    initialStyle === "quick_recap" ? "short" : "standard",
+    initialStyle === "quick_recap" ? "focused" : "deep",
   );
+  const [quality, setQuality] = useState<PodcastQuality>("smart");
   const [customFocus, setCustomFocus] = useState("");
   const [chapters, setChapters] = useState<PodcastChapterInfo[]>([]);
   const [selectedChapters, setSelectedChapters] = useState<number[]>([]);
@@ -193,6 +204,8 @@ export function ChapterPodcastStage({
   const activeSlotRef = useRef<0 | 1>(0);
   const blobUrlsRef = useRef<[string | null, string | null]>([null, null]);
   const startsRef = useRef<number[]>([]);
+  // Separate episode buffer gen from per-turn play gen so advancing turns NEVER kills prefetch!
+  const episodeGenRef = useRef(0);
   const genRef = useRef(0);
   const playingRef = useRef(false);
   const episodeRef = useRef<ChapterPodcastPayload | null>(null);
@@ -233,11 +246,12 @@ export function ChapterPodcastStage({
   }, [activePage, book, studioHandle]);
 
   const estimatedCost = useMemo(() => {
-    const s = SCOPE_OPTIONS.find((x) => x.id === scope)?.costHint ?? 0.0015;
+    const q = QUALITY_OPTIONS.find((x) => x.id === quality) ?? QUALITY_OPTIONS[0];
+    const scMult = scope === "whole_book" ? 1.45 : scope === "selected_chapters" ? 1.2 : 1.0;
     const l = LENGTH_OPTIONS.find((x) => x.id === length)?.mult ?? 1;
-    const val = Math.max(0.0007, s * l);
-    return val < 0.001 ? "~$0.001" : `~$${val.toFixed(3)}`;
-  }, [length, scope]);
+    const val = Math.max(0.0008, q.baseCost * scMult * l);
+    return val >= 0.01 ? `~$${val.toFixed(2)}` : `~$${val.toFixed(3)}`;
+  }, [length, quality, scope]);
 
   const unlockAudio = useCallback(() => {
     for (const el of [audioARef.current, audioBRef.current]) {
@@ -257,19 +271,23 @@ export function ChapterPodcastStage({
     }
   }, []);
 
-  const stopAudio = useCallback(() => {
-    genRef.current += 1;
-    playingRef.current = false;
-    setPlaying(false);
-    setLoadingTurn(false);
-    for (const el of [audioARef.current, audioBRef.current]) {
-      if (!el) continue;
-      el.onended = null;
-      el.onerror = null;
-      el.pause();
-    }
-    onRuntimeChange({ playing: false, speakerRole: "A", wordPulse: 0 });
-  }, [onRuntimeChange]);
+  const stopAudio = useCallback(
+    (stopBuffer = false) => {
+      genRef.current += 1;
+      if (stopBuffer) episodeGenRef.current += 1;
+      playingRef.current = false;
+      setPlaying(false);
+      setLoadingTurn(false);
+      for (const el of [audioARef.current, audioBRef.current]) {
+        if (!el) continue;
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
+      }
+      onRuntimeChange({ playing: false, speakerRole: "A", wordPulse: 0 });
+    },
+    [onRuntimeChange],
+  );
 
   const voiceForTurn = useCallback((speaker: "A" | "B") => {
     return speaker === "B" ? duoRef.current.hostB : duoRef.current.hostA;
@@ -337,12 +355,13 @@ export function ChapterPodcastStage({
     [book?.id, idTokenGetter],
   );
 
-  // Smooth staggered 2-worker prefetcher starting strictly AFTER the currently playing turn
-  const bufferAheadTurns = useCallback(
-    async (ep: ChapterPodcastPayload, startFromIdx: number, myGen: number) => {
+  // Continuous, uninterrupted strict-order episode bufferer!
+  // NEVER aborted by advancing Turn 0 -> Turn 1 -> Turn 2; prioritizes earliest unbuffered turns strictly in order.
+  const startEpisodeBuffer = useCallback(
+    (ep: ChapterPodcastPayload, epGen: number) => {
       const spd = speedRef.current;
       const updateCount = () => {
-        if (myGen !== genRef.current) return;
+        if (epGen !== episodeGenRef.current) return;
         let ready = 0;
         for (const t of ep.turns) {
           if (peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) ready++;
@@ -351,32 +370,45 @@ export function ChapterPodcastStage({
       };
       updateCount();
 
-      // Build ordered queue starting from startFromIdx + 1, then wrapping any earlier unbuffered turns
-      const queue: number[] = [];
-      for (let i = startFromIdx + 1; i < ep.turns.length; i++) queue.push(i);
-      for (let i = 0; i < startFromIdx; i++) queue.push(i);
-
-      let pos = 0;
-      const worker = async (wIdx: number) => {
-        if (wIdx > 0) await new Promise((r) => setTimeout(r, 320 * wIdx));
-        while (pos < queue.length) {
-          if (myGen !== genRef.current) return;
-          const idx = queue[pos++];
-          const turn = ep.turns[idx];
-          if (!turn) return;
-          const v = voiceForTurn(turn.speaker);
-          if (peekMemoryTtsClip(v, spd, turn.text)) {
-            updateCount();
-            continue;
+      const claimed = new Set<number>();
+      const pickNextIdx = () => {
+        const cur = Math.max(0, Math.min(ep.turns.length - 1, turnIdxRef.current || 0));
+        for (let i = cur; i < ep.turns.length; i++) {
+          if (claimed.has(i)) continue;
+          const t = ep.turns[i];
+          if (!peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) {
+            claimed.add(i);
+            return i;
           }
+        }
+        for (let i = 0; i < cur; i++) {
+          if (claimed.has(i)) continue;
+          const t = ep.turns[i];
+          if (!peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) {
+            claimed.add(i);
+            return i;
+          }
+        }
+        return -1;
+      };
+
+      const worker = async (wIdx: number) => {
+        if (wIdx > 0) await new Promise((r) => setTimeout(r, 240 * wIdx));
+        while (epGen === episodeGenRef.current) {
+          const idx = pickNextIdx();
+          if (idx < 0) return;
+          const turn = ep.turns[idx];
+          const v = voiceForTurn(turn.speaker);
           try {
             await fetchTurnClip(turn.text, v, spd, 2);
             updateCount();
-          } catch {}
+          } catch {
+            claimed.delete(idx);
+          }
         }
       };
 
-      await Promise.all([worker(0), worker(1)]);
+      void Promise.all([worker(0), worker(1)]);
     },
     [fetchTurnClip, voiceForTurn],
   );
@@ -385,7 +417,7 @@ export function ChapterPodcastStage({
     async (idx: number, epOverride?: ChapterPodcastPayload) => {
       const ep = epOverride ?? episodeRef.current;
       if (!ep || idx < 0 || idx >= ep.turns.length) {
-        stopAudio();
+        stopAudio(false);
         return;
       }
       const myGen = ++genRef.current;
@@ -408,19 +440,6 @@ export function ChapterPodcastStage({
       const memHit = peekMemoryTtsClip(v, spd, turn.text);
       setLoadingTurn(!memHit);
 
-      // Immediately warm the NEXT turn in parallel (staggered 220ms) while fetching this turn!
-      if (!memHit && idx + 1 < ep.turns.length) {
-        const nxt = ep.turns[idx + 1];
-        const nv = voiceForTurn(nxt.speaker);
-        if (!peekMemoryTtsClip(nv, spd, nxt.text)) {
-          window.setTimeout(() => {
-            if (myGen === genRef.current) {
-              void fetchTurnClip(nxt.text, nv, spd, 2).catch(() => {});
-            }
-          }, 220);
-        }
-      }
-
       let clip: StudioTtsClipResult | null = memHit;
       if (!clip) {
         try {
@@ -433,13 +452,19 @@ export function ChapterPodcastStage({
               ? err.message
               : "Temporary voice hiccup — tap Retry Turn",
           );
-          stopAudio();
+          stopAudio(false);
           return;
         }
       }
 
       if (myGen !== genRef.current || !clip) return;
       setLoadingTurn(false);
+      // Refresh ready count immediately
+      let readyNow = 0;
+      for (const t of ep.turns) {
+        if (peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) readyNow++;
+      }
+      setBufferedTurns(readyNow);
       startsRef.current = clip.wordStarts;
 
       const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
@@ -469,14 +494,16 @@ export function ChapterPodcastStage({
         if (idx + 1 < ep.turns.length) {
           void playTurn(idx + 1, ep);
         } else {
-          stopAudio();
+          stopAudio(false);
           onToast("🎙️ Podcast episode finished!");
         }
       };
       nextEl.onerror = () => {
         if (myGen === genRef.current && playingRef.current) {
-          if (idx + 1 < ep.turns.length) void playTurn(idx + 1, ep);
-          else stopAudio();
+          setPlaying(false);
+          playingRef.current = false;
+          setAudioError("Audio turn failed to play — tap Retry Turn");
+          onRuntimeChange({ playing: false, speakerRole: turn.speaker, wordPulse: 0 });
         }
       };
 
@@ -489,11 +516,37 @@ export function ChapterPodcastStage({
         setAudioError(`Tap ▶ Play to start audio (${pname})`);
         onRuntimeChange({ playing: false, speakerRole: turn.speaker, wordPulse: 0 });
       }
-
-      // Kick smooth background prefetcher for remaining turns (never collides with current turn!)
-      void bufferAheadTurns(ep, idx, myGen);
     },
-    [bufferAheadTurns, fetchTurnClip, onRuntimeChange, onToast, stopAudio, voiceForTurn],
+    [fetchTurnClip, onRuntimeChange, onToast, stopAudio, voiceForTurn],
+  );
+
+  // Pre-buffer opening 2-turn runway before pressing Play while the full episode fills continuously!
+  const startEpisodeWithRunway = useCallback(
+    async (ep: ChapterPodcastPayload) => {
+      const epGen = ++episodeGenRef.current;
+      const playGen = ++genRef.current;
+      const spd = speedRef.current;
+      setTurnIndex(0);
+      turnIdxRef.current = 0;
+      setWordIndex(0);
+      setAudioError(null);
+      playingRef.current = true;
+      setPlaying(true);
+      setLoadingTurn(true);
+
+      startEpisodeBuffer(ep, epGen);
+
+      const runway = ep.turns.slice(0, Math.min(2, ep.turns.length));
+      try {
+        await Promise.all(
+          runway.map((t) => fetchTurnClip(t.text, voiceForTurn(t.speaker), spd, 2)),
+        );
+      } catch {}
+
+      if (epGen !== episodeGenRef.current || playGen !== genRef.current) return;
+      void playTurn(0, ep);
+    },
+    [fetchTurnClip, playTurn, startEpisodeBuffer, voiceForTurn],
   );
 
   // Word-by-word karaoke sync
@@ -532,6 +585,7 @@ export function ChapterPodcastStage({
 
   useEffect(() => {
     return () => {
+      episodeGenRef.current += 1;
       genRef.current += 1;
       for (const el of [audioARef.current, audioBRef.current]) {
         if (el) {
@@ -548,14 +602,26 @@ export function ChapterPodcastStage({
 
   const launchSavedEpisode = useCallback(
     (rec: SavedPodcastRecord) => {
-      stopAudio();
+      stopAudio(true);
       studioHandle?.stop();
       unlockAudio();
       setEpisode(rec.payload);
       episodeRef.current = rec.payload;
       setScope(rec.payload.scope);
       setStyle(rec.payload.style);
-      setLength(rec.payload.length);
+      const rawLen = rec.payload.length;
+      setLength(
+        rawLen === "short"
+          ? "focused"
+          : rawLen === "long"
+            ? "masterclass"
+            : rawLen === "standard" || rawLen === "extended"
+              ? "deep"
+              : rawLen,
+      );
+      if (rec.payload.quality === "smart" || rec.payload.quality === "fast") {
+        setQuality(rec.payload.quality);
+      }
       setCustomFocus(rec.customFocus);
       setShowBuilder(false);
       setViewSavedList(false);
@@ -564,9 +630,9 @@ export function ChapterPodcastStage({
       setTurnIndex(0);
       setWordIndex(-1);
       onToast("⚡ Loaded saved episode ($0 AI credits)");
-      void playTurn(0, rec.payload);
+      void startEpisodeWithRunway(rec.payload);
     },
-    [onToast, playTurn, stopAudio, studioHandle, unlockAudio],
+    [onToast, startEpisodeWithRunway, stopAudio, studioHandle, unlockAudio],
   );
 
   const generateEpisode = useCallback(
@@ -584,7 +650,7 @@ export function ChapterPodcastStage({
       const targetLength = overrides?.length ?? length;
       const forceRefresh = Boolean(overrides?.forceRefresh);
 
-      stopAudio();
+      stopAudio(true);
       studioHandle.stop();
       unlockAudio();
       setScope(targetScope);
@@ -655,9 +721,9 @@ export function ChapterPodcastStage({
         }
 
         setGenStatus(
-          targetLength === "long"
-            ? `Scripting ${duoRef.current.hostA} & ${duoRef.current.hostB}'s 2-act full studio show…`
-            : `Scripting ${duoRef.current.hostA} & ${duoRef.current.hostB}'s conversation…`,
+          targetLength === "masterclass" || targetLength === "long"
+            ? `${duoRef.current.hostA} & ${duoRef.current.hostB} are crafting a deep 2-act seminar…`
+            : `${duoRef.current.hostA} & ${duoRef.current.hostB} are thinking deeply through your selection…`,
         );
 
         const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -683,6 +749,7 @@ export function ChapterPodcastStage({
             scope: targetScope,
             scopeLabel,
             length: targetLength,
+            quality,
             customFocus: customFocus.trim(),
             forceRefresh,
           }),
@@ -695,13 +762,14 @@ export function ChapterPodcastStage({
           throw new Error(data.error || `Podcast API HTTP ${res.status}`);
         }
         const payload: ChapterPodcastPayload = {
-          episodeTitle: data.episodeTitle || `Unpacking ${scopeLabel}`,
+          episodeTitle: data.episodeTitle || `Thinking Deeply: ${scopeLabel}`,
           hook: data.hook || "",
           style: data.style ?? targetStyle,
           scope: data.scope ?? targetScope,
           scopeLabel: data.scopeLabel || scopeLabel,
           length: data.length ?? targetLength,
-          estimatedMinutes: data.estimatedMinutes ?? 4,
+          quality: data.quality ?? quality,
+          estimatedMinutes: data.estimatedMinutes ?? 8,
           takeaways: data.takeaways ?? [],
           turns: data.turns,
         };
@@ -722,7 +790,7 @@ export function ChapterPodcastStage({
         episodeRef.current = payload;
         setGenerating(false);
         setGenStatus("");
-        void playTurn(0, payload);
+        void startEpisodeWithRunway(payload);
       } catch (err) {
         setGenerating(false);
         setGenStatus("");
@@ -736,9 +804,10 @@ export function ChapterPodcastStage({
       customFocus,
       idTokenGetter,
       length,
-      playTurn,
+      quality,
       scope,
       selectedChapters,
+      startEpisodeWithRunway,
       stopAudio,
       studioHandle,
       style,
@@ -948,17 +1017,17 @@ export function ChapterPodcastStage({
                 </div>
               </div>
 
-              {/* 3. Episode Length */}
+              {/* 3. Discussion Depth & AI Mind */}
               <div>
                 <div className="mb-1 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-white/55">
                   <span className="inline-flex items-center gap-1">
-                    <Clock size={10} /> 3. Episode Length
+                    <Clock size={10} /> 3. Depth &amp; AI Mind
                   </span>
                   <span className="font-mono text-[9.5px] font-normal text-emerald-300/90">
                     Est. AI: {estimatedCost} · Voices Free
                   </span>
                 </div>
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-3 gap-1">
                   {LENGTH_OPTIONS.map((opt) => (
                     <button
                       key={opt.id}
@@ -976,16 +1045,34 @@ export function ChapterPodcastStage({
                     </button>
                   ))}
                 </div>
+                <div className="mt-1 grid grid-cols-2 gap-1">
+                  {QUALITY_OPTIONS.map((q) => (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => setQuality(q.id)}
+                      className={
+                        "flex items-center justify-between rounded-lg border px-2.5 py-1 text-left transition-all " +
+                        (quality === q.id
+                          ? "border-violet-400/75 bg-violet-500/28 text-white"
+                          : "border-white/10 bg-white/[0.04] text-white/65 hover:bg-white/10 hover:text-white")
+                      }
+                    >
+                      <span className="text-[10px] font-bold">{q.label}</span>
+                      <span className="text-[9px] text-white/50">{q.desc}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
 
-              {/* 4. Optional Custom Focus */}
+              {/* 4. Optional Custom Question / Angle */}
               <div>
                 <input
                   type="text"
                   value={customFocus}
                   onChange={(e) => setCustomFocus(e.target.value)}
                   maxLength={240}
-                  placeholder="Optional focus (e.g. practical habits, leadership lessons, quiz me…)"
+                  placeholder="Optional question or angle (e.g. challenge my assumptions…)"
                   className="w-full rounded-xl border border-white/12 bg-black/45 px-3 py-1.5 text-[11px] text-white placeholder:text-white/38 focus:border-indigo-400/70 focus:outline-none"
                 />
               </div>
@@ -1004,8 +1091,8 @@ export function ChapterPodcastStage({
               )}
               <span>
                 {generating
-                  ? "Building Episode…"
-                  : `Generate Podcast (${LENGTH_OPTIONS.find((x) => x.id === length)?.mins})`}
+                  ? "Thinking Deeply…"
+                  : `Start ${(LENGTH_OPTIONS.find((x) => x.id === length)?.label ?? "Deep").replace(/^[^A-Za-z]+/, "")} Conversation`}
               </span>
             </button>
           </div>
