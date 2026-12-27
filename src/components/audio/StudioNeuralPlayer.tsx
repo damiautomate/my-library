@@ -45,6 +45,13 @@ if (typeof window !== "undefined") {
 const SILENT_WAV_DATA_URI =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
+export interface PodcastChapterInfo {
+  index: number;
+  title: string;
+  startPage: number;
+  endPage: number;
+}
+
 export interface StudioNeuralHandle {
   togglePlay: () => Promise<void>;
   stop: () => void;
@@ -54,6 +61,13 @@ export interface StudioNeuralHandle {
   seekToSentence: (page: number, sentenceIndex: number) => Promise<void>;
   getPageSentences: (page: number) => Promise<Array<{ index: number; text: string }>>;
   extractChapterExcerpt: (startPage?: number, maxChars?: number) => Promise<string>;
+  getPodcastChapters: () => Promise<PodcastChapterInfo[]>;
+  extractPodcastMaterial: (opts: {
+    scope: "section" | "chapter" | "selected_chapters" | "whole_book";
+    anchorPage?: number;
+    selectedChapterIndices?: number[];
+    maxChars?: number;
+  }) => Promise<{ excerpt: string; scopeLabel: string }>;
   setVoice: (voiceId: string) => void;
   setDuoConfig: (patch: Partial<DuoConfig>) => void;
   setSpeed: (speed: number) => void;
@@ -1884,6 +1898,206 @@ export function StudioNeuralPlayer({
         } catch {
           return [];
         }
+      },
+      async getPodcastChapters(): Promise<PodcastChapterInfo[]> {
+        const m = await ensureModel();
+        const totalPages = m?.numPages ?? book.page_count ?? 1;
+        const raw: Array<{ title: string; page: number }> = [];
+        const smart = (book as unknown as { smart_outline?: Array<{ title?: string; page?: number }> })
+          ?.smart_outline;
+        if (Array.isArray(smart) && smart.length > 0) {
+          for (const item of smart) {
+            const t = String(item?.title ?? "").trim();
+            const p = Number(item?.page ?? 0);
+            if (t && p >= 1 && p <= totalPages) raw.push({ title: t, page: p });
+          }
+        }
+        if (raw.length === 0 && Array.isArray(chapterMap) && chapterMap.length > 0) {
+          for (const c of chapterMap) {
+            const t = String(c?.title ?? "").trim();
+            const p = Number(c?.source_page_start ?? 0);
+            if (t && p >= 1 && p <= totalPages) raw.push({ title: t, page: p });
+          }
+        }
+        // Deduplicate & sort by starting page
+        raw.sort((a, b) => a.page - b.page);
+        const dedup: Array<{ title: string; page: number }> = [];
+        for (const item of raw) {
+          if (dedup.length > 0 && dedup[dedup.length - 1].page === item.page) continue;
+          dedup.push(item);
+        }
+        if (dedup.length === 0) {
+          // Synthesize clean ~15-page sections if PDF has no outline
+          const step = Math.max(8, Math.ceil(totalPages / 10));
+          for (let p = 1; p <= totalPages; p += step) {
+            const end = Math.min(totalPages, p + step - 1);
+            dedup.push({ title: `Pages ${p}–${end}`, page: p });
+          }
+        }
+        return dedup.map((item, idx) => ({
+          index: idx,
+          title: item.title,
+          startPage: item.page,
+          endPage:
+            idx + 1 < dedup.length
+              ? Math.max(item.page, dedup[idx + 1].page - 1)
+              : totalPages,
+        }));
+      },
+      async extractPodcastMaterial(opts: {
+        scope: "section" | "chapter" | "selected_chapters" | "whole_book";
+        anchorPage?: number;
+        selectedChapterIndices?: number[];
+        maxChars?: number;
+      }): Promise<{ excerpt: string; scopeLabel: string }> {
+        const m = await ensureModel();
+        if (!m) return { excerpt: "", scopeLabel: "" };
+        const totalPages = m.numPages;
+        const anchorPg = Math.max(1, Math.min(opts.anchorPage ?? curPageRef.current, totalPages));
+
+        // Build chapter list directly
+        const raw: Array<{ title: string; page: number }> = [];
+        const smart = (book as unknown as { smart_outline?: Array<{ title?: string; page?: number }> })
+          ?.smart_outline;
+        if (Array.isArray(smart) && smart.length > 0) {
+          for (const item of smart) {
+            const t = String(item?.title ?? "").trim();
+            const p = Number(item?.page ?? 0);
+            if (t && p >= 1 && p <= totalPages) raw.push({ title: t, page: p });
+          }
+        }
+        if (raw.length === 0 && Array.isArray(chapterMap) && chapterMap.length > 0) {
+          for (const c of chapterMap) {
+            const t = String(c?.title ?? "").trim();
+            const p = Number(c?.source_page_start ?? 0);
+            if (t && p >= 1 && p <= totalPages) raw.push({ title: t, page: p });
+          }
+        }
+        raw.sort((a, b) => a.page - b.page);
+        const dedup: Array<{ title: string; page: number }> = [];
+        for (const item of raw) {
+          if (dedup.length > 0 && dedup[dedup.length - 1].page === item.page) continue;
+          dedup.push(item);
+        }
+        const chapters: PodcastChapterInfo[] = dedup.map((item, idx) => ({
+          index: idx,
+          title: item.title,
+          startPage: item.page,
+          endPage:
+            idx + 1 < dedup.length
+              ? Math.max(item.page, dedup[idx + 1].page - 1)
+              : totalPages,
+        }));
+
+        const readPages = async (pages: number[], budget: number, labelPrefix?: (p: number) => string) => {
+          const out: string[] = [];
+          let total = 0;
+          const perPageCap = Math.max(700, Math.floor(budget / Math.max(1, pages.length)));
+          for (const p of pages) {
+            if (total >= budget) break;
+            if (p < 1 || p > totalPages) continue;
+            try {
+              const sents = await m.getPageSentences(p);
+              const joined = sents.map((s) => s.text).join(" ").trim();
+              if (!joined) continue;
+              const slice = joined.length > perPageCap + 300 ? joined.slice(0, perPageCap + 200) : joined;
+              const hdr = labelPrefix ? labelPrefix(p) : `[Page ${p}]`;
+              out.push(`${hdr} ${slice}`);
+              total += slice.length + hdr.length + 3;
+            } catch {}
+          }
+          return out.join("\n\n").slice(0, budget);
+        };
+
+        const sampleRange = (lo: number, hi: number, maxPages: number): number[] => {
+          const span = hi - lo + 1;
+          if (span <= maxPages) {
+            const arr: number[] = [];
+            for (let p = lo; p <= hi; p++) arr.push(p);
+            return arr;
+          }
+          const arr: number[] = [];
+          for (let i = 0; i < maxPages; i++) {
+            const p = lo + Math.round((i * (span - 1)) / Math.max(1, maxPages - 1));
+            if (arr[arr.length - 1] !== p) arr.push(p);
+          }
+          return arr;
+        };
+
+        if (opts.scope === "section") {
+          const budget = opts.maxChars ?? 6800;
+          const lo = Math.max(1, anchorPg - 1);
+          const hi = Math.min(totalPages, anchorPg + 4);
+          const pages = sampleRange(lo, hi, 6);
+          const excerpt = await readPages(pages, budget);
+          return { excerpt, scopeLabel: `Pages ${lo}–${hi}` };
+        }
+
+        if (opts.scope === "chapter") {
+          const budget = opts.maxChars ?? 18500;
+          let curCh: PodcastChapterInfo | null = null;
+          for (const ch of chapters) {
+            if (anchorPg >= ch.startPage && anchorPg <= ch.endPage) {
+              curCh = ch;
+              break;
+            }
+          }
+          const lo = curCh ? curCh.startPage : Math.max(1, anchorPg - 2);
+          const hi = curCh ? curCh.endPage : Math.min(totalPages, anchorPg + 10);
+          const pages = sampleRange(lo, hi, 14);
+          const excerpt = await readPages(pages, budget);
+          return {
+            excerpt,
+            scopeLabel: curCh ? `${curCh.title} (pp. ${lo}–${hi})` : `Pages ${lo}–${hi}`,
+          };
+        }
+
+        if (opts.scope === "selected_chapters") {
+          const budget = opts.maxChars ?? 28000;
+          const wanted = (opts.selectedChapterIndices ?? [])
+            .map((i) => chapters[i])
+            .filter((c): c is PodcastChapterInfo => Boolean(c));
+          const chosen = wanted.length > 0 ? wanted : chapters.slice(0, 2);
+          const perChBudget = Math.max(1800, Math.floor(budget / Math.max(1, chosen.length)));
+          const blocks: string[] = [];
+          for (const ch of chosen) {
+            const pgs = sampleRange(ch.startPage, ch.endPage, Math.max(3, Math.min(8, Math.floor(20 / chosen.length))));
+            const txt = await readPages(pgs, perChBudget, (p) => `[${ch.title} · p.${p}]`);
+            if (txt) blocks.push(txt);
+          }
+          const label =
+            chosen.length <= 2
+              ? chosen.map((c) => c.title).join(" + ")
+              : `${chosen[0].title} + ${chosen.length - 1} more chapters`;
+          return {
+            excerpt: blocks.join("\n\n").slice(0, budget),
+            scopeLabel: label,
+          };
+        }
+
+        // whole_book: TOC overview + evenly sampled pages across the entire book
+        const budget = opts.maxChars ?? 36000;
+        const tocHeader =
+          chapters.length > 0
+            ? `BOOK TABLE OF CONTENTS (${totalPages} pages):\n` +
+              chapters.slice(0, 40).map((c) => `- ${c.title} (p.${c.startPage})`).join("\n") +
+              "\n\nEXCERPTS ACROSS THE BOOK:\n"
+            : `WHOLE BOOK (${totalPages} pages):\n`;
+        const chapterFor = (p: number) => {
+          for (let i = chapters.length - 1; i >= 0; i--) {
+            if (p >= chapters[i].startPage) return chapters[i].title;
+          }
+          return "";
+        };
+        const pages = sampleRange(1, totalPages, Math.min(28, totalPages));
+        const body = await readPages(pages, Math.max(4000, budget - tocHeader.length), (p) => {
+          const ct = chapterFor(p);
+          return ct ? `[${ct} · p.${p}]` : `[Page ${p}]`;
+        });
+        return {
+          excerpt: (tocHeader + body).slice(0, budget),
+          scopeLabel: `Whole Book (${totalPages} pages)`,
+        };
       },
       async extractChapterExcerpt(startPage?: number, maxChars = 6500) {
         const m = await ensureModel();

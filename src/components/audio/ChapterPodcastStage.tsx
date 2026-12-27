@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
+  Check,
+  Clock,
+  History,
   Loader2,
   Pause,
   Play,
@@ -10,10 +13,14 @@ import {
   RefreshCw,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import type {
   ChapterPodcastPayload,
+  PodcastLength,
+  PodcastScope,
   PodcastStyle,
 } from "@/app/api/ai/chapter-podcast/route";
 import {
@@ -21,18 +28,103 @@ import {
   peekMemoryTtsClip,
   type StudioTtsClipResult,
 } from "@/lib/offline-cache";
-import { createNote, emptyAnchor } from "@/lib/notes";
+import { createNote, emptyAnchor, listBookNotes } from "@/lib/notes";
 import type { DuoConfig } from "@/lib/studio-duo";
 import type { Book } from "@/lib/types";
-import type { StudioNeuralHandle } from "./StudioNeuralPlayer";
+import type {
+  PodcastChapterInfo,
+  StudioNeuralHandle,
+} from "./StudioNeuralPlayer";
 
 const SILENT_WAV =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
+const SAVED_EPISODES_KEY = "ml.podcast.saved.v2";
+const MAX_SAVED_EPISODES = 24;
+
+interface SavedPodcastRecord {
+  id: string;
+  bookId: string;
+  createdAt: number;
+  hostA: string;
+  hostB: string;
+  customFocus: string;
+  payload: ChapterPodcastPayload;
+}
+
+function loadSavedEpisodes(bookId?: string): SavedPodcastRecord[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(SAVED_EPISODES_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw) as SavedPodcastRecord[];
+    if (!Array.isArray(list)) return [];
+    const filtered = bookId ? list.filter((e) => e.bookId === bookId) : list;
+    return filtered.sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return [];
+  }
+}
+
+function saveEpisodeToLocal(rec: SavedPodcastRecord): void {
+  if (typeof window === "undefined") return;
+  try {
+    const all = loadSavedEpisodes();
+    const dedup = all.filter(
+      (x) =>
+        !(
+          x.bookId === rec.bookId &&
+          x.payload.scope === rec.payload.scope &&
+          x.payload.scopeLabel === rec.payload.scopeLabel &&
+          x.payload.style === rec.payload.style &&
+          x.payload.length === rec.payload.length &&
+          x.customFocus === rec.customFocus
+        ),
+    );
+    const next = [rec, ...dedup].slice(0, MAX_SAVED_EPISODES);
+    window.localStorage.setItem(SAVED_EPISODES_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+function deleteSavedEpisode(id: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const all = loadSavedEpisodes().filter((x) => x.id !== id);
+    window.localStorage.setItem(SAVED_EPISODES_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+const SCOPE_OPTIONS: Array<{
+  id: PodcastScope;
+  label: string;
+  emoji: string;
+  desc: string;
+  costHint: number;
+}> = [
+  { id: "chapter", label: "This Chapter", emoji: "📖", desc: "Full current chapter", costHint: 0.0015 },
+  { id: "section", label: "Current Pages", emoji: "📄", desc: "Immediate 5–6 pages", costHint: 0.001 },
+  { id: "selected_chapters", label: "Pick Chapters", emoji: "📑", desc: "Choose specific chapters", costHint: 0.0022 },
+  { id: "highlights", label: "My Highlights", emoji: "✨", desc: "Your notes & quotes", costHint: 0.0015 },
+  { id: "whole_book", label: "Whole Book", emoji: "📚", desc: "Complete book overview", costHint: 0.0038 },
+];
+
 const STYLE_PILLS: Array<{ id: PodcastStyle; label: string; emoji: string }> = [
   { id: "deep_dive", label: "Deep Dive", emoji: "🎙️" },
-  { id: "quick_recap", label: "Quick Recap", emoji: "⚡" },
+  { id: "quick_recap", label: "Recap", emoji: "⚡" },
   { id: "debate", label: "Debate", emoji: "⚖️" },
+  { id: "coach", label: "Coach", emoji: "🎯" },
+];
+
+const LENGTH_OPTIONS: Array<{
+  id: PodcastLength;
+  label: string;
+  mins: string;
+  mult: number;
+}> = [
+  { id: "short", label: "Quick", mins: "~2m", mult: 0.75 },
+  { id: "standard", label: "Standard", mins: "~4m", mult: 1.0 },
+  { id: "extended", label: "Extended", mins: "~8m", mult: 1.65 },
+  { id: "long", label: "Full Show", mins: "~13m", mult: 2.5 },
 ];
 
 export interface PodcastRuntimeUpdate {
@@ -68,9 +160,25 @@ export function ChapterPodcastStage({
   onRuntimeChange: (rt: PodcastRuntimeUpdate) => void;
   onToast: (msg: string) => void;
 }) {
+  // Builder controls
+  const [scope, setScope] = useState<PodcastScope>("chapter");
   const [style, setStyle] = useState<PodcastStyle>(initialStyle);
+  const [length, setLength] = useState<PodcastLength>(
+    initialStyle === "quick_recap" ? "short" : "standard",
+  );
+  const [customFocus, setCustomFocus] = useState("");
+  const [chapters, setChapters] = useState<PodcastChapterInfo[]>([]);
+  const [selectedChapters, setSelectedChapters] = useState<number[]>([]);
+  const [showBuilder, setShowBuilder] = useState(true);
+
+  // Saved local episodes (instant $0 replay)
+  const [savedEpisodes, setSavedEpisodes] = useState<SavedPodcastRecord[]>([]);
+  const [viewSavedList, setViewSavedList] = useState(false);
+
+  // Active playback state
   const [episode, setEpisode] = useState<ChapterPodcastPayload | null>(null);
   const [generating, setGenerating] = useState(false);
+  const [genStatus, setGenStatus] = useState("");
   const [genError, setGenError] = useState<string | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [turnIndex, setTurnIndex] = useState(0);
@@ -92,11 +200,44 @@ export function ChapterPodcastStage({
   const speedRef = useRef(speed);
   const duoRef = useRef(duoConfig);
   const activeTurnElRef = useRef<HTMLDivElement | null>(null);
+  // Shared in-flight map prevents duplicate concurrent requests for the same turn!
+  const inflightTtsRef = useRef<Map<string, Promise<StudioTtsClipResult>>>(
+    new Map(),
+  );
 
   episodeRef.current = episode;
   turnIdxRef.current = turnIndex;
   speedRef.current = speed;
   duoRef.current = duoConfig;
+
+  // Load book chapters & saved local episodes on mount
+  useEffect(() => {
+    if (!book) return;
+    const saved = loadSavedEpisodes(book.id);
+    setSavedEpisodes(saved);
+    let active = true;
+    if (studioHandle?.getPodcastChapters) {
+      void studioHandle.getPodcastChapters().then((list) => {
+        if (!active) return;
+        setChapters(list);
+        const curIdx = list.findIndex(
+          (c) => activePage >= c.startPage && activePage <= c.endPage,
+        );
+        if (curIdx >= 0) setSelectedChapters([curIdx]);
+        else if (list.length > 0) setSelectedChapters([0]);
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [activePage, book, studioHandle]);
+
+  const estimatedCost = useMemo(() => {
+    const s = SCOPE_OPTIONS.find((x) => x.id === scope)?.costHint ?? 0.0015;
+    const l = LENGTH_OPTIONS.find((x) => x.id === length)?.mult ?? 1;
+    const val = Math.max(0.0007, s * l);
+    return val < 0.001 ? "~$0.001" : `~$${val.toFixed(3)}`;
+  }, [length, scope]);
 
   const unlockAudio = useCallback(() => {
     for (const el of [audioARef.current, audioBRef.current]) {
@@ -104,11 +245,14 @@ export function ChapterPodcastStage({
       try {
         el.muted = true;
         el.src = SILENT_WAV;
-        void el.play().then(() => {
-          if (el.src === SILENT_WAV) el.muted = false;
-        }).catch(() => {
-          el.muted = false;
-        });
+        void el
+          .play()
+          .then(() => {
+            if (el.src === SILENT_WAV) el.muted = false;
+          })
+          .catch(() => {
+            el.muted = false;
+          });
       } catch {}
     }
   }, []);
@@ -131,15 +275,71 @@ export function ChapterPodcastStage({
     return speaker === "B" ? duoRef.current.hostB : duoRef.current.hostA;
   }, []);
 
-  // Parallel 3-worker advance buffer across ALL turns of the generated episode
-  const bufferAllTurns = useCallback(
-    async (ep: ChapterPodcastPayload, myGen: number) => {
-      let tok: string | null = null;
-      if (idTokenGetter) {
-        try {
-          tok = await idTokenGetter(false);
-        } catch {}
+  // Deduplicated, generous-timeout (38s) single-turn voice fetcher so Edge retries never abort early
+  const fetchTurnClip = useCallback(
+    async (
+      text: string,
+      voice: string,
+      spd: number,
+      maxAttempts = 3,
+    ): Promise<StudioTtsClipResult> => {
+      const mem = peekMemoryTtsClip(voice, spd, text);
+      if (mem) return mem;
+      const key = `${voice}|${spd}|${text}`;
+      const existing = inflightTtsRef.current.get(key);
+      if (existing) return existing;
+
+      const promise = (async () => {
+        let lastErr: unknown = null;
+        let forceRef = false;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          let tok: string | null = null;
+          if (idTokenGetter) {
+            try {
+              tok = await idTokenGetter(forceRef);
+            } catch {}
+          }
+          try {
+            return await fetchOrCacheStudioTts({
+              text,
+              voice,
+              speed: spd,
+              idToken: tok,
+              bookId: book?.id,
+              timeoutMs: 38_000,
+            });
+          } catch (err) {
+            lastErr = err;
+            const status = (err as { status?: number })?.status;
+            if (status === 401 && !forceRef) {
+              forceRef = true;
+              continue;
+            }
+            if (attempt < maxAttempts - 1) {
+              await new Promise((r) => setTimeout(r, 550 + attempt * 750));
+            }
+          }
+        }
+        throw lastErr instanceof Error
+          ? lastErr
+          : new Error("Temporary voice hiccup — tap Retry Turn");
+      })();
+
+      inflightTtsRef.current.set(key, promise);
+      try {
+        return await promise;
+      } finally {
+        if (inflightTtsRef.current.get(key) === promise) {
+          inflightTtsRef.current.delete(key);
+        }
       }
+    },
+    [book?.id, idTokenGetter],
+  );
+
+  // Smooth staggered 2-worker prefetcher starting strictly AFTER the currently playing turn
+  const bufferAheadTurns = useCallback(
+    async (ep: ChapterPodcastPayload, startFromIdx: number, myGen: number) => {
       const spd = speedRef.current;
       const updateCount = () => {
         if (myGen !== genRef.current) return;
@@ -151,11 +351,17 @@ export function ChapterPodcastStage({
       };
       updateCount();
 
-      let cursor = 0;
-      const worker = async () => {
-        while (cursor < ep.turns.length) {
+      // Build ordered queue starting from startFromIdx + 1, then wrapping any earlier unbuffered turns
+      const queue: number[] = [];
+      for (let i = startFromIdx + 1; i < ep.turns.length; i++) queue.push(i);
+      for (let i = 0; i < startFromIdx; i++) queue.push(i);
+
+      let pos = 0;
+      const worker = async (wIdx: number) => {
+        if (wIdx > 0) await new Promise((r) => setTimeout(r, 320 * wIdx));
+        while (pos < queue.length) {
           if (myGen !== genRef.current) return;
-          const idx = cursor++;
+          const idx = queue[pos++];
           const turn = ep.turns[idx];
           if (!turn) return;
           const v = voiceForTurn(turn.speaker);
@@ -164,23 +370,15 @@ export function ChapterPodcastStage({
             continue;
           }
           try {
-            await fetchOrCacheStudioTts({
-              text: turn.text,
-              voice: v,
-              speed: spd,
-              idToken: tok,
-              bookId: book?.id,
-              timeoutMs: 14_000,
-            });
+            await fetchTurnClip(turn.text, v, spd, 2);
             updateCount();
           } catch {}
         }
       };
 
-      // Use 2 gentle parallel workers so Vercel never trips Edge TTS ECONNRESET bursts
-      await Promise.all([worker(), worker()]);
+      await Promise.all([worker(0), worker(1)]);
     },
-    [book?.id, idTokenGetter, voiceForTurn],
+    [fetchTurnClip, voiceForTurn],
   );
 
   const playTurn = useCallback(
@@ -210,48 +408,30 @@ export function ChapterPodcastStage({
       const memHit = peekMemoryTtsClip(v, spd, turn.text);
       setLoadingTurn(!memHit);
 
+      // Immediately warm the NEXT turn in parallel (staggered 220ms) while fetching this turn!
+      if (!memHit && idx + 1 < ep.turns.length) {
+        const nxt = ep.turns[idx + 1];
+        const nv = voiceForTurn(nxt.speaker);
+        if (!peekMemoryTtsClip(nv, spd, nxt.text)) {
+          window.setTimeout(() => {
+            if (myGen === genRef.current) {
+              void fetchTurnClip(nxt.text, nv, spd, 2).catch(() => {});
+            }
+          }, 220);
+        }
+      }
+
       let clip: StudioTtsClipResult | null = memHit;
       if (!clip) {
-        let lastErr: unknown = null;
-        let forceRef = false;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          if (myGen !== genRef.current) return;
-          let tok: string | null = null;
-          if (idTokenGetter) {
-            try {
-              tok = await idTokenGetter(forceRef);
-            } catch {}
-          }
-          try {
-            clip = await fetchOrCacheStudioTts({
-              text: turn.text,
-              voice: v,
-              speed: spd,
-              idToken: tok,
-              bookId: book?.id,
-              timeoutMs: 16_000,
-            });
-            break;
-          } catch (err) {
-            lastErr = err;
-            const status = (err as { status?: number })?.status;
-            if (status === 401 && !forceRef) {
-              forceRef = true;
-              continue;
-            }
-            if (attempt < 2) {
-              await new Promise((r) => setTimeout(r, 450 + attempt * 650));
-            }
-          }
-        }
-        if (!clip) {
+        try {
+          clip = await fetchTurnClip(turn.text, v, spd, 3);
+        } catch (err) {
           if (myGen !== genRef.current) return;
           setLoadingTurn(false);
-          // Keep the full generated 12-turn transcript visible! Show inline audio retry banner only.
           setAudioError(
-            lastErr instanceof Error
-              ? lastErr.message
-              : "Temporary voice connection hiccup — tap Retry Turn",
+            err instanceof Error
+              ? err.message
+              : "Temporary voice hiccup — tap Retry Turn",
           );
           stopAudio();
           return;
@@ -262,7 +442,6 @@ export function ChapterPodcastStage({
       setLoadingTurn(false);
       startsRef.current = clip.wordStarts;
 
-      // Ping-pong to alternate <audio> slot for crisp zero-click turn handoff
       const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
       const prevEl = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
       const nextEl = nextSlot === 0 ? audioARef.current : audioBRef.current;
@@ -291,7 +470,7 @@ export function ChapterPodcastStage({
           void playTurn(idx + 1, ep);
         } else {
           stopAudio();
-          onToast("🎙️ Chapter Podcast finished!");
+          onToast("🎙️ Podcast episode finished!");
         }
       };
       nextEl.onerror = () => {
@@ -309,13 +488,13 @@ export function ChapterPodcastStage({
         onRuntimeChange({ playing: false, speakerRole: turn.speaker, wordPulse: 0 });
       }
 
-      // Kick parallel buffering for all remaining turns right away
-      void bufferAllTurns(ep, myGen);
+      // Kick smooth background prefetcher for remaining turns (never collides with current turn!)
+      void bufferAheadTurns(ep, idx, myGen);
     },
-    [book?.id, bufferAllTurns, idTokenGetter, onRuntimeChange, onToast, stopAudio, voiceForTurn],
+    [bufferAheadTurns, fetchTurnClip, onRuntimeChange, onToast, stopAudio, voiceForTurn],
   );
 
-  // Word-by-word karaoke sync for active podcast turn
+  // Word-by-word karaoke sync
   useEffect(() => {
     if (!playing) return;
     let raf = 0;
@@ -343,84 +522,13 @@ export function ChapterPodcastStage({
     return () => cancelAnimationFrame(raf);
   }, [playing, onRuntimeChange]);
 
-  // Keep active turn centered in scrollable podcast transcript
   useEffect(() => {
     if (activeTurnElRef.current) {
       activeTurnElRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, [turnIndex]);
 
-  // Generate episode via /api/ai/chapter-podcast
-  const generateEpisode = useCallback(
-    async (targetStyle: PodcastStyle, forceRefresh = false) => {
-      if (!book || !studioHandle) return;
-      stopAudio();
-      studioHandle.stop();
-      unlockAudio();
-      setStyle(targetStyle);
-      setGenerating(true);
-      setGenError(null);
-      setAudioError(null);
-      setBufferedTurns(0);
-      setTurnIndex(0);
-      setWordIndex(-1);
-
-      try {
-        const excerpt = await studioHandle.extractChapterExcerpt(activePage, 6200);
-        if (!excerpt || excerpt.length < 80) {
-          throw new Error("Could not read enough text on this page to script a discussion.");
-        }
-        const headers: Record<string, string> = { "Content-Type": "application/json" };
-        if (idTokenGetter) {
-          try {
-            const tok = await idTokenGetter(false);
-            if (tok) headers.Authorization = `Bearer ${tok}`;
-          } catch {}
-        }
-        const res = await fetch("/api/ai/chapter-podcast", {
-          method: "POST",
-          headers,
-          body: JSON.stringify({
-            bookTitle: book.title,
-            authors: book.authors ?? [],
-            chapterTitle,
-            page: activePage,
-            excerpt,
-            hostAName: duoRef.current.hostA,
-            hostBName: duoRef.current.hostB,
-            style: targetStyle,
-            forceRefresh,
-          }),
-        });
-        const data = (await res.json()) as Partial<ChapterPodcastPayload> & {
-          ok?: boolean;
-          error?: string;
-        };
-        if (!res.ok || !data.ok || !Array.isArray(data.turns) || !data.turns.length) {
-          throw new Error(data.error || `Podcast API HTTP ${res.status}`);
-        }
-        const payload: ChapterPodcastPayload = {
-          episodeTitle: data.episodeTitle || `Unpacking ${chapterTitle || book.title}`,
-          hook: data.hook || "",
-          style: targetStyle,
-          takeaways: data.takeaways ?? [],
-          turns: data.turns,
-        };
-        setEpisode(payload);
-        episodeRef.current = payload;
-        setGenerating(false);
-        void playTurn(0, payload);
-      } catch (err) {
-        setGenerating(false);
-        setGenError(err instanceof Error ? err.message : "Could not generate episode");
-      }
-    },
-    [activePage, book, chapterTitle, idTokenGetter, playTurn, stopAudio, studioHandle, unlockAudio],
-  );
-
-  // Auto-generate when mounted
   useEffect(() => {
-    void generateEpisode(initialStyle, false);
     return () => {
       genRef.current += 1;
       for (const el of [audioARef.current, audioBRef.current]) {
@@ -434,8 +542,208 @@ export function ChapterPodcastStage({
         if (u) URL.revokeObjectURL(u);
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const launchSavedEpisode = useCallback(
+    (rec: SavedPodcastRecord) => {
+      stopAudio();
+      studioHandle?.stop();
+      unlockAudio();
+      setEpisode(rec.payload);
+      episodeRef.current = rec.payload;
+      setScope(rec.payload.scope);
+      setStyle(rec.payload.style);
+      setLength(rec.payload.length);
+      setCustomFocus(rec.customFocus);
+      setShowBuilder(false);
+      setViewSavedList(false);
+      setGenError(null);
+      setAudioError(null);
+      setTurnIndex(0);
+      setWordIndex(-1);
+      onToast("⚡ Loaded saved episode ($0 AI credits)");
+      void playTurn(0, rec.payload);
+    },
+    [onToast, playTurn, stopAudio, studioHandle, unlockAudio],
+  );
+
+  const generateEpisode = useCallback(
+    async (
+      overrides?: {
+        scope?: PodcastScope;
+        style?: PodcastStyle;
+        length?: PodcastLength;
+        forceRefresh?: boolean;
+      },
+    ) => {
+      if (!book || !studioHandle) return;
+      const targetScope = overrides?.scope ?? scope;
+      const targetStyle = overrides?.style ?? style;
+      const targetLength = overrides?.length ?? length;
+      const forceRefresh = Boolean(overrides?.forceRefresh);
+
+      stopAudio();
+      studioHandle.stop();
+      unlockAudio();
+      setScope(targetScope);
+      setStyle(targetStyle);
+      setLength(targetLength);
+      setShowBuilder(false);
+      setViewSavedList(false);
+      setGenerating(true);
+      setGenError(null);
+      setAudioError(null);
+      setBufferedTurns(0);
+      setTurnIndex(0);
+      setWordIndex(-1);
+
+      try {
+        let excerpt = "";
+        let scopeLabel = chapterTitle || `Page ${activePage}`;
+
+        if (targetScope === "highlights") {
+          setGenStatus("Gathering your highlights, boxes & book notes…");
+          if (!userId) {
+            throw new Error("Sign in to build a podcast from your Highlights & Notes.");
+          }
+          const notes = await listBookNotes(userId, book.id);
+          const sorted = [...notes].sort(
+            (a, b) => (a.anchor?.page ?? 0) - (b.anchor?.page ?? 0),
+          );
+          const lines: string[] = [];
+          for (const n of sorted) {
+            const pg = n.anchor?.page ? `p.${n.anchor.page}` : "";
+            const ch = n.anchor?.chapter_title ? `${n.anchor.chapter_title}` : "";
+            const tag = [ch, pg, n.type].filter(Boolean).join(" · ");
+            const q = (n.quote ?? "").trim();
+            const b = (n.body ?? "").trim();
+            if (!q && !b) continue;
+            lines.push(
+              `[${tag}] ${q ? `"${q}"` : ""}${q && b ? " — Reader note: " : ""}${b}`,
+            );
+          }
+          excerpt = lines.join("\n\n").slice(0, 19500);
+          scopeLabel = `My ${lines.length} Highlights & Notes`;
+          if (excerpt.length < 60) {
+            throw new Error(
+              "You don't have enough highlights or notes in this book yet — highlight a few passages first, or choose Full Chapter / Whole Book!",
+            );
+          }
+        } else {
+          setGenStatus(
+            targetScope === "whole_book"
+              ? "Sampling chapters across the entire book…"
+              : targetScope === "selected_chapters"
+                ? "Reading your selected chapters…"
+                : targetScope === "chapter"
+                  ? "Reading the full current chapter…"
+                  : `Reading pages around p.${activePage}…`,
+          );
+          const mat = await studioHandle.extractPodcastMaterial({
+            scope: targetScope,
+            anchorPage: activePage,
+            selectedChapterIndices: selectedChapters,
+          });
+          excerpt = mat.excerpt;
+          scopeLabel = mat.scopeLabel || scopeLabel;
+        }
+
+        if (!excerpt || excerpt.length < 60) {
+          throw new Error("Could not extract enough readable text for this selection.");
+        }
+
+        setGenStatus(
+          targetLength === "long"
+            ? `Scripting ${duoRef.current.hostA} & ${duoRef.current.hostB}'s 2-act full studio show…`
+            : `Scripting ${duoRef.current.hostA} & ${duoRef.current.hostB}'s conversation…`,
+        );
+
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (idTokenGetter) {
+          try {
+            const tok = await idTokenGetter(false);
+            if (tok) headers.Authorization = `Bearer ${tok}`;
+          } catch {}
+        }
+
+        const res = await fetch("/api/ai/chapter-podcast", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            bookTitle: book.title,
+            authors: book.authors ?? [],
+            chapterTitle,
+            page: activePage,
+            excerpt,
+            hostAName: duoRef.current.hostA,
+            hostBName: duoRef.current.hostB,
+            style: targetStyle,
+            scope: targetScope,
+            scopeLabel,
+            length: targetLength,
+            customFocus: customFocus.trim(),
+            forceRefresh,
+          }),
+        });
+        const data = (await res.json()) as Partial<ChapterPodcastPayload> & {
+          ok?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !data.ok || !Array.isArray(data.turns) || !data.turns.length) {
+          throw new Error(data.error || `Podcast API HTTP ${res.status}`);
+        }
+        const payload: ChapterPodcastPayload = {
+          episodeTitle: data.episodeTitle || `Unpacking ${scopeLabel}`,
+          hook: data.hook || "",
+          style: data.style ?? targetStyle,
+          scope: data.scope ?? targetScope,
+          scopeLabel: data.scopeLabel || scopeLabel,
+          length: data.length ?? targetLength,
+          estimatedMinutes: data.estimatedMinutes ?? 4,
+          takeaways: data.takeaways ?? [],
+          turns: data.turns,
+        };
+
+        const rec: SavedPodcastRecord = {
+          id: `pod_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          bookId: book.id,
+          createdAt: Date.now(),
+          hostA: duoRef.current.hostA,
+          hostB: duoRef.current.hostB,
+          customFocus: customFocus.trim(),
+          payload,
+        };
+        saveEpisodeToLocal(rec);
+        setSavedEpisodes(loadSavedEpisodes(book.id));
+
+        setEpisode(payload);
+        episodeRef.current = payload;
+        setGenerating(false);
+        setGenStatus("");
+        void playTurn(0, payload);
+      } catch (err) {
+        setGenerating(false);
+        setGenStatus("");
+        setGenError(err instanceof Error ? err.message : "Could not generate episode");
+      }
+    },
+    [
+      activePage,
+      book,
+      chapterTitle,
+      customFocus,
+      idTokenGetter,
+      length,
+      playTurn,
+      scope,
+      selectedChapters,
+      stopAudio,
+      studioHandle,
+      style,
+      unlockAudio,
+      userId,
+    ],
+  );
 
   const handleTogglePlay = useCallback(() => {
     const el = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
@@ -471,7 +779,7 @@ export function ChapterPodcastStage({
           type: "highlight",
           color: "gold",
           quote: turn.text,
-          body: `🎙️ AI Chapter Podcast (${hostName})`,
+          body: `🎙️ AI Podcast (${hostName} · ${episodeRef.current?.scopeLabel ?? chapterTitle})`,
           anchor: {
             ...emptyAnchor("pdf"),
             page: activePage,
@@ -486,6 +794,16 @@ export function ChapterPodcastStage({
     [activePage, book, chapterTitle, duoConfig.hostA, duoConfig.hostB, onToast, userId],
   );
 
+  const toggleChapterSelection = (idx: number) => {
+    setSelectedChapters((prev) =>
+      prev.includes(idx)
+        ? prev.length > 1
+          ? prev.filter((x) => x !== idx)
+          : prev
+        : [...prev, idx].sort((a, b) => a - b),
+    );
+  };
+
   const curTurn = episode?.turns[turnIndex] ?? null;
   const activeSpeaker = curTurn?.speaker ?? "A";
 
@@ -494,14 +812,24 @@ export function ChapterPodcastStage({
       <audio ref={audioARef} preload="auto" playsInline className="hidden" />
       <audio ref={audioBRef} preload="auto" playsInline className="hidden" />
 
-      {/* Left Studio Desk Card */}
-      <div className="flex flex-col justify-between gap-3 rounded-2xl border border-white/14 bg-slate-950/75 p-4 backdrop-blur-xl md:col-span-5">
-        <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/40 bg-violet-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-violet-200">
-              <Radio size={10} className={playing ? "animate-pulse" : ""} />
-              AI Chapter Podcast
-            </span>
+      {/* LEFT CARD: Either Studio Episode Builder OR Active On-Air Desk */}
+      <div className="flex min-h-0 flex-col justify-between gap-2.5 overflow-y-auto rounded-2xl border border-white/14 bg-slate-950/78 p-4 backdrop-blur-xl md:col-span-5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-400/40 bg-violet-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-violet-200">
+            <Radio size={10} className={playing ? "animate-pulse" : ""} />
+            {showBuilder ? "Podcast Studio Builder" : "On Air · AI Podcast"}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {episode && (
+              <button
+                type="button"
+                onClick={() => setShowBuilder((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-full border border-indigo-400/35 bg-indigo-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-indigo-100 hover:bg-indigo-500/35"
+              >
+                <SlidersHorizontal size={10} />
+                {showBuilder ? "Now Playing" : "Configure"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -511,173 +839,358 @@ export function ChapterPodcastStage({
               className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/8 px-2.5 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/18"
             >
               <BookOpen size={10} />
-              Back to Book
+              Book
             </button>
-          </div>
-
-          {/* Style Switcher */}
-          <div className="grid grid-cols-3 gap-1">
-            {STYLE_PILLS.map((sp) => (
-              <button
-                key={sp.id}
-                type="button"
-                disabled={generating}
-                onClick={() => void generateEpisode(sp.id, false)}
-                className={
-                  "rounded-xl border py-1.5 text-[11px] font-semibold transition-all " +
-                  (style === sp.id
-                    ? "border-indigo-400/60 bg-indigo-500/30 text-white"
-                    : "border-white/10 bg-white/5 text-white/65 hover:bg-white/12 hover:text-white")
-                }
-              >
-                {sp.emoji} {sp.label}
-              </button>
-            ))}
-          </div>
-
-          <div>
-            <h2 className="font-serif text-lg font-bold leading-snug text-white sm:text-xl">
-              {generating
-                ? `Preparing ${chapterTitle || "Chapter"} Deep Dive…`
-                : episode?.episodeTitle || chapterTitle || book?.title}
-            </h2>
-            <p className="mt-1 text-xs leading-relaxed text-white/60">
-              {generating
-                ? `${duoConfig.hostA} & ${duoConfig.hostB} are reading pages around p.${activePage} and scripting a natural conversation…`
-                : episode?.hook || `${book?.title} · Page ${activePage}`}
-            </p>
           </div>
         </div>
 
-        {/* Live Co-Host Avatars */}
-        <div className="grid grid-cols-2 gap-2.5">
-          {(["A", "B"] as const).map((role) => {
-            const name = role === "A" ? duoConfig.hostA : duoConfig.hostB;
-            const isTalking = playing && activeSpeaker === role;
-            const accent =
-              role === "A"
-                ? isTalking
-                  ? "border-sky-400/75 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.35)]"
-                  : "border-white/10 bg-white/5"
-                : isTalking
-                  ? "border-amber-400/75 bg-amber-500/20 shadow-[0_0_24px_rgba(251,191,36,0.35)]"
-                  : "border-white/10 bg-white/5";
-            return (
-              <div
-                key={role}
-                className={`flex items-center gap-2.5 rounded-xl border p-2.5 transition-all duration-300 ${accent}`}
-              >
-                <div
-                  className={
-                    "flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white " +
-                    (role === "A"
-                      ? "bg-gradient-to-br from-sky-400 to-indigo-600"
-                      : "bg-gradient-to-br from-amber-400 to-rose-500")
-                  }
-                >
-                  {name.slice(0, 2).toUpperCase()}
+        {showBuilder ? (
+          /* ================= STUDIO EPISODE BUILDER ================= */
+          <div className="flex flex-1 flex-col justify-between gap-2.5">
+            <div className="space-y-2.5">
+              {/* 1. Scope Picker */}
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-white/55">
+                  1. What Should {duoConfig.hostA} &amp; {duoConfig.hostB} Cover?
                 </div>
-                <div className="min-w-0">
-                  <div className="truncate text-xs font-bold text-white">{name}</div>
-                  <div className="text-[10px] text-white/60">
-                    {isTalking ? "🎙️ Speaking…" : `Host ${role}`}
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {SCOPE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setScope(opt.id)}
+                      className={
+                        "flex flex-col items-start rounded-xl border px-2.5 py-1.5 text-left transition-all " +
+                        (scope === opt.id
+                          ? "border-indigo-400/70 bg-indigo-500/25 text-white shadow-[0_0_16px_rgba(99,102,241,0.28)]"
+                          : "border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/10 hover:text-white")
+                      }
+                    >
+                      <span className="text-[11px] font-bold">
+                        {opt.emoji} {opt.label}
+                      </span>
+                      <span className="line-clamp-1 text-[9.5px] text-white/50">
+                        {opt.desc}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Multi-Chapter Picker when "Pick Chapters" is chosen */}
+                {scope === "selected_chapters" && (
+                  <div className="mt-1.5 max-h-28 space-y-1 overflow-y-auto rounded-xl border border-white/12 bg-black/40 p-1.5">
+                    {chapters.length === 0 ? (
+                      <div className="px-2 py-1 text-[10px] text-white/50">
+                        Loading book chapters…
+                      </div>
+                    ) : (
+                      chapters.map((ch) => {
+                        const checked = selectedChapters.includes(ch.index);
+                        return (
+                          <button
+                            key={ch.index}
+                            type="button"
+                            onClick={() => toggleChapterSelection(ch.index)}
+                            className={
+                              "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1 text-left text-[11px] transition-colors " +
+                              (checked
+                                ? "bg-indigo-500/30 font-semibold text-white"
+                                : "text-white/65 hover:bg-white/8")
+                            }
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={
+                                  "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border " +
+                                  (checked
+                                    ? "border-indigo-300 bg-indigo-500 text-white"
+                                    : "border-white/25")
+                                }
+                              >
+                                {checked && <Check size={9} strokeWidth={3} />}
+                              </span>
+                              <span className="truncate">{ch.title}</span>
+                            </span>
+                            <span className="shrink-0 font-mono text-[9.5px] text-white/45">
+                              p.{ch.startPage}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
+                )}
+              </div>
+
+              {/* 2. Conversation Style */}
+              <div>
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-white/55">
+                  2. Conversation Style
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {STYLE_PILLS.map((sp) => (
+                    <button
+                      key={sp.id}
+                      type="button"
+                      onClick={() => setStyle(sp.id)}
+                      className={
+                        "rounded-xl border py-1.5 text-[10.5px] font-semibold transition-all " +
+                        (style === sp.id
+                          ? "border-violet-400/70 bg-violet-500/28 text-white"
+                          : "border-white/10 bg-white/[0.04] text-white/65 hover:bg-white/10 hover:text-white")
+                      }
+                    >
+                      {sp.emoji} {sp.label}
+                    </button>
+                  ))}
                 </div>
               </div>
-            );
-          })}
-        </div>
 
-        {/* Key Takeaways */}
-        {episode && episode.takeaways.length > 0 && (
-          <div className="rounded-xl border border-white/10 bg-white/[0.04] p-2.5">
-            <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-amber-200/80">
-              Key Takeaways
+              {/* 3. Episode Length */}
+              <div>
+                <div className="mb-1 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-white/55">
+                  <span className="inline-flex items-center gap-1">
+                    <Clock size={10} /> 3. Episode Length
+                  </span>
+                  <span className="font-mono text-[9.5px] font-normal text-emerald-300/90">
+                    Est. AI: {estimatedCost} · Voices Free
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {LENGTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setLength(opt.id)}
+                      className={
+                        "flex flex-col items-center rounded-xl border py-1.5 transition-all " +
+                        (length === opt.id
+                          ? "border-sky-400/70 bg-sky-500/25 text-white"
+                          : "border-white/10 bg-white/[0.04] text-white/65 hover:bg-white/10 hover:text-white")
+                      }
+                    >
+                      <span className="text-[10.5px] font-bold">{opt.label}</span>
+                      <span className="text-[9.5px] text-white/55">{opt.mins}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 4. Optional Custom Focus */}
+              <div>
+                <input
+                  type="text"
+                  value={customFocus}
+                  onChange={(e) => setCustomFocus(e.target.value)}
+                  maxLength={240}
+                  placeholder="Optional focus (e.g. practical habits, leadership lessons, quiz me…)"
+                  className="w-full rounded-xl border border-white/12 bg-black/45 px-3 py-1.5 text-[11px] text-white placeholder:text-white/38 focus:border-indigo-400/70 focus:outline-none"
+                />
+              </div>
             </div>
-            <ul className="space-y-1 text-[11px] leading-snug text-white/75">
-              {episode.takeaways.slice(0, 3).map((t, i) => (
-                <li key={i} className="flex items-start gap-1.5">
-                  <span className="text-indigo-300">•</span>
-                  <span className="line-clamp-2">{t}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
 
-        {/* Podcast Transport Controls */}
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/40 px-3 py-2">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={generating || turnIndex <= 0}
-              onClick={() => void playTurn(turnIndex - 1)}
-              aria-label="Previous turn"
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/8 text-white hover:bg-white/18 disabled:opacity-35"
-            >
-              <SkipBack size={13} />
-            </button>
-            <button
-              type="button"
-              disabled={generating || !episode}
-              onClick={handleTogglePlay}
-              aria-label={playing ? "Pause podcast" : "Play podcast"}
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-950 shadow-lg hover:scale-105 disabled:opacity-45"
-            >
-              {generating || loadingTurn ? (
-                <Loader2 size={16} className="animate-spin" />
-              ) : playing ? (
-                <Pause size={16} fill="currentColor" />
-              ) : (
-                <Play size={16} fill="currentColor" className="ml-0.5" />
-              )}
-            </button>
-            <button
-              type="button"
-              disabled={generating || !episode || turnIndex >= episode.turns.length - 1}
-              onClick={() => void playTurn(turnIndex + 1)}
-              aria-label="Next turn"
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/8 text-white hover:bg-white/18 disabled:opacity-35"
-            >
-              <SkipForward size={13} />
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2 text-[11px] text-white/65">
-            {episode && (
-              <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                {bufferedTurns}/{episode.turns.length} ready
-              </span>
-            )}
             <button
               type="button"
               disabled={generating}
-              onClick={() => void generateEpisode(style, true)}
-              title="Generate a fresh conversation angle"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/12 bg-white/8 text-white/80 hover:bg-white/18 disabled:opacity-40"
+              onClick={() => void generateEpisode({ forceRefresh: false })}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-500 via-violet-500 to-sky-500 py-2.5 text-xs font-bold text-white shadow-[0_8px_28px_rgba(99,102,241,0.4)] transition-transform hover:scale-[1.01] disabled:opacity-50"
             >
-              <RefreshCw size={12} className={generating ? "animate-spin" : ""} />
+              {generating ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              <span>
+                {generating
+                  ? "Building Episode…"
+                  : `Generate Podcast (${LENGTH_OPTIONS.find((x) => x.id === length)?.mins})`}
+              </span>
             </button>
           </div>
-        </div>
+        ) : (
+          /* ================= ACTIVE ON-AIR DESK ================= */
+          <>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                <span className="rounded-full border border-white/12 bg-white/8 px-2 py-0.5 font-semibold text-white/80">
+                  {episode?.scopeLabel || chapterTitle || `Page ${activePage}`}
+                </span>
+                {episode && (
+                  <span className="rounded-full border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 font-mono text-sky-200">
+                    ~{episode.estimatedMinutes} min · {episode.turns.length} turns
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <h2 className="font-serif text-lg font-bold leading-snug text-white sm:text-xl">
+                  {generating
+                    ? "Preparing Your Studio Episode…"
+                    : episode?.episodeTitle || chapterTitle || book?.title}
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-white/60">
+                  {generating
+                    ? genStatus || `${duoConfig.hostA} & ${duoConfig.hostB} are preparing…`
+                    : episode?.hook || `${book?.title} · Page ${activePage}`}
+                </p>
+              </div>
+            </div>
+
+            {/* Live Co-Host Avatars */}
+            <div className="grid grid-cols-2 gap-2.5">
+              {(["A", "B"] as const).map((role) => {
+                const name = role === "A" ? duoConfig.hostA : duoConfig.hostB;
+                const isTalking = playing && activeSpeaker === role;
+                const accent =
+                  role === "A"
+                    ? isTalking
+                      ? "border-sky-400/75 bg-sky-500/20 shadow-[0_0_24px_rgba(56,189,248,0.35)]"
+                      : "border-white/10 bg-white/5"
+                    : isTalking
+                      ? "border-amber-400/75 bg-amber-500/20 shadow-[0_0_24px_rgba(251,191,36,0.35)]"
+                      : "border-white/10 bg-white/5";
+                return (
+                  <div
+                    key={role}
+                    className={`flex items-center gap-2.5 rounded-xl border p-2.5 transition-all duration-300 ${accent}`}
+                  >
+                    <div
+                      className={
+                        "flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white " +
+                        (role === "A"
+                          ? "bg-gradient-to-br from-sky-400 to-indigo-600"
+                          : "bg-gradient-to-br from-amber-400 to-rose-500")
+                      }
+                    >
+                      {name.slice(0, 2).toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-bold text-white">{name}</div>
+                      <div className="text-[10px] text-white/60">
+                        {isTalking
+                          ? loadingTurn
+                            ? "Loading voice…"
+                            : "🎙️ Speaking…"
+                          : `Host ${role}`}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Key Takeaways */}
+            {episode && episode.takeaways.length > 0 && (
+              <div className="rounded-xl border border-white/10 bg-white/[0.04] p-2.5">
+                <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-amber-200/80">
+                  Key Takeaways
+                </div>
+                <ul className="space-y-1 text-[11px] leading-snug text-white/75">
+                  {episode.takeaways.slice(0, 4).map((t, i) => (
+                    <li key={i} className="flex items-start gap-1.5">
+                      <span className="text-indigo-300">•</span>
+                      <span className="line-clamp-2">{t}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Podcast Transport Controls */}
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/40 px-3 py-2">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={generating || turnIndex <= 0}
+                  onClick={() => void playTurn(turnIndex - 1)}
+                  aria-label="Previous turn"
+                  className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/8 text-white hover:bg-white/18 disabled:opacity-35"
+                >
+                  <SkipBack size={13} />
+                </button>
+                <button
+                  type="button"
+                  disabled={generating || !episode}
+                  onClick={handleTogglePlay}
+                  aria-label={playing ? "Pause podcast" : "Play podcast"}
+                  className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-slate-950 shadow-lg hover:scale-105 disabled:opacity-45"
+                >
+                  {generating || loadingTurn ? (
+                    <Loader2 size={16} className="animate-spin" />
+                  ) : playing ? (
+                    <Pause size={16} fill="currentColor" />
+                  ) : (
+                    <Play size={16} fill="currentColor" className="ml-0.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={generating || !episode || turnIndex >= episode.turns.length - 1}
+                  onClick={() => void playTurn(turnIndex + 1)}
+                  aria-label="Next turn"
+                  className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 bg-white/8 text-white hover:bg-white/18 disabled:opacity-35"
+                >
+                  <SkipForward size={13} />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 text-[11px] text-white/65">
+                {episode && (
+                  <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                    {bufferedTurns}/{episode.turns.length} ready
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={generating}
+                  onClick={() => void generateEpisode({ forceRefresh: true })}
+                  title="Generate a fresh angle with the same settings"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/12 bg-white/8 text-white/80 hover:bg-white/18 disabled:opacity-40"
+                >
+                  <RefreshCw size={12} className={generating ? "animate-spin" : ""} />
+                </button>
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Right Interactive Podcast Transcript */}
-      <div className="flex min-h-0 flex-col rounded-2xl border border-white/14 bg-slate-950/75 p-4 backdrop-blur-xl md:col-span-7">
-        <div className="mb-2.5 flex items-center justify-between border-b border-white/10 pb-2">
-          <div>
+      {/* RIGHT CARD: Live Transcript OR Saved Episodes Shelf */}
+      <div className="flex min-h-0 flex-col rounded-2xl border border-white/14 bg-slate-950/78 p-4 backdrop-blur-xl md:col-span-7">
+        <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-white/10 pb-2">
+          <div className="min-w-0">
             <div className="text-xs font-semibold text-white">
-              Live Podcast Conversation
+              {episode && !viewSavedList
+                ? "Live Podcast Conversation"
+                : savedEpisodes.length > 0
+                  ? `Saved Episodes for This Book (${savedEpisodes.length})`
+                  : "Your Personal Studio Desk"}
             </div>
             <div className="text-[10px] text-white/50">
-              Tap any turn to replay · Tap ✨ to save an insight to Book Notes
+              {episode && !viewSavedList
+                ? "Tap any turn to replay · Tap ✨ to save an insight to Book Notes"
+                : savedEpisodes.length > 0
+                  ? "Tap any saved episode to replay instantly ($0 AI credits) — or build a new one on the left"
+                  : "Pick a scope, style & duration on the left — Andrew & Ava will script and host it live"}
             </div>
           </div>
-          {episode && (
-            <span className="rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10px] text-white/75">
-              Turn {turnIndex + 1} / {episode.turns.length}
-            </span>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {episode && savedEpisodes.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setViewSavedList((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-full border border-white/14 bg-white/8 px-2.5 py-0.5 text-[10px] font-semibold text-white/85 hover:bg-white/18"
+              >
+                <History size={10} />
+                {viewSavedList ? "Transcript" : `Saved (${savedEpisodes.length})`}
+              </button>
+            )}
+            {episode && !viewSavedList && (
+              <span className="rounded-full bg-white/10 px-2 py-0.5 font-mono text-[10px] text-white/75">
+                Turn {turnIndex + 1} / {episode.turns.length}
+              </span>
+            )}
+          </div>
         </div>
 
         {audioError && (
@@ -698,25 +1211,34 @@ export function ChapterPodcastStage({
             <div className="flex h-full flex-col items-center justify-center gap-3 py-12 text-center">
               <Loader2 size={28} className="animate-spin text-indigo-400" />
               <div className="text-sm font-semibold text-white">
-                Scripting {duoConfig.hostA} &amp; {duoConfig.hostB}’s conversation…
+                {genStatus || `Scripting ${duoConfig.hostA} & ${duoConfig.hostB}’s conversation…`}
               </div>
               <p className="max-w-xs text-xs text-white/55">
-                Reading pages around p.{activePage} and distilling the strongest insights into natural back-and-forth dialogue.
+                Voices are 100% free neural audio and cache automatically so replaying later is instant.
               </p>
             </div>
           ) : genError ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 py-10 text-center">
               <p className="max-w-sm text-xs text-rose-300">{genError}</p>
-              <button
-                type="button"
-                onClick={() => void generateEpisode(style, true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-600"
-              >
-                <RefreshCw size={12} /> Try Again
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBuilder(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20"
+                >
+                  <SlidersHorizontal size={12} /> Adjust Settings
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void generateEpisode({ forceRefresh: true })}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-600"
+                >
+                  <RefreshCw size={12} /> Try Again
+                </button>
+              </div>
             </div>
-          ) : (
-            episode?.turns.map((turn, idx) => {
+          ) : episode && !viewSavedList ? (
+            episode.turns.map((turn, idx) => {
               const isCur = idx === turnIndex;
               const isSaved = savedTurns.has(idx);
               const hostName = turn.speaker === "B" ? duoConfig.hostB : duoConfig.hostA;
@@ -792,6 +1314,68 @@ export function ChapterPodcastStage({
                 </div>
               );
             })
+          ) : savedEpisodes.length > 0 ? (
+            savedEpisodes.map((rec) => (
+              <div
+                key={rec.id}
+                onClick={() => launchSavedEpisode(rec)}
+                className="group flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] p-3 transition-all hover:border-indigo-400/50 hover:bg-indigo-500/12"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/25 px-2 py-0.5 font-semibold text-indigo-200">
+                      <History size={9} /> {rec.payload.scopeLabel}
+                    </span>
+                    <span className="rounded-full bg-white/10 px-2 py-0.5 text-white/65">
+                      ~{rec.payload.estimatedMinutes}m · {rec.payload.turns.length} turns
+                    </span>
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-semibold text-emerald-300">
+                      Saved · Free Replay
+                    </span>
+                  </div>
+                  <div className="truncate text-sm font-bold text-white">
+                    {rec.payload.episodeTitle}
+                  </div>
+                  <p className="line-clamp-1 text-xs text-white/55">
+                    {rec.payload.hook}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span className="flex h-8 w-8 items-center justify-center rounded-full bg-white/12 text-white group-hover:bg-indigo-500">
+                    <Play size={12} fill="currentColor" className="ml-0.5" />
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      deleteSavedEpisode(rec.id);
+                      setSavedEpisodes(loadSavedEpisodes(book?.id));
+                    }}
+                    title="Delete saved episode"
+                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-white/50 hover:border-rose-400/40 hover:text-rose-300"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              </div>
+            ))
+          ) : (
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-10 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-indigo-400/35 bg-indigo-500/20 text-indigo-200">
+                <Radio size={22} />
+              </div>
+              <div className="text-sm font-bold text-white">
+                Build Your Custom Book Podcast
+              </div>
+              <p className="max-w-sm text-xs leading-relaxed text-white/60">
+                Choose <strong className="text-white/90">Whole Book</strong>,{" "}
+                <strong className="text-white/90">This Chapter</strong>,{" "}
+                <strong className="text-white/90">Pick Chapters</strong>, or{" "}
+                <strong className="text-white/90">My Highlights</strong> on the left — set the
+                duration from 2 to 13 minutes — and press{" "}
+                <strong className="text-indigo-200">Generate Podcast</strong>.
+              </p>
+            </div>
           )}
         </div>
       </div>

@@ -63,36 +63,100 @@ export async function handleDesktopUpload(
   const { ownerUid } = verified;
 
   const url = req.nextUrl;
-  const docId = (overrideDocId ?? url.searchParams.get("docId") ?? "").trim();
-  const fileName = (url.searchParams.get("fileName") ?? "book.pdf").trim();
-  const rawTitle =
+  const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
+  const isJsonFinalize = contentType.includes("application/json");
+
+  let docId = (overrideDocId ?? url.searchParams.get("docId") ?? "").trim();
+  let fileName = (url.searchParams.get("fileName") ?? "book.pdf").trim();
+  let rawTitle =
     (url.searchParams.get("title") ?? "").trim() ||
     fileName.replace(/\.pdf$/i, "");
-  const courseTag = (url.searchParams.get("course") ?? "").trim();
-  const fileSig = (req.headers.get("x-file-sig") ?? "").trim();
+  let courseTag = (url.searchParams.get("course") ?? "").trim();
+  let fileSig = (req.headers.get("x-file-sig") ?? "").trim();
+
+  let bookIdOverride = "";
+  let preUploadedUrl = "";
+  let preUploadedPublicId = "";
+  let extracted: {
+    pageCount: number;
+    text: string;
+    outline: Array<{ title: string; page: number; level?: number }>;
+  } = { pageCount: 0, text: "", outline: [] };
+  let pdfBuf: Buffer | null = null;
+
+  if (isJsonFinalize) {
+    let body: {
+      docId?: string;
+      bookId?: string;
+      fileName?: string;
+      title?: string;
+      course?: string;
+      fileSig?: string;
+      pdfUrl?: string;
+      pdfPublicId?: string;
+      pageCount?: number;
+      sampleText?: string;
+      outline?: Array<{ title?: string; page?: number; level?: number }>;
+    };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return NextResponse.json({ error: "Invalid JSON finalize body" }, { status: 400 });
+    }
+    docId = (overrideDocId ?? body.docId ?? docId).trim();
+    bookIdOverride = String(body.bookId ?? "").trim();
+    if (body.fileName) fileName = String(body.fileName).trim();
+    if (body.title) rawTitle = String(body.title).trim();
+    else if (body.fileName) rawTitle = fileName.replace(/\.pdf$/i, "");
+    if (body.course !== undefined) courseTag = String(body.course).trim();
+    if (body.fileSig) fileSig = String(body.fileSig).trim();
+    preUploadedUrl = String(body.pdfUrl ?? "").trim();
+    preUploadedPublicId = String(body.pdfPublicId ?? "").trim();
+
+    if (!preUploadedUrl || !preUploadedUrl.startsWith("https://")) {
+      return NextResponse.json(
+        { error: "Valid https pdfUrl is required for direct upload finalize" },
+        { status: 400 },
+      );
+    }
+    const cleanOutline = Array.isArray(body.outline)
+      ? body.outline
+          .map((item) => ({
+            title: String(item?.title ?? "").trim().slice(0, 180),
+            page: Math.max(1, Number(item?.page ?? 1) || 1),
+            level: Math.max(1, Math.min(4, Number(item?.level ?? 1) || 1)),
+          }))
+          .filter((item) => item.title.length > 0)
+          .slice(0, 200)
+      : [];
+    extracted = {
+      pageCount: Math.max(0, Number(body.pageCount ?? 0) || 0),
+      text: String(body.sampleText ?? "").trim().slice(0, 32000),
+      outline: cleanOutline,
+    };
+  } else {
+    try {
+      const ab = await req.arrayBuffer();
+      if (!ab || ab.byteLength < 100) {
+        return NextResponse.json(
+          { error: "Empty or invalid PDF payload" },
+          { status: 400 },
+        );
+      }
+      pdfBuf = Buffer.from(ab);
+    } catch (err) {
+      return NextResponse.json(
+        {
+          error: `Failed to read request body: ${err instanceof Error ? err.message : String(err)}`,
+        },
+        { status: 400 },
+      );
+    }
+  }
 
   if (!docId) {
     return NextResponse.json(
       { error: "docId query parameter is required" },
-      { status: 400 },
-    );
-  }
-
-  let pdfBuf: Buffer;
-  try {
-    const ab = await req.arrayBuffer();
-    if (!ab || ab.byteLength < 100) {
-      return NextResponse.json(
-        { error: "Empty or invalid PDF payload" },
-        { status: 400 },
-      );
-    }
-    pdfBuf = Buffer.from(ab);
-  } catch (err) {
-    return NextResponse.json(
-      {
-        error: `Failed to read request body: ${err instanceof Error ? err.message : String(err)}`,
-      },
       { status: 400 },
     );
   }
@@ -106,30 +170,38 @@ export async function handleDesktopUpload(
   const existingDoc = existingSnap.empty ? null : existingSnap.docs[0];
   const bookRef = existingDoc
     ? existingDoc.ref
-    : adminDb.collection("books").doc();
+    : bookIdOverride && /^[A-Za-z0-9_-]{8,64}$/.test(bookIdOverride)
+      ? adminDb.collection("books").doc(bookIdOverride)
+      : adminDb.collection("books").doc();
   const bookId = bookRef.id;
 
-  // 1. Upload raw PDF to Cloudinary
-  let uploadedPdf;
-  try {
-    uploadedPdf = await uploadBuffer({
-      buffer: pdfBuf,
-      folder: `my-library/books/${bookId}/pdf`,
-      public_id: `${bookId}-desktop-${Date.now()}`,
-      resource_type: "raw",
-      format: "pdf",
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[desktop-sync/upload] Cloudinary upload failed:", msg);
-    return NextResponse.json(
-      { error: `Cloudinary PDF upload failed: ${msg}` },
-      { status: 502 },
-    );
+  // 1. Use direct-uploaded Cloudinary URL if provided, else upload raw PDF buffer to Cloudinary
+  let uploadedPdf: { secure_url: string; public_id: string };
+  if (preUploadedUrl) {
+    uploadedPdf = {
+      secure_url: preUploadedUrl,
+      public_id: preUploadedPublicId || `${bookId}-desktop`,
+    };
+  } else {
+    try {
+      uploadedPdf = await uploadBuffer({
+        buffer: pdfBuf!,
+        folder: `my-library/books/${bookId}/pdf`,
+        public_id: `${bookId}-desktop-${Date.now()}`,
+        resource_type: "raw",
+        format: "pdf",
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[desktop-sync/upload] Cloudinary upload failed:", msg);
+      return NextResponse.json(
+        { error: `Cloudinary PDF upload failed: ${msg}` },
+        { status: 502 },
+      );
+    }
+    // 2. Extract first ~25 pages text, exact page count, and PDF outline directly from buffer
+    extracted = await extractPdfMetaFromBuffer(new Uint8Array(pdfBuf!), 25);
   }
-
-  // 2. Extract first ~25 pages text, exact page count, and PDF outline directly from buffer
-  const extracted = await extractPdfMetaFromBuffer(new Uint8Array(pdfBuf), 25);
 
   // 3. Run full My Library AI Fill classification + ISBN cover lookup (graceful fallback if unavailable)
   const bookFields: Record<string, unknown> = {
