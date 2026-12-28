@@ -165,20 +165,32 @@ export async function POST(req: NextRequest) {
       incomingText = msg.text.body.trim();
     } else if (msg.type === "audio" && msg.audio?.id) {
       isVoiceInput = true;
+      let audioErr: string | null = null;
       const media = await downloadWhatsAppMedia(msg.audio.id);
       if (media) {
-        const transcript = await transcribeIncomingAudio(
+        const tr = await transcribeIncomingAudio(
           media.buffer,
           media.mimeType,
         );
-        if (transcript) {
-          incomingText = transcript;
+        if (tr.text) {
+          incomingText = tr.text;
+        } else {
+          audioErr = tr.error;
         }
+      } else {
+        audioErr = "Meta media download returned empty";
       }
       if (!incomingText) {
+        await recordWebhookDebug({
+          lastReplyAtIso: new Date().toISOString(),
+          lastAudioError: audioErr || "Transcription failed",
+        });
+        const needsBalance = Boolean(audioErr && /0\.50|402|credits/i.test(audioErr));
         await sendWhatsAppText(
           sender,
-          "I received your voice note, but couldn't clearly make out the audio just now — mind sending it again or typing a quick line?",
+          needsBalance
+            ? "I received your voice note, Damilare, but *OpenRouter requires at least $0.50 in credits* before it allows audio transcription (your balance is currently below $0.50).\n\nTop up OpenRouter (or add a free `GROQ_API_KEY` in Vercel) and voice notes will work cleanly right away!"
+            : "I received your voice note, but hit a quick glitch transcribing the audio just now — mind sending it again or typing a quick line?",
         );
         continue;
       }

@@ -518,17 +518,177 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   };
 }
 
-/** Transcribe a WhatsApp incoming voice note (.ogg/.mp4/.mp3) via OpenAI Whisper OR OpenRouter Gemini Audio! */
+/**
+ * Transcribe a WhatsApp incoming voice note (.ogg/.mp4/.mp3) cleanly with multi-provider cascade:
+ * 1. Groq Whisper Large v3 Turbo (free tier, 0.3s, ultra-accurate on WhatsApp .ogg & accents)
+ * 2. Direct Google Gemini API (GEMINI_API_KEY, free tier, native .ogg)
+ * 3. OpenRouter Gemini Audio (requires >= $0.50 OpenRouter balance; uses reasoning=none!)
+ * 4. Direct OpenAI Whisper-1 fallback
+ */
 export async function transcribeIncomingAudio(
   audioBuffer: Buffer,
   mimeType = "audio/ogg",
-): Promise<string | null> {
+): Promise<{ text: string | null; error: string | null }> {
+  const cleanMime = (mimeType || "audio/ogg").split(";")[0].trim();
+  const ext = cleanMime.includes("mp4") || cleanMime.includes("m4a")
+    ? "m4a"
+    : cleanMime.includes("mpeg") || cleanMime.includes("mp3")
+      ? "mp3"
+      : cleanMime.includes("wav")
+        ? "wav"
+        : "ogg";
+  const errors: string[] = [];
+
+  // Path 1: Groq Whisper Large v3 Turbo (FREE tier, 0.3s, handles WhatsApp OGG/Opus natively!)
+  const groqKey = process.env.GROQ_API_KEY?.trim() || "";
+  if (groqKey) {
+    try {
+      const form = new FormData();
+      form.append(
+        "file",
+        new Blob([new Uint8Array(audioBuffer)], { type: cleanMime || "audio/ogg" }),
+        `voice.${ext}`,
+      );
+      form.append("model", "whisper-large-v3-turbo");
+      form.append("response_format", "json");
+      form.append(
+        "prompt",
+        "Personal reading, spiritual growth, and life accountability voice note in clear English.",
+      );
+      const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${groqKey}` },
+        body: form,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { text?: string };
+        if (data.text?.trim()) return { text: data.text.trim(), error: null };
+      } else {
+        const body = await res.text().catch(() => "");
+        errors.push(`Groq ${res.status}: ${body.slice(0, 120)}`);
+      }
+    } catch (e) {
+      errors.push(`Groq: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  // Path 2: Direct Google Gemini API (GEMINI_API_KEY / GOOGLE_GEMINI_API_KEY)
+  const gemKey =
+    process.env.GEMINI_API_KEY?.trim() ||
+    process.env.GOOGLE_GEMINI_API_KEY?.trim() ||
+    "";
+  if (gemKey) {
+    try {
+      const b64 = audioBuffer.toString("base64");
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(gemKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text: "Transcribe this WhatsApp voice note verbatim with accurate punctuation and spelling (including names, book titles, spiritual terms, and Nigerian or international English phrasing). Output ONLY the exact spoken transcript.",
+                  },
+                  {
+                    inline_data: {
+                      mime_type: cleanMime || "audio/ogg",
+                      data: b64,
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+      );
+      if (res.ok) {
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const txt = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (txt && txt.length > 1) return { text: txt, error: null };
+      } else {
+        const body = await res.text().catch(() => "");
+        errors.push(`Gemini ${res.status}: ${body.slice(0, 120)}`);
+      }
+    } catch (e) {
+      errors.push(`Gemini: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  // Path 3: OpenRouter Gemini Audio (note: OpenRouter enforces a $0.50 min balance for audio!)
   const directOai = process.env.OPENAI_API_KEY?.trim() || "";
+  const orKey =
+    process.env.OPENROUTER_API_KEY?.trim() ||
+    (directOai.startsWith("sk-or-") ? directOai : "");
+  if (orKey) {
+    const fmt = ext === "m4a" ? "mp4" : ext;
+    const b64 = audioBuffer.toString("base64");
+    for (const model of [
+      "google/gemini-3.8-flash",
+      "google/gemini-4-hydrogen",
+      "google/gemini-4-neon",
+    ]) {
+      try {
+        const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${orKey}`,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://my-library-gold.vercel.app",
+            "X-Title": "My Library Studio",
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: 1200,
+            reasoning: { effort: "none" },
+            messages: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text: "Transcribe this WhatsApp voice note verbatim with accurate punctuation and spelling (including names, book titles, spiritual terms, and Nigerian or international English phrasing). Output ONLY the exact spoken transcript with no commentary.",
+                  },
+                  {
+                    type: "input_audio",
+                    input_audio: { data: b64, format: fmt },
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string } }>;
+          };
+          const txt = data.choices?.[0]?.message?.content?.trim();
+          if (txt && txt.length > 1) return { text: txt, error: null };
+        } else {
+          const errBody = await res.text().catch(() => "");
+          errors.push(`OpenRouter ${model} (${res.status}): ${errBody.slice(0, 160)}`);
+          // If balance < $0.50 gate, don't waste retries on other OpenRouter models
+          if (res.status === 402) break;
+        }
+      } catch (e) {
+        errors.push(`OpenRouter ${model}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  }
+
+  // Path 4: Direct OpenAI Whisper fallback (if non-OpenRouter OPENAI_API_KEY is active)
   if (directOai && !directOai.startsWith("sk-or-")) {
     try {
       const form = new FormData();
-      const ext = mimeType.includes("mp4") ? "m4a" : mimeType.includes("mpeg") ? "mp3" : "ogg";
-      form.append("file", new Blob([new Uint8Array(audioBuffer)], { type: mimeType }), `voice.${ext}`);
+      form.append(
+        "file",
+        new Blob([new Uint8Array(audioBuffer)], { type: cleanMime || "audio/ogg" }),
+        `voice.${ext}`,
+      );
       form.append("model", "whisper-1");
       const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
         method: "POST",
@@ -537,65 +697,17 @@ export async function transcribeIncomingAudio(
       });
       if (res.ok) {
         const data = (await res.json()) as { text?: string };
-        if (data.text?.trim()) return data.text.trim();
+        if (data.text?.trim()) return { text: data.text.trim(), error: null };
+      } else {
+        const errBody = await res.text().catch(() => "");
+        errors.push(`OpenAI Whisper (${res.status}): ${errBody.slice(0, 140)}`);
       }
-    } catch {}
+    } catch (e) {
+      errors.push(`OpenAI Whisper: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
-  const orKey =
-    process.env.OPENROUTER_API_KEY?.trim() ||
-    (directOai.startsWith("sk-or-") ? directOai : "");
-  if (!orKey) return null;
-
-  const fmt = mimeType.includes("mpeg") || mimeType.includes("mp3")
-    ? "mp3"
-    : mimeType.includes("wav")
-      ? "wav"
-      : mimeType.includes("mp4") || mimeType.includes("m4a")
-        ? "mp4"
-        : "ogg";
-  const b64 = audioBuffer.toString("base64");
-
-  for (const model of ["google/gemini-3.8-flash", "google/gemini-4-neon"]) {
-    try {
-      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${orKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "https://my-library-gold.vercel.app",
-          "X-Title": "My Library Studio",
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: 600,
-          messages: [
-            {
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: "Transcribe this voice message verbatim. Output ONLY the exact spoken transcript with clean punctuation and no commentary.",
-                },
-                {
-                  type: "input_audio",
-                  input_audio: { data: b64, format: fmt },
-                },
-              ],
-            },
-          ],
-        }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string } }>;
-        };
-        const txt = data.choices?.[0]?.message?.content?.trim();
-        if (txt && txt.length > 1) return txt;
-      }
-    } catch {}
-  }
-  return null;
+  return { text: null, error: errors.join(" | ").slice(0, 350) || "No audio transcription key available" };
 }
 
 export interface CoachStructuredReply {
