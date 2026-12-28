@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { verifyRequestUser } from "@/lib/server-auth";
 import { cleanIsbn, isValidIsbn, lookupIsbn } from "@/lib/isbn-lookup";
 
 export const dynamic = "force-dynamic";
@@ -9,36 +9,12 @@ interface FetchBody {
   isbn?: string;
 }
 
-async function requireAdmin(
-  req: NextRequest,
-): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[fetch-isbn] verifyIdToken FAILED", msg);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-  const u = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!u.exists || u.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
-
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
+  const caller = await verifyRequestUser(req);
+  if (caller instanceof NextResponse) return caller;
+  if (!caller.isAdmin && !caller.canAddBooks) {
+    return NextResponse.json({ error: "Upload permission required" }, { status: 403 });
+  }
 
   let body: FetchBody;
   try {

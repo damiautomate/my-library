@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { verifyRequestUser } from "@/lib/server-auth";
 import { classifyBook, type ClassifiedBook } from "@/lib/ai/classify";
 import { extractPdfText } from "@/lib/pdf-extract";
 import { cleanIsbn, isValidIsbn, lookupIsbn } from "@/lib/isbn-lookup";
@@ -33,6 +33,8 @@ interface AiFillBody {
   title?: string;
   author?: string;
   pdf_url?: string;
+  /** Optional pre-extracted PDF text from browser so AI Fill works before upload! */
+  sample_text?: string;
   /** Shelf the file sat under on disk; steers room/domain classification. */
   folder_hint?: string;
 }
@@ -74,31 +76,18 @@ export interface AiFillResponse {
   };
 }
 
-async function requireAdmin(
+async function requireUploader(
   req: NextRequest,
 ): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[ai-fill] verifyIdToken FAILED", msg);
+  const caller = await verifyRequestUser(req);
+  if (caller instanceof NextResponse) return caller;
+  if (!caller.isAdmin && !caller.canAddBooks) {
     return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
+      { error: "Uploading/classifying books is not enabled on your account." },
+      { status: 403 },
     );
   }
-  const u = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!u.exists || u.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
+  return { uid: caller.uid };
 }
 
 /** Validate a string array against an allowed-keys set. Silently drops invalid. */
@@ -128,7 +117,7 @@ function cleanFreeForm(values: string[] | undefined): string[] {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireUploader(req);
   if (auth instanceof NextResponse) return auth;
 
   let body: AiFillBody;
@@ -148,9 +137,11 @@ export async function POST(req: NextRequest) {
 
   const notes: string[] = [];
 
-  // 1. Extract PDF text if a PDF is attached
-  let pdfText = "";
-  if (body.pdf_url) {
+  // 1. Use pre-extracted browser sample text if provided, else extract from pdf_url
+  let pdfText = String(body.sample_text ?? "").trim().slice(0, 35_000);
+  if (pdfText) {
+    notes.push(`Used extracted book text (${pdfText.length} chars) for grounding.`);
+  } else if (body.pdf_url) {
     console.info(`[ai-fill] extracting PDF text from ${body.pdf_url}`);
     pdfText = await extractPdfText(body.pdf_url, 25);
     if (pdfText) {
