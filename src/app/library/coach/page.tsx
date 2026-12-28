@@ -277,7 +277,7 @@ function CoachHubWorkspace() {
         .replace(/✅ Added to your Action Board:[\s\S]*$/i, "")
         .trim()
         .slice(0, 1400);
-      const res = await fetch("/api/tts/studio", {
+      const res = await fetch("/api/studio-tts", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -290,7 +290,12 @@ function CoachHubWorkspace() {
         }),
       });
       if (!res.ok) throw new Error("Voice unavailable");
-      const blob = await res.blob();
+      const data = (await res.json()) as { audioBase64?: string; mimeType?: string };
+      if (!data.audioBase64) throw new Error("No audio returned");
+      const binStr = atob(data.audioBase64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      const blob = new Blob([bytes], { type: data.mimeType || "audio/mpeg" });
       if (coachBlobUrlRef.current) URL.revokeObjectURL(coachBlobUrlRef.current);
       const url = URL.createObjectURL(blob);
       coachBlobUrlRef.current = url;

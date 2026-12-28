@@ -5,7 +5,7 @@ import {
   loadFullCoachContext,
   persistCoachExchange,
 } from "@/lib/ai/coach-brain";
-import { synthesizeStudioNeural } from "@/lib/edge-tts";
+import { synthesizeWithFallback } from "@/lib/studio-tts-server";
 import { verifyRequestUser } from "@/lib/server-auth";
 import {
   getWhatsAppConfig,
@@ -78,9 +78,9 @@ export async function POST(req: NextRequest) {
 
   let voiceSent = false;
   if (body.sendVoice) {
-    const synth = await synthesizeStudioNeural({
+    const synth = await synthesizeWithFallback({
       text: cleanCoachForSpeech(reply),
-      voiceId: ctx.coachVoice || "Andrew",
+      voice: ctx.coachVoice || "Andrew",
       speed: 1.0,
     });
     const audioRes = await sendWhatsAppAudio(targetPhone, synth.mp3, "coach-checkin.mp3");
