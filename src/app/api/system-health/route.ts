@@ -1,6 +1,7 @@
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { complete, configuredProviders, getAiSettings } from "@/lib/ai/provider";
 import { synthesizeWithFallback } from "@/lib/studio-tts-server";
+import { verifyRequestUser } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -32,10 +33,25 @@ const CACHE_TTL_MS = 3 * 60 * 1000;
 
 /**
  * GET /api/system-health
- * Runs a tiny, strictly hardcoded, 3-minute-cached self-test of both AI completion
- * and Studio Neural TTS so deployments can be verified end-to-end with zero secret exposure.
+ * Public uptime ping returns lightweight status without spending AI/TTS credits.
+ * Pass `?full=1` as an authenticated admin to run the live AI + TTS self-test.
  */
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const wantsFull = req.nextUrl.searchParams.get("full") === "1";
+  if (!wantsFull) {
+    return NextResponse.json({
+      ok: true,
+      status: "healthy",
+      checkedAt: new Date().toISOString(),
+    });
+  }
+
+  const caller = await verifyRequestUser(req);
+  if (caller instanceof NextResponse) return caller;
+  if (!caller.isAdmin) {
+    return NextResponse.json({ error: "Admin only" }, { status: 403 });
+  }
+
   if (cachedHealth && Date.now() - cachedHealth.at < CACHE_TTL_MS) {
     return NextResponse.json({ ...cachedHealth.data, cached: true });
   }

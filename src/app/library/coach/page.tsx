@@ -136,7 +136,7 @@ export default function CoachHubPage() {
 }
 
 function CoachHubWorkspace() {
-  const { firebaseUser, userDoc } = useAuth();
+  const { firebaseUser, userDoc, isAdmin } = useAuth();
 
   const [tab, setTab] = useState<CoachTab>("coach");
   const [books, setBooks] = useState<Book[]>([]);
@@ -176,11 +176,13 @@ function CoachHubWorkspace() {
   const [waTesting, setWaTesting] = useState<null | "text" | "voice">(null);
   const [waStatus, setWaStatus] = useState<{
     configured: boolean;
-    hasAccessToken: boolean;
-    hasPhoneNumberId: boolean;
-    hasVerifyToken: boolean;
-    hasAppSecret: boolean;
-    webhookUrl: string;
+    coachPhoneDisplay?: string;
+    coachWaMeUrl?: string;
+    hasAccessToken?: boolean;
+    hasPhoneNumberId?: boolean;
+    hasVerifyToken?: boolean;
+    hasAppSecret?: boolean;
+    webhookUrl?: string;
     metaProbe?: {
       ok: boolean;
       displayPhone?: string;
@@ -457,6 +459,8 @@ function CoachHubWorkspace() {
       }
       setWaStatus({
         configured: Boolean(data.configured),
+        coachPhoneDisplay: String(data.coachPhoneDisplay || ""),
+        coachWaMeUrl: String(data.coachWaMeUrl || ""),
         hasAccessToken: Boolean(data.hasAccessToken),
         hasPhoneNumberId: Boolean(data.hasPhoneNumberId),
         hasVerifyToken: Boolean(data.hasVerifyToken),
@@ -1965,8 +1969,10 @@ function CoachHubWorkspace() {
                       : waStatus?.configured && waStatus?.metaProbe && !waStatus.metaProbe.ok
                         ? `⚠️ Keys found, but Meta rejected token/ID: ${waStatus.metaProbe.error}`
                         : waStatus?.configured
-                          ? "🟢 Connected to Meta WhatsApp Cloud API (2-Way Chat + Voice Ready!)"
-                          : "🟡 Webhook Ready — Add Free Meta WhatsApp Cloud Keys in Vercel"}
+                          ? `🟢 WhatsApp AI Coach Ready${waStatus.coachPhoneDisplay ? ` (${waStatus.coachPhoneDisplay})` : ""}!`
+                          : isAdmin
+                            ? "🟡 Webhook Ready — Add Free Meta WhatsApp Cloud Keys in Vercel"
+                            : "🟡 WhatsApp AI Coach is not activated yet — ask your librarian."}
               </span>
               <button
                 type="button"
@@ -1977,7 +1983,7 @@ function CoachHubWorkspace() {
                 ↻ Refresh
               </button>
             </div>
-            {waStatus && !waLoading && (
+            {isAdmin && waStatus && !waLoading && (
               <div className="space-y-1 text-[10.5px] opacity-90">
                 <div className="flex flex-wrap gap-2">
                   <span>{waStatus.hasAccessToken ? "✅" : "❌"} Access Token</span>
@@ -2025,7 +2031,7 @@ function CoachHubWorkspace() {
                   type="text"
                   value={waNicknameDraft}
                   onChange={(e) => setWaNicknameDraft(e.target.value)}
-                  placeholder="e.g. Damilare"
+                  placeholder="e.g. Your first name"
                   className="ml-input mt-1"
                 />
               </div>
@@ -2121,50 +2127,80 @@ function CoachHubWorkspace() {
             </div>
           )}
 
-          {/* Exact Webhook URL & 3-Step Free Setup */}
-          <div className="space-y-2 rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-700">
-            <div className="font-semibold text-ink-900">
-              1-Time Free Connection (Meta WhatsApp Cloud API — Free Unlimited Replies)
+          {/* Member Quick Start OR Admin Webhook Setup */}
+          {!isAdmin ? (
+            <div className="space-y-2.5 rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-700">
+              <div className="font-semibold text-ink-900">
+                How to chat with your Coach on WhatsApp
+              </div>
+              <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-ink-600">
+                <li>
+                  Enter your WhatsApp number above (with country code, e.g.{" "}
+                  <code className="font-mono">+234...</code>) and click{" "}
+                  <strong>Save WhatsApp Settings</strong>.
+                </li>
+                <li>
+                  Send a text, photo of a book page, or Voice Note to{" "}
+                  <strong>{waStatus?.coachPhoneDisplay || "your Library Coach"}</strong> — your Coach stays privately synced to <em>your</em> books, highlights, and Action Board.
+                </li>
+              </ol>
+              {waStatus?.coachWaMeUrl && (
+                <a
+                  href={waStatus.coachWaMeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-forest-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-forest-800"
+                >
+                  <MessageCircle size={13} />
+                  Open Coach on WhatsApp →
+                </a>
+              )}
             </div>
-            <div className="flex items-center gap-2">
-              <code className="flex-1 truncate rounded-lg border ml-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-800">
-                {waStatus?.webhookUrl ||
-                  "https://my-library-gold.vercel.app/api/whatsapp/webhook"}
-              </code>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const u =
-                    waStatus?.webhookUrl ||
-                    "https://my-library-gold.vercel.app/api/whatsapp/webhook";
-                  void navigator.clipboard?.writeText(u);
-                  flash("Copied Webhook URL!");
-                }}
-              >
-                <Copy size={12} />
-                Copy
-              </Button>
+          ) : (
+            <div className="space-y-2 rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-700">
+              <div className="font-semibold text-ink-900">
+                Admin · Meta WhatsApp Cloud Webhook
+              </div>
+              <div className="flex items-center gap-2">
+                <code className="flex-1 truncate rounded-lg border ml-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-800">
+                  {waStatus?.webhookUrl ||
+                    "https://my-library-gold.vercel.app/api/whatsapp/webhook"}
+                </code>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const u =
+                      waStatus?.webhookUrl ||
+                      "https://my-library-gold.vercel.app/api/whatsapp/webhook";
+                    void navigator.clipboard?.writeText(u);
+                    flash("Copied Webhook URL!");
+                  }}
+                >
+                  <Copy size={12} />
+                  Copy
+                </Button>
+              </div>
+              <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-ink-600">
+                <li>
+                  Open <strong>developers.facebook.com</strong> → Create App → Business → Add{" "}
+                  <strong>WhatsApp</strong> (free test &amp; personal number).
+                </li>
+                <li>
+                  In Vercel Project Settings → Environment Variables, add:{" "}
+                  <code className="font-mono">WHATSAPP_ACCESS_TOKEN</code>,{" "}
+                  <code className="font-mono">WHATSAPP_PHONE_NUMBER_ID</code>, and a secret{" "}
+                  <code className="font-mono">WHATSAPP_VERIFY_TOKEN</code> (e.g. any password you pick).
+                </li>
+                <li>
+                  In Meta WhatsApp → Configuration → Webhook, paste the URL above + your{" "}
+                  <code className="font-mono">WHATSAPP_VERIFY_TOKEN</code>, subscribe to{" "}
+                  <strong>messages</strong>, and message or send a Voice Note to your Coach!
+                </li>
+              </ol>
             </div>
-            <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-ink-600">
-              <li>
-                Open <strong>developers.facebook.com</strong> → Create App → Business → Add{" "}
-                <strong>WhatsApp</strong> (free test &amp; personal number).
-              </li>
-              <li>
-                In Vercel Project Settings → Environment Variables, add:{" "}
-                <code className="font-mono">WHATSAPP_ACCESS_TOKEN</code>,{" "}
-                <code className="font-mono">WHATSAPP_PHONE_NUMBER_ID</code>, and a secret{" "}
-                <code className="font-mono">WHATSAPP_VERIFY_TOKEN</code> (e.g. any password you pick).
-              </li>
-              <li>
-                In Meta WhatsApp → Configuration → Webhook, paste the URL above + your{" "}
-                <code className="font-mono">WHATSAPP_VERIFY_TOKEN</code>, subscribe to{" "}
-                <strong>messages</strong>, and message or send a Voice Note to your Coach!
-              </li>
-            </ol>
-          </div>
+          )}
 
           <div className="flex items-center justify-between border-t ml-hairline pt-2 text-xs">
             <a

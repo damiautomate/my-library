@@ -102,6 +102,10 @@ const VERIFIED_MEMBER_CACHE = new Map<
 >();
 const MEMBER_CACHE_TTL_MS = 15 * 60 * 1000;
 
+export function invalidateMemberCache(uid: string): void {
+  VERIFIED_MEMBER_CACHE.delete(uid);
+}
+
 export async function verifyRequestUser(
   req: NextRequest,
 ): Promise<VerifiedCaller | NextResponse> {

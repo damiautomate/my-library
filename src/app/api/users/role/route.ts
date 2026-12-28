@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { invalidateMemberCache } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -97,6 +98,10 @@ export async function POST(req: NextRequest) {
   if (body.role !== undefined) patch.role = body.role;
   if (body.disabled !== undefined) patch.disabled = body.disabled;
   await targetRef.update(patch);
+  invalidateMemberCache(body.uid);
+  if (body.disabled === true) {
+    await adminAuth.revokeRefreshTokens(body.uid).catch(() => {});
+  }
 
   // If disabling, also revoke the user's refresh tokens so they're signed out
   // of any other active sessions within an hour. ID tokens last up to 1 hour

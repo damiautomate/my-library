@@ -175,18 +175,16 @@ function tsToMs(v: unknown): number {
 /** Resolve which My Library user owns an incoming WhatsApp phone number. */
 export async function findUserByWhatsAppPhone(senderDigits: string): Promise<string | null> {
   const target = normalizePhoneDigits(senderDigits);
-  const { defaultUid } = getWhatsAppConfig();
-  if (!target) return defaultUid || null;
+  if (!target || target.length < 7) return null;
 
-  const snap = await adminDb.collection("users").limit(60).get();
-  let fallbackAdminUid: string | null = null;
+  const snap = await adminDb.collection("users").limit(200).get();
   for (const docSnap of snap.docs) {
     const d = docSnap.data() ?? {};
-    if (d.role === "admin" && !fallbackAdminUid) fallbackAdminUid = docSnap.id;
+    if (d.disabled === true) continue;
     const saved = normalizePhoneDigits(
       (d.life_profile as { whatsapp_phone?: string } | undefined)?.whatsapp_phone,
     );
-    if (!saved) continue;
+    if (!saved || saved.length < 7) continue;
     if (
       saved === target ||
       (saved.length >= 9 && target.length >= 9 && saved.slice(-10) === target.slice(-10))
@@ -194,7 +192,9 @@ export async function findUserByWhatsAppPhone(senderDigits: string): Promise<str
       return docSnap.id;
     }
   }
-  return defaultUid || fallbackAdminUid || snap.docs[0]?.id || null;
+  // CRITICAL MULTI-USER SECURITY: NEVER fall back to an admin/other user's UID!
+  // Unregistered senders receive a friendly prompt to link their phone inside their own account.
+  return null;
 }
 
 /**
@@ -482,9 +482,12 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   const rawMode = String(th.whatsapp_voice_mode || "on_voice");
   const whatsappVoiceMode: WhatsAppVoiceMode =
     rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
-  const rawTier = String(th.coach_tier || "flagship");
+  const defaultTier: CoachModelChoice = u.role === "admin" ? "flagship" : "fast";
+  const rawTier = String(th.coach_tier || "");
   const coachTier: CoachModelChoice =
-    rawTier === "smart" || rawTier === "fast" ? rawTier : "flagship";
+    rawTier === "flagship" || rawTier === "smart" || rawTier === "fast"
+      ? rawTier
+      : defaultTier;
 
   const coachNickname = cleanHumanName(u.display_name, th.coach_nickname);
 

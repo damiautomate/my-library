@@ -46,13 +46,27 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "No email on token" }, { status: 400 });
   }
 
+  // Optional displayName passed from Sign Up form
+  let requestedName = "";
+  try {
+    const body = (await req.json().catch(() => ({}))) as { displayName?: string };
+    requestedName = String(body?.displayName ?? "").trim().slice(0, 80);
+  } catch {}
+
   // If the user already has a users doc, this is a returning user. Just touch
-  // last_active_at and return their role.
+  // last_active_at and return their role (unless suspended).
   const userRef = adminDb.collection("users").doc(uid);
   const existing = await userRef.get();
   if (existing.exists) {
+    const existingData = existing.data() ?? {};
+    if (existingData.disabled === true) {
+      return NextResponse.json(
+        { error: "This account has been suspended. Please contact the librarian." },
+        { status: 403 },
+      );
+    }
     await userRef.update({ last_active_at: FieldValue.serverTimestamp() });
-    const role = (existing.data()?.role as "admin" | "member") ?? "member";
+    const role = (existingData.role as "admin" | "member") ?? "member";
     return NextResponse.json({ role });
   }
 
@@ -86,18 +100,25 @@ export async function POST(req: NextRequest) {
     role: "admin" | "member";
   };
 
+  const fallbackEmailName = (
+    typeof decoded.firebase?.identities?.email?.[0] === "string"
+      ? (decoded.firebase.identities.email[0] as string).split("@")[0]
+      : email.split("@")[0]
+  )
+    .replace(/[._-]+/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+
   // Create users doc
   await userRef.set({
     uid,
     email,
-    display_name:
-      decoded.name ??
-      (typeof decoded.firebase?.identities?.email?.[0] === "string"
-        ? (decoded.firebase.identities.email[0] as string).split("@")[0]
-        : email.split("@")[0]),
+    display_name: requestedName || decoded.name || fallbackEmailName || "Reader",
     photo_url: decoded.picture ?? null,
     role: inviteData.role,
     invited_by: inviteData.invited_by,
+    reading_days: [],
+    disabled: false,
     joined_at: FieldValue.serverTimestamp(),
     last_active_at: FieldValue.serverTimestamp(),
   });

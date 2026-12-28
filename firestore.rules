@@ -115,10 +115,15 @@ rules_version = '2';
 //
 // Collection: accountability_threads
 // Document ID: {threadId} (e.g. "${uid}_coach" or auto-ID)
-// Fields (owner CRUD where user_id == request.auth.uid or threadId == "${uid}_coach"):
+// Fields (active member owner CRUD where user_id == request.auth.uid or threadId == "${uid}_coach"):
 //   - user_id: string (required, == request.auth.uid, immutable)
-//   - active_commitment, PreferredCheckInTime, preferred_check_in_time,
-//     messages, created_at, updated_at
+//   - active_commitment, PreferredCheckInTime, preferred_check_in_time: optional bounded strings
+//   - coach_tier: "flagship" | "smart" | "fast" (optional enum)
+//   - coach_voice: string | null (optional, <= 64 chars)
+//   - coach_nickname: string | null (optional, <= 64 chars)
+//   - whatsapp_voice_mode: "on_voice" | "always" | "text_only" (optional enum)
+//   - messages: list (optional, <= 1000 items)
+//   - created_at (immutable), updated_at: timestamp | null (optional)
 //
 // Collection: book_wishlist
 // Document ID: {wishId}
@@ -155,10 +160,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isSignedIn() {
-      return isAuthenticated();
-    }
-
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
@@ -178,6 +179,11 @@ service cloud.firestore {
         || request.resource.data.user_id == resource.data.user_id;
     }
 
+    function createdAtNotModified() {
+      return !("created_at" in resource.data)
+        || request.resource.data.created_at == resource.data.created_at;
+    }
+
     function hasUserDoc() {
       return isAuthenticated()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid));
@@ -192,12 +198,16 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return hasUserDoc() && isNotDisabled() && userDoc().role == "admin";
+      return hasUserDoc()
+        && isNotDisabled()
+        && "role" in userDoc()
+        && userDoc().role == "admin";
     }
 
     function isMember() {
       return hasUserDoc()
         && isNotDisabled()
+        && "role" in userDoc()
         && (userDoc().role == "member" || userDoc().role == "admin");
     }
 
@@ -530,7 +540,7 @@ service cloud.firestore {
         && isOptionalMinNumber(cr, "completed_at", 0);
     }
 
-    function isValidReadingProgress(data) {
+    function isValidReadingProgress(data, progressId) {
       return data.keys().size() <= 32
         && hasOnlyAllowedWriteKeys([
           "user_id",
@@ -561,6 +571,7 @@ service cloud.firestore {
         ])
         && (!("user_id" in data) || (data.user_id is string && data.user_id == request.auth.uid))
         && isOptionalString(data, "book_id", 200)
+        && (!("book_id" in data) || data.book_id == null || progressId == request.auth.uid + "_" + data.book_id)
         && isOptionalEnum(data, "status", [
           "want_to_read",
           "currently_reading",
@@ -809,12 +820,16 @@ service cloud.firestore {
     }
 
     function isValidAccountabilityThread(data) {
-      return data.keys().size() <= 15
+      return data.keys().size() <= 20
         && hasOnlyAllowedWriteKeys([
           "user_id",
           "active_commitment",
           "PreferredCheckInTime",
           "preferred_check_in_time",
+          "coach_tier",
+          "coach_voice",
+          "coach_nickname",
+          "whatsapp_voice_mode",
           "messages",
           "created_at",
           "updated_at"
@@ -823,6 +838,10 @@ service cloud.firestore {
         && isOptionalString(data, "active_commitment", 5000)
         && isOptionalString(data, "PreferredCheckInTime", 32)
         && isOptionalString(data, "preferred_check_in_time", 32)
+        && isOptionalEnum(data, "coach_tier", ["flagship", "smart", "fast"])
+        && isOptionalString(data, "coach_voice", 64)
+        && isOptionalString(data, "coach_nickname", 64)
+        && isOptionalEnum(data, "whatsapp_voice_mode", ["on_voice", "always", "text_only"])
         && isOptionalList(data, "messages", 1000)
         && isOptionalTimestamp(data, "created_at")
         && isOptionalTimestamp(data, "updated_at");
@@ -885,25 +904,21 @@ service cloud.firestore {
     // Collection Rules
     // ===============================================================
 
-    // USERS — owners read/update non-privileged fields (reading_days, life_profile,
-    // display_name, etc.); /api/users/onboard & /api/users/role use Admin SDK.
-    // Self-escalation to "admin" or clearing "disabled" is strictly forbidden.
+    // USERS — owners may always read their own doc (even if disabled == true so
+    // AuthGuard can display the suspended notice cleanly). Client-side doc creation
+    // is admin-only because /api/users/onboard creates invited member docs via the
+    // Admin SDK — preventing uninvited Auth accounts from self-enrolling. Active
+    // (non-disabled) members may update non-privileged fields (reading_days,
+    // life_profile, display_name, etc.); self-escalation or clearing disabled is forbidden.
     match /users/{userId} {
       allow read: if isOwner(userId) || isAdmin();
-      allow create: if isValidUser(request.resource.data, userId)
-                    && (
-                      isAdmin()
-                      || (
-                        isOwner(userId)
-                        && (!("role" in request.resource.data) || request.resource.data.role == "member")
-                        && (!("disabled" in request.resource.data) || request.resource.data.disabled == false)
-                      )
-                    );
+      allow create: if isAdmin() && isValidUser(request.resource.data, userId);
       allow update: if isValidUser(request.resource.data, userId)
                     && (
                       isAdmin()
                       || (
                         isOwner(userId)
+                        && isMember()
                         && areImmutableFieldsUnchanged(["uid", "role", "disabled", "joined_at", "invited_by"])
                       )
                     );
@@ -925,133 +940,162 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // READING PROGRESS — owner-scoped by "${uid}_${bookId}" document ID prefix and
-    // user_id field (supporting both direct doc lookups and where("user_id", "==", uid)
-    // shelf/passport queries); admins may read.
+    // READING PROGRESS — active member owner-scoped by anchored "^${uid}_.+" doc ID
+    // prefix and user_id field (supporting both direct doc lookups and
+    // where("user_id", "==", uid) shelf/passport queries); admins may read.
     match /reading_progress/{progressId} {
-      allow read: if isSignedIn() && progressId.matches(request.auth.uid + "_.*");
-      allow read: if isDocUserOwner();
+      allow read: if isMember()
+                  && progressId.matches("^" + request.auth.uid + "_.+")
+                  && (resource == null || !("user_id" in resource.data) || resource.data.user_id == request.auth.uid);
+      allow read: if isMember() && isDocUserOwner();
       allow read: if isAdmin();
-      allow create: if isSignedIn()
-                    && progressId.matches(request.auth.uid + "_.*")
-                    && isValidReadingProgress(request.resource.data);
-      allow update: if isSignedIn()
-                    && progressId.matches(request.auth.uid + "_.*")
+      allow create: if isMember()
+                    && progressId.matches("^" + request.auth.uid + "_.+")
+                    && isValidReadingProgress(request.resource.data, progressId);
+      allow update: if isMember()
+                    && progressId.matches("^" + request.auth.uid + "_.+")
+                    && (!("user_id" in resource.data) || resource.data.user_id == request.auth.uid)
                     && userIdNotModified()
-                    && isValidReadingProgress(request.resource.data);
-      allow delete: if isSignedIn() && progressId.matches(request.auth.uid + "_.*");
+                    && (!("book_id" in resource.data) || request.resource.data.book_id == resource.data.book_id)
+                    && isValidReadingProgress(request.resource.data, progressId);
+      allow delete: if isMember()
+                    && progressId.matches("^" + request.auth.uid + "_.+")
+                    && (!("user_id" in resource.data) || resource.data.user_id == request.auth.uid);
     }
 
-    // BOOK NOTES — private member notebook & implementation actions.
+    // BOOK NOTES — private active-member notebook & implementation actions.
     // Supports both where("user_id", "==", uid) and where("user_book", "==", "${uid}_${bookId}").
-    // Owner CRUD with immutable user_id and book_id; admins may read.
+    // Owner CRUD with immutable user_id, book_id, and created_at; admins may read.
     match /book_notes/{noteId} {
-      allow read: if isDocUserOwner();
-      allow read: if isSignedIn() && resource.data.user_book.matches("^" + request.auth.uid + "_.*");
+      allow read: if isMember() && isDocUserOwner();
+      allow read: if isMember()
+                  && resource.data.user_book is string
+                  && resource.data.user_book.matches("^" + request.auth.uid + "_.+");
       allow read: if isAdmin();
-      allow create: if isSignedIn()
+      allow create: if isMember()
                     && incomingUserIdMatchesAuth()
                     && isValidBookNote(request.resource.data);
-      allow update: if isDocUserOwner()
+      allow update: if isMember()
+                    && isDocUserOwner()
                     && incomingUserIdMatchesAuth()
                     && request.resource.data.book_id == resource.data.book_id
+                    && createdAtNotModified()
                     && isValidBookNote(request.resource.data);
-      allow delete: if isDocUserOwner();
+      allow delete: if isMember() && isDocUserOwner();
     }
 
     // PRESCRIPTIONS — Book Prescriber consultations & tailored reading courses.
     match /prescriptions/{prescriptionId} {
-      allow read: if isDocUserOwner();
-      allow create: if isSignedIn()
+      allow read: if isMember() && isDocUserOwner();
+      allow create: if isMember()
                     && incomingUserIdMatchesAuth()
                     && isValidPrescription(request.resource.data);
-      allow update: if isDocUserOwner()
+      allow update: if isMember()
+                    && isDocUserOwner()
                     && incomingUserIdMatchesAuth()
+                    && createdAtNotModified()
                     && isValidPrescription(request.resource.data);
-      allow delete: if isDocUserOwner();
+      allow delete: if isMember() && isDocUserOwner();
     }
 
     // READING TIMETABLE — recurring anchor, rotating-pillar, and study schedule slots.
     match /reading_timetable/{slotId} {
-      allow read: if isDocUserOwner();
-      allow create: if isSignedIn()
+      allow read: if isMember() && isDocUserOwner();
+      allow create: if isMember()
                     && incomingUserIdMatchesAuth()
                     && isValidTimetableSlot(request.resource.data);
-      allow update: if isDocUserOwner()
+      allow update: if isMember()
+                    && isDocUserOwner()
                     && incomingUserIdMatchesAuth()
+                    && createdAtNotModified()
                     && isValidTimetableSlot(request.resource.data);
-      allow delete: if isDocUserOwner();
+      allow delete: if isMember() && isDocUserOwner();
     }
 
     // READING SPRINTS — 1-2 day or focused multi-block Intense Reading Projects.
     match /reading_sprints/{sprintId} {
-      allow read: if isDocUserOwner();
-      allow create: if isSignedIn()
+      allow read: if isMember() && isDocUserOwner();
+      allow create: if isMember()
                     && incomingUserIdMatchesAuth()
                     && isValidReadingSprint(request.resource.data);
-      allow update: if isDocUserOwner()
+      allow update: if isMember()
+                    && isDocUserOwner()
                     && incomingUserIdMatchesAuth()
+                    && createdAtNotModified()
                     && isValidReadingSprint(request.resource.data);
-      allow delete: if isDocUserOwner();
+      allow delete: if isMember() && isDocUserOwner();
     }
 
     // ACCOUNTABILITY LOGS — session check-outs and coach check-in entries.
     match /accountability_logs/{logId} {
-      allow read: if isDocUserOwner();
-      allow create: if isSignedIn()
+      allow read: if isMember() && isDocUserOwner();
+      allow create: if isMember()
                     && incomingUserIdMatchesAuth()
                     && isValidAccountabilityLog(request.resource.data);
-      allow update: if isDocUserOwner()
+      allow update: if isMember()
+                    && isDocUserOwner()
                     && incomingUserIdMatchesAuth()
+                    && createdAtNotModified()
                     && isValidAccountabilityLog(request.resource.data);
-      allow delete: if isDocUserOwner();
+      allow delete: if isMember() && isDocUserOwner();
     }
 
-    // ACCOUNTABILITY THREADS — persistent coach conversation thread per member.
+    // ACCOUNTABILITY THREADS — persistent coach conversation thread per active member.
     // Supports deterministic "${uid}_coach" document ID lookups (even before doc
     // creation) as well as owner-scoped user_id queries, while preventing ID squatting.
     match /accountability_threads/{threadId} {
-      allow read: if isSignedIn() && threadId == request.auth.uid + "_coach";
-      allow read: if isDocUserOwner();
-      allow create: if isSignedIn()
-                    && (!threadId.matches(".*_coach") || threadId == request.auth.uid + "_coach")
+      allow read: if isMember()
+                  && threadId == request.auth.uid + "_coach"
+                  && (resource == null || !("user_id" in resource.data) || resource.data.user_id == request.auth.uid);
+      allow read: if isMember() && isDocUserOwner();
+      allow create: if isMember()
+                    && (!threadId.matches("^.*_coach$") || threadId == request.auth.uid + "_coach")
                     && incomingUserIdMatchesAuth()
                     && isValidAccountabilityThread(request.resource.data);
-      allow update: if isSignedIn()
-                    && (!threadId.matches(".*_coach") || threadId == request.auth.uid + "_coach")
+      allow update: if isMember()
+                    && (!threadId.matches("^.*_coach$") || threadId == request.auth.uid + "_coach")
                     && (isDocUserOwner() || (threadId == request.auth.uid + "_coach" && !("user_id" in resource.data)))
                     && incomingUserIdMatchesAuth()
                     && userIdNotModified()
+                    && createdAtNotModified()
                     && isValidAccountabilityThread(request.resource.data);
-      allow delete: if isDocUserOwner()
-                    || (isSignedIn() && threadId == request.auth.uid + "_coach" && !("user_id" in resource.data));
+      allow delete: if isMember()
+                    && (
+                      isDocUserOwner()
+                      || (threadId == request.auth.uid + "_coach" && !("user_id" in resource.data))
+                    );
     }
 
-    // BOOK WISHLIST — missing high-impact books requested by members or the Prescriber.
+    // BOOK WISHLIST — missing high-impact books requested by active members or the Prescriber.
     // Owners have full CRUD; admins may read all requests and update acquisition status.
     match /book_wishlist/{wishId} {
-      allow read: if isDocUserOwner();
+      allow read: if isMember() && isDocUserOwner();
       allow read: if isAdmin();
-      allow create: if isSignedIn()
+      allow create: if isMember()
                     && incomingUserIdMatchesAuth()
                     && isValidBookWishlist(request.resource.data);
       allow update: if isValidBookWishlist(request.resource.data)
+                    && createdAtNotModified()
                     && (
-                      (isDocUserOwner() && incomingUserIdMatchesAuth())
+                      (isMember() && isDocUserOwner() && incomingUserIdMatchesAuth())
                       || (isAdmin() && userIdNotModified())
                     );
-      allow delete: if isDocUserOwner();
+      allow delete: if isMember() && isDocUserOwner();
     }
 
     // GROWTH ASSESSMENTS — private Growth Checkup, Lived-Strength Radar, and
-    // Before/After Re-Check diagnostics keyed by the member's UID.
+    // Before/After Re-Check diagnostics keyed by the active member's UID.
     match /growth_assessments/{userId} {
-      allow read: if isOwner(userId) || isAdmin();
-      allow create: if isOwner(userId) && isValidGrowthAssessment(request.resource.data, userId);
-      allow update: if isOwner(userId)
-                    && userIdNotModified()
+      allow read: if (isOwner(userId) && isMember()) || isAdmin();
+      allow create: if isOwner(userId)
+                    && isMember()
                     && isValidGrowthAssessment(request.resource.data, userId);
-      allow delete: if isOwner(userId) || isAdmin();
+      allow update: if isOwner(userId)
+                    && isMember()
+                    && userIdNotModified()
+                    && createdAtNotModified()
+                    && isValidGrowthAssessment(request.resource.data, userId);
+      allow delete: if (isOwner(userId) && isMember()) || isAdmin();
     }
 
     // SETTINGS & SERVER CACHES — strictly inaccessible from client (Admin SDK only).

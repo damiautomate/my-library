@@ -39,16 +39,20 @@ export async function POST(req: NextRequest) {
   const cfg = getWhatsAppConfig();
   const cronSecret = (process.env.CRON_SECRET || cfg.verifyToken || "").trim();
 
+  let isAdminCaller = false;
   if (req.headers.get("x-sync-token")) {
     const syncAuth = await verifyDesktopSyncRequest(req);
     if (syncAuth instanceof NextResponse) return syncAuth;
     uid = syncAuth.ownerUid;
+    isAdminCaller = true;
   } else if (cronSecret && cronHeader && cronHeader === cronSecret && cfg.defaultUid) {
     uid = cfg.defaultUid;
+    isAdminCaller = true;
   } else {
     const caller = await verifyRequestUser(req);
     if (caller instanceof NextResponse) return caller;
     uid = caller.uid;
+    isAdminCaller = caller.isAdmin;
   }
 
   if (!isWhatsAppConfigured()) {
@@ -62,10 +66,12 @@ export async function POST(req: NextRequest) {
   }
 
   const ctx = await loadFullCoachContext(uid);
-  const targetPhone = normalizePhoneDigits(body.phoneOverride || ctx.whatsappPhone);
+  const targetPhone = normalizePhoneDigits(
+    isAdminCaller && body.phoneOverride ? body.phoneOverride : ctx.whatsappPhone,
+  );
   if (targetPhone.length < 7) {
     return NextResponse.json(
-      { error: "Save your WhatsApp phone number first (with country code, e.g. +234...)." },
+      { error: "Save your WhatsApp phone number first (with country code, e.g. +234...) and click Save WhatsApp Settings." },
       { status: 400 },
     );
   }
@@ -86,6 +92,7 @@ export async function POST(req: NextRequest) {
       text: cleanCoachForSpeech(reply),
       voice: ctx.coachVoice || "Andrew",
       speed: 1.0,
+      fastFailover: true,
     });
     const audioRes = await sendWhatsAppAudio(targetPhone, synth.mp3, "coach-checkin.mp3");
     if (!audioRes.ok) {

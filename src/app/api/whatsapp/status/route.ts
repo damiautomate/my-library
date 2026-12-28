@@ -7,6 +7,7 @@ import {
   getWhatsAppConfig,
   inspectWabaSubscription,
   isWhatsAppConfigured,
+  normalizePhoneDigits,
   probeWhatsAppNumber,
   registerWhatsAppNumber,
 } from "@/lib/whatsapp";
@@ -15,21 +16,39 @@ import type { WhatsAppVoiceMode } from "@/lib/ai/coach-brain";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-async function resolveUid(req: NextRequest): Promise<string | NextResponse> {
+let cachedCoachPhone: { at: number; displayPhone: string; digits: string } | null = null;
+const COACH_PHONE_TTL_MS = 15 * 60 * 1000;
+
+async function getCoachPublicPhone(): Promise<{ displayPhone: string; digits: string } | null> {
+  if (cachedCoachPhone && Date.now() - cachedCoachPhone.at < COACH_PHONE_TTL_MS) {
+    return { displayPhone: cachedCoachPhone.displayPhone, digits: cachedCoachPhone.digits };
+  }
+  const probe = await probeWhatsAppNumber();
+  if (probe.ok && probe.displayPhone) {
+    const digits = normalizePhoneDigits(probe.displayPhone);
+    cachedCoachPhone = { at: Date.now(), displayPhone: probe.displayPhone, digits };
+    return { displayPhone: probe.displayPhone, digits };
+  }
+  return null;
+}
+
+async function resolveCaller(
+  req: NextRequest,
+): Promise<{ uid: string; isAdmin: boolean } | NextResponse> {
   if (req.headers.get("x-sync-token")) {
     const syncAuth = await verifyDesktopSyncRequest(req);
     if (syncAuth instanceof NextResponse) return syncAuth;
-    return syncAuth.ownerUid;
+    return { uid: syncAuth.ownerUid, isAdmin: true };
   }
   const caller = await verifyRequestUser(req);
   if (caller instanceof NextResponse) return caller;
-  return caller.uid;
+  return { uid: caller.uid, isAdmin: caller.isAdmin };
 }
 
 export async function GET(req: NextRequest) {
-  const uidOrErr = await resolveUid(req);
-  if (uidOrErr instanceof NextResponse) return uidOrErr;
-  const uid = uidOrErr;
+  const callerOrErr = await resolveCaller(req);
+  if (callerOrErr instanceof NextResponse) return callerOrErr;
+  const { uid, isAdmin } = callerOrErr;
 
   const cfg = getWhatsAppConfig();
   const configured = isWhatsAppConfigured();
@@ -37,7 +56,7 @@ export async function GET(req: NextRequest) {
   let savedPhone = "";
   let coachVoice = "Andrew";
   let coachNickname = "";
-  let coachTier: "flagship" | "smart" | "fast" = "flagship";
+  let coachTier: "flagship" | "smart" | "fast" = isAdmin ? "flagship" : "fast";
   let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
   let lastWebhook: Record<string, unknown> | null = null;
   let recentMessages: Array<Record<string, unknown>> | undefined;
@@ -47,21 +66,24 @@ export async function GET(req: NextRequest) {
     const [userSnap, threadSnap, debugSnap] = await Promise.all([
       adminDb.doc(`users/${uid}`).get(),
       adminDb.doc(`accountability_threads/${uid}_coach`).get(),
-      adminDb.doc("settings/whatsapp_debug").get(),
+      isAdmin ? adminDb.doc("settings/whatsapp_debug").get() : Promise.resolve(null),
     ]);
     const u = (userSnap.data() ?? {}) as Record<string, unknown>;
     const lp = (u.life_profile ?? {}) as Record<string, unknown>;
     const th = (threadSnap.data() ?? {}) as Record<string, unknown>;
-    if (debugSnap.exists) {
+    if (isAdmin && debugSnap?.exists) {
       lastWebhook = (debugSnap.data() ?? null) as Record<string, unknown> | null;
     }
     savedPhone = String(lp.whatsapp_phone || "");
     coachVoice = String(th.coach_voice || lp.preferred_voice || "Andrew");
     coachNickname = String(th.coach_nickname || "");
+    const rawTier = String(th.coach_tier || "");
     coachTier =
-      th.coach_tier === "smart" || th.coach_tier === "fast"
-        ? th.coach_tier
-        : "flagship";
+      rawTier === "flagship" || rawTier === "smart" || rawTier === "fast"
+        ? rawTier
+        : isAdmin
+          ? "flagship"
+          : "fast";
     if (
       th.whatsapp_voice_mode === "always" ||
       th.whatsapp_voice_mode === "text_only"
@@ -75,12 +97,35 @@ export async function GET(req: NextRequest) {
     console.warn("[whatsapp/status] Firestore read skipped:", err instanceof Error ? err.message : err);
   }
 
-  const [probe, waba] = configured
-    ? await Promise.all([
+  let probe = null;
+  let waba = null;
+  let coachPhoneDisplay = "";
+  let coachWaMeUrl = "";
+
+  if (configured) {
+    if (isAdmin) {
+      const [p, w] = await Promise.all([
         probeWhatsAppNumber(),
         inspectWabaSubscription(true),
-      ])
-    : [null, null];
+      ]);
+      probe = p;
+      waba = w;
+      if (p.ok && p.displayPhone) {
+        const digits = normalizePhoneDigits(p.displayPhone);
+        coachPhoneDisplay = p.displayPhone;
+        if (digits) coachWaMeUrl = `https://wa.me/${digits}?text=${encodeURIComponent("Hi Coach!")}`;
+        cachedCoachPhone = { at: Date.now(), displayPhone: p.displayPhone, digits };
+      }
+    } else {
+      const pub = await getCoachPublicPhone();
+      if (pub) {
+        coachPhoneDisplay = pub.displayPhone;
+        if (pub.digits) {
+          coachWaMeUrl = `https://wa.me/${pub.digits}?text=${encodeURIComponent("Hi Coach!")}`;
+        }
+      }
+    }
+  }
 
   const origin =
     req.headers.get("x-forwarded-proto") && req.headers.get("host")
@@ -91,14 +136,20 @@ export async function GET(req: NextRequest) {
     {
       ok: true,
       configured,
-      hasAccessToken: Boolean(cfg.accessToken),
-      hasPhoneNumberId: Boolean(cfg.phoneNumberId),
-      hasVerifyToken: Boolean(cfg.verifyToken),
-      hasAppSecret: Boolean(cfg.appSecret),
-      metaProbe: probe,
-      wabaSubscription: waba,
-      lastWebhook,
-      webhookUrl: `${origin}/api/whatsapp/webhook`,
+      coachPhoneDisplay,
+      coachWaMeUrl,
+      ...(isAdmin
+        ? {
+            hasAccessToken: Boolean(cfg.accessToken),
+            hasPhoneNumberId: Boolean(cfg.phoneNumberId),
+            hasVerifyToken: Boolean(cfg.verifyToken),
+            hasAppSecret: Boolean(cfg.appSecret),
+            metaProbe: probe,
+            wabaSubscription: waba,
+            lastWebhook,
+            webhookUrl: `${origin}/api/whatsapp/webhook`,
+          }
+        : {}),
       savedPhone,
       coachVoice,
       coachNickname,
@@ -111,9 +162,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const uidOrErr = await resolveUid(req);
-  if (uidOrErr instanceof NextResponse) return uidOrErr;
-  const uid = uidOrErr;
+  const callerOrErr = await resolveCaller(req);
+  if (callerOrErr instanceof NextResponse) return callerOrErr;
+  const { uid, isAdmin } = callerOrErr;
 
   let body: {
     action?: string;
@@ -132,14 +183,17 @@ export async function POST(req: NextRequest) {
   }
 
   if (body.action === "register_phone") {
+    if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
     const reg = await registerWhatsAppNumber(body.pin || "123456");
     return NextResponse.json(reg, { status: reg.ok ? 200 : 502 });
   }
   if (body.action === "subscribe_waba") {
+    if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
     const sub = await inspectWabaSubscription(true, body.businessId);
     return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
   }
   if (body.action === "dedupe_thread") {
+    if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
     const ref = adminDb.doc(`accountability_threads/${uid}_coach`);
     const snap = await ref.get();
     const msgs = Array.isArray(snap.data()?.messages)
@@ -204,6 +258,27 @@ export async function POST(req: NextRequest) {
 
   if (body.whatsappPhone !== undefined) {
     savedPhone = String(body.whatsappPhone).trim().slice(0, 32);
+    const digits = normalizePhoneDigits(savedPhone);
+    if (digits.length >= 7) {
+      // Prevent one member from claiming another member's linked WhatsApp number!
+      const usersSnap = await adminDb.collection("users").limit(200).get();
+      for (const uDoc of usersSnap.docs) {
+        if (uDoc.id === uid) continue;
+        const otherDigits = normalizePhoneDigits(
+          (uDoc.data()?.life_profile as { whatsapp_phone?: string } | undefined)?.whatsapp_phone,
+        );
+        if (
+          otherDigits.length >= 7 &&
+          (otherDigits === digits ||
+            (otherDigits.length >= 9 && digits.length >= 9 && otherDigits.slice(-10) === digits.slice(-10)))
+        ) {
+          return NextResponse.json(
+            { error: "This WhatsApp number is already linked to another member's account." },
+            { status: 409 },
+          );
+        }
+      }
+    }
     writes.push(
       adminDb.doc(`users/${uid}`).set(
         {

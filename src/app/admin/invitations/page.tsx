@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { Check, Copy } from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { Button } from "@/components/ui/Button";
@@ -33,6 +34,26 @@ function InvitationsContent() {
 
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<"admin" | "member">("member");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  function buildInviteUrl(inviteEmail: string): string {
+    const origin =
+      typeof window !== "undefined" && window.location.origin
+        ? window.location.origin
+        : "https://my-library-gold.vercel.app";
+    return `${origin}/login?mode=signup&email=${encodeURIComponent(inviteEmail)}`;
+  }
+
+  async function copyInviteLink(id: string, inviteEmail: string) {
+    const url = buildInviteUrl(inviteEmail);
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2500);
+    } catch {
+      window.prompt("Copy this invite link:", url);
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -191,12 +212,32 @@ function InvitationsContent() {
                   </td>
                   <td className="px-4 py-3 text-right">
                     {it.status === "pending" && (
-                      <button
-                        onClick={() => handleRevoke(it.id)}
-                        className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-oxblood-700 hover:underline"
-                      >
-                        Revoke
-                      </button>
+                      <div className="inline-flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => void copyInviteLink(it.id, it.email)}
+                          className="inline-flex items-center gap-1 rounded-md border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                        >
+                          {copiedId === it.id ? (
+                            <>
+                              <Check size={12} className="text-forest-700" />
+                              Copied!
+                            </>
+                          ) : (
+                            <>
+                              <Copy size={12} />
+                              Copy Link
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRevoke(it.id)}
+                          className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-oxblood-700 hover:underline"
+                        >
+                          Revoke
+                        </button>
+                      </div>
                     )}
                   </td>
                 </tr>

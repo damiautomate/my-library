@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Mail } from "lucide-react";
+import { Mail, Sparkles } from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
@@ -61,17 +61,33 @@ function humanizeAuthError(err: unknown): string {
 export default function LoginPage() {
   const router = useRouter();
   const [mode, setMode] = useState<Mode>("signin");
+  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [invitedBanner, setInvitedBanner] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  async function afterAuth() {
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const qMode = params.get("mode");
+    const qEmail = params.get("email");
+    if (qMode === "signup") {
+      setMode("signup");
+      setInvitedBanner(true);
+    }
+    if (qEmail && qEmail.includes("@")) {
+      setEmail(qEmail.trim().toLowerCase());
+      setInvitedBanner(true);
+    }
+  }, []);
+
+  async function afterAuth(displayName?: string) {
     const u = auth.currentUser;
     if (!u) throw new Error("No user after auth");
     const token = await u.getIdToken(/* forceRefresh */ true);
-    await onboardUser(token);
+    await onboardUser(token, displayName);
     router.push("/library");
   }
 
@@ -89,7 +105,7 @@ export default function LoginPage() {
       } else {
         await signInWithEmail(email.trim().toLowerCase(), password);
       }
-      await afterAuth();
+      await afterAuth(mode === "signup" ? name : undefined);
     } catch (err: unknown) {
       setError(humanizeAuthError(err));
     } finally {
@@ -144,6 +160,22 @@ export default function LoginPage() {
 
         <div className="ml-card p-6">
           <div className="flex flex-col gap-4">
+            {invitedBanner && (
+              <div className="flex items-center gap-2 rounded-xl border border-forest-600/25 bg-forest-50 px-3.5 py-2.5 text-xs font-medium text-forest-700">
+                <Sparkles size={14} className="shrink-0" />
+                <span>You&apos;ve been invited! Create a password below or continue with Google.</span>
+              </div>
+            )}
+            {mode === "signup" && (
+              <Input
+                label="Your Name"
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="e.g. Samuel"
+                autoComplete="name"
+              />
+            )}
             <Input
               label="Email"
               type="email"

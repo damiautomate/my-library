@@ -21,9 +21,9 @@ export function AuthGuard({ children, requireAdmin = false }: AuthGuardProps) {
       return;
     }
     // Signed in but no Firestore user doc means the allowlist rejected them
-    // (or their data is mid-write). Bounce to landing.
+    // (or their account wasn't onboarded). Sign out cleanly so we never loop.
     if (firebaseUser && userDoc === null) {
-      router.replace("/");
+      void signOutUser().finally(() => router.replace("/?invite_required=1"));
       return;
     }
     // Suspended by an admin → sign out, then back to landing

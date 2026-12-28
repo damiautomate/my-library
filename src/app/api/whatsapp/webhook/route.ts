@@ -189,7 +189,7 @@ export async function POST(req: NextRequest) {
         await sendWhatsAppText(
           sender,
           needsBalance
-            ? "I received your voice note, Damilare, but *OpenRouter requires at least $0.50 in credits* before it allows audio transcription (your balance is currently below $0.50).\n\nTop up OpenRouter (or add a free `GROQ_API_KEY` in Vercel) and voice notes will work cleanly right away!"
+            ? "I received your voice note, but voice transcription is temporarily paused while AI credits are being topped up. Please type your message for now and I'll reply right away!"
             : "I received your voice note, but hit a quick glitch transcribing the audio just now — mind sending it again or typing a quick line?",
         );
         continue;
