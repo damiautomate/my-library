@@ -244,6 +244,7 @@ export async function classifyBook(
     user: buildUserPrompt(input),
     maxTokens: 3000,
     tier: "smart",
+    feature: "classify",
   });
 
   const cleaned = stripFences(text);

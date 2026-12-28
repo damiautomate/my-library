@@ -123,8 +123,11 @@ export async function PUT(req: NextRequest) {
 
   const body = (await req.json().catch(() => ({}))) as {
     provider?: string;
+    openrouter_flagship_model?: string;
+    openrouter_synthesis_model?: string;
     openrouter_smart_model?: string;
     openrouter_fast_model?: string;
+    openrouter_ultra_model?: string;
     anthropic_smart_model?: string;
     anthropic_fast_model?: string;
     openai_smart_model?: string;
@@ -162,6 +165,14 @@ export async function PUT(req: NextRequest) {
   await adminDb.doc("settings/ai").set(
     {
       provider,
+      openrouter_flagship_model: clean(
+        body.openrouter_flagship_model,
+        DEFAULT_AI_SETTINGS.openrouterFlagshipModel,
+      ),
+      openrouter_synthesis_model: clean(
+        body.openrouter_synthesis_model,
+        DEFAULT_AI_SETTINGS.openrouterSynthesisModel,
+      ),
       openrouter_smart_model: clean(
         body.openrouter_smart_model,
         DEFAULT_AI_SETTINGS.openrouterSmartModel,
@@ -169,6 +180,10 @@ export async function PUT(req: NextRequest) {
       openrouter_fast_model: clean(
         body.openrouter_fast_model,
         DEFAULT_AI_SETTINGS.openrouterFastModel,
+      ),
+      openrouter_ultra_model: clean(
+        body.openrouter_ultra_model,
+        DEFAULT_AI_SETTINGS.openrouterUltraModel,
       ),
       anthropic_smart_model: clean(
         body.anthropic_smart_model,
@@ -207,8 +222,9 @@ export async function POST(req: NextRequest) {
       system: "You are a health check.",
       user: "Reply with exactly: OK",
       maxTokens: 20,
-      tier: "fast",
+      tier: "ultra",
       jsonMode: false,
+      feature: "admin-test",
     });
     return NextResponse.json({
       ok: true,

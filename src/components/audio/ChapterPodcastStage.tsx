@@ -133,8 +133,10 @@ const QUALITY_OPTIONS: Array<{
   desc: string;
   baseCost: number;
 }> = [
-  { id: "smart", label: "💎 Deep Mind", desc: "Smart AI · Best", baseCost: 0.038 },
-  { id: "fast", label: "⚡ Light Mind", desc: "Budget AI", baseCost: 0.0018 },
+  { id: "flagship", label: "💎 Sonnet 5.6", desc: "Deepest dialogue", baseCost: 0.032 },
+  { id: "synthesis", label: "🌌 Gemini Neon", desc: "Heavy reasoning", baseCost: 0.048 },
+  { id: "smart", label: "🧭 GPT Terra", desc: "Smart & value", baseCost: 0.016 },
+  { id: "fast", label: "⚡ Haiku 5.5", desc: "Ultra-budget", baseCost: 0.0018 },
 ];
 
 export interface PodcastRuntimeUpdate {
@@ -176,7 +178,7 @@ export function ChapterPodcastStage({
   const [length, setLength] = useState<PodcastLength>(
     initialStyle === "quick_recap" ? "focused" : "deep",
   );
-  const [quality, setQuality] = useState<PodcastQuality>("smart");
+  const [quality, setQuality] = useState<PodcastQuality>("flagship");
   const [customFocus, setCustomFocus] = useState("");
   const [chapters, setChapters] = useState<PodcastChapterInfo[]>([]);
   const [selectedChapters, setSelectedChapters] = useState<number[]>([]);
@@ -619,7 +621,12 @@ export function ChapterPodcastStage({
               ? "deep"
               : rawLen,
       );
-      if (rec.payload.quality === "smart" || rec.payload.quality === "fast") {
+      if (
+        rec.payload.quality === "flagship" ||
+        rec.payload.quality === "synthesis" ||
+        rec.payload.quality === "smart" ||
+        rec.payload.quality === "fast"
+      ) {
         setQuality(rec.payload.quality);
       }
       setCustomFocus(rec.customFocus);

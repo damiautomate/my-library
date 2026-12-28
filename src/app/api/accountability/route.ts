@@ -91,6 +91,7 @@ export async function POST(req: NextRequest) {
       maxTokens: 600,
       tier: "fast",
       jsonMode: false,
+      feature: "accountability",
     });
     return NextResponse.json({ reply: reply.trim() });
   } catch (err) {

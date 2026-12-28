@@ -23,7 +23,7 @@ export type PodcastLength =
   | "standard"
   | "extended"
   | "long";
-export type PodcastQuality = "smart" | "fast";
+export type PodcastQuality = "flagship" | "synthesis" | "smart" | "fast";
 
 export interface PodcastTurn {
   speaker: "A" | "B";
@@ -324,7 +324,13 @@ export async function POST(req: NextRequest) {
       : "deep_dive";
 
   const depth: CanonicalDepth = normalizeDepth(body.length, style);
-  const quality: PodcastQuality = body.quality === "fast" ? "fast" : "smart";
+  const quality: PodcastQuality =
+    body.quality === "flagship" ||
+    body.quality === "synthesis" ||
+    body.quality === "smart" ||
+    body.quality === "fast"
+      ? body.quality
+      : "flagship";
 
   const maxChars =
     scope === "whole_book"

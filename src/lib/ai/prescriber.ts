@@ -233,7 +233,8 @@ Respond strictly as the JSON object specified in the system contract.`;
     system,
     user: userPrompt,
     maxTokens: 4096,
-    tier: "smart",
+    tier: "synthesis",
+    feature: "prescriber",
   });
 
   const cleaned = stripFences(raw);

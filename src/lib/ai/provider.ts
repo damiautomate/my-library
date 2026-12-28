@@ -9,15 +9,22 @@ import { adminDb } from "@/lib/firebase/admin";
 export type AiProvider = "openrouter" | "anthropic" | "openai";
 
 /**
- * "smart" powers Book Prescriber & full book taxonomy classification.
- * "fast" powers Accountability Coach, Ask This Book, and narrator suggestions.
+ * Purpose-built 2026 model tiers:
+ * - "flagship"  → Deepest literary & philosophical writing (Claude Sonnet 5.6)
+ * - "synthesis" → Heavy cross-book / whole-book reasoning (Gemini 4 Neon)
+ * - "smart"     → Sharp structured reasoning at half cost (GPT-6.1 Terra)
+ * - "fast"      → Crisp warm everyday coaching & Q&A (Claude Haiku 5.5 → GPT-5.6 Luna)
+ * - "ultra"     → High-frequency background JSON scoring (DeepSeek V4.1 Flash → GPT-5.6 Luna)
  */
-export type ModelTier = "smart" | "fast";
+export type ModelTier = "flagship" | "synthesis" | "smart" | "fast" | "ultra";
 
 export interface AiSettings {
   provider: AiProvider;
+  openrouterFlagshipModel: string;
+  openrouterSynthesisModel: string;
   openrouterSmartModel: string;
   openrouterFastModel: string;
+  openrouterUltraModel: string;
   anthropicSmartModel: string;
   anthropicFastModel: string;
   openaiSmartModel: string;
@@ -26,13 +33,38 @@ export interface AiSettings {
 
 export const DEFAULT_AI_SETTINGS: AiSettings = {
   provider: "openrouter",
-  openrouterSmartModel: "anthropic/claude-sonnet-4.5",
-  openrouterFastModel: "openai/gpt-4o-mini",
-  anthropicSmartModel: "claude-sonnet-4-6",
-  anthropicFastModel: "claude-haiku-4-5-20251001",
-  openaiSmartModel: "gpt-4o",
-  openaiFastModel: "gpt-4o-mini",
+  openrouterFlagshipModel: "anthropic/claude-sonnet-5.6",
+  openrouterSynthesisModel: "google/gemini-4-neon",
+  openrouterSmartModel: "openai/gpt-6.1-terra",
+  openrouterFastModel: "anthropic/claude-haiku-5.5",
+  openrouterUltraModel: "deepseek/deepseek-v4.1-flash",
+  anthropicSmartModel: "claude-sonnet-5-6",
+  anthropicFastModel: "claude-haiku-5-5",
+  openaiSmartModel: "gpt-6.1-terra",
+  openaiFastModel: "gpt-5.6-luna",
 };
+
+/** Accurate per-1M-token USD pricing table for live cost telemetry. */
+function modelRatePerMillion(model: string): [number, number] {
+  const m = model.toLowerCase();
+  if (m.includes(":free")) return [0, 0];
+  if (m.includes("deepseek-v4.1-flash")) return [0.05, 0.24];
+  if (m.includes("deepseek-v4-flash")) return [0.06, 0.18];
+  if (m.includes("deepseek-v4-pro")) return [0.89, 1.51];
+  if (m.includes("claude-haiku-5")) return [0.1, 0.5];
+  if (m.includes("claude-sonnet-5")) return [2.0, 10.0];
+  if (m.includes("claude-opus-5")) return [4.0, 20.0];
+  if (m.includes("gpt-5.6-luna")) return [0.2, 1.2];
+  if (m.includes("gpt-6.1-terra")) return [1.0, 5.0];
+  if (m.includes("gpt-6.2-sol") || m.includes("gpt-6.1-sol")) return [2.0, 10.0];
+  if (m.includes("gpt-6.3-astra") || m.includes("gpt-6.2-astra")) return [8.0, 40.0];
+  if (m.includes("gemini-4-neon")) return [3.0, 15.0];
+  if (m.includes("gemini-4-hydrogen") || m.includes("gemini-helium")) return [1.5, 7.5];
+  if (m.includes("gemini-3.8-flash") || m.includes("gemini-3.7-flash")) return [0.75, 3.75];
+  if (m.includes("grok-4.7")) return [2.0, 6.0];
+  if (/mini|haiku|flash|nano|luna|scout/i.test(m)) return [0.15, 0.6];
+  return [2.0, 10.0];
+}
 
 const SETTINGS_DOC = "settings/ai";
 
@@ -82,10 +114,8 @@ function recordAiCall(
 ): void {
   const inTok = Math.max(1, Math.round(inputChars / 4));
   const outTok = Math.max(1, Math.round(outputChars / 4));
-  const isMini = /mini|haiku|flash/i.test(model);
-  const cost = isMini
-    ? (inTok / 1_000_000) * 0.15 + (outTok / 1_000_000) * 0.6
-    : (inTok / 1_000_000) * 3.0 + (outTok / 1_000_000) * 15.0;
+  const [inRate, outRate] = modelRatePerMillion(model);
+  const cost = (inTok / 1_000_000) * inRate + (outTok / 1_000_000) * outRate;
   runtimeStats.totalCalls += 1;
   if (feature === "sound-director") runtimeStats.soundDirectorCalls += 1;
   runtimeStats.lastProvider = provider;
@@ -152,15 +182,33 @@ export async function getAiSettings(): Promise<AiSettings> {
     const str = (v: unknown, fallback: string) =>
       typeof v === "string" && v.trim() ? v.trim() : fallback;
 
+    // Auto-upgrade legacy pre-2026 defaults if untouched in Firestore
+    const upgradeLegacy = (raw: string, legacySet: string[], nextDefault: string) =>
+      legacySet.includes(raw.toLowerCase()) ? nextDefault : raw;
+
     const resolved: AiSettings = {
       provider,
-      openrouterSmartModel: str(
-        d.openrouter_smart_model,
+      openrouterFlagshipModel: str(
+        d.openrouter_flagship_model,
+        DEFAULT_AI_SETTINGS.openrouterFlagshipModel,
+      ),
+      openrouterSynthesisModel: str(
+        d.openrouter_synthesis_model,
+        DEFAULT_AI_SETTINGS.openrouterSynthesisModel,
+      ),
+      openrouterSmartModel: upgradeLegacy(
+        str(d.openrouter_smart_model, DEFAULT_AI_SETTINGS.openrouterSmartModel),
+        ["anthropic/claude-sonnet-4.5", "anthropic/claude-3.5-sonnet"],
         DEFAULT_AI_SETTINGS.openrouterSmartModel,
       ),
-      openrouterFastModel: str(
-        d.openrouter_fast_model,
+      openrouterFastModel: upgradeLegacy(
+        str(d.openrouter_fast_model, DEFAULT_AI_SETTINGS.openrouterFastModel),
+        ["openai/gpt-4o-mini"],
         DEFAULT_AI_SETTINGS.openrouterFastModel,
+      ),
+      openrouterUltraModel: str(
+        d.openrouter_ultra_model,
+        DEFAULT_AI_SETTINGS.openrouterUltraModel,
       ),
       anthropicSmartModel: str(
         d.anthropic_smart_model,
@@ -322,25 +370,42 @@ async function callOpenRouter(
     { role: "user", content: user },
   ];
 
+  const low = model.toLowerCase();
   // Note: Anthropic models via OpenRouter sometimes reject response_format: json_object,
   // so only pass response_format for OpenAI/Google/Qwen/DeepSeek models, or retry cleanly without it.
-  const wantsJsonFormat =
-    jsonMode && !model.toLowerCase().startsWith("anthropic/");
+  const wantsJsonFormat = jsonMode && !low.startsWith("anthropic/");
+
+  // Reasoning models (DeepSeek V4.1 Flash, Gemini 4 Neon) can exhaust small max_tokens on hidden
+  // chain-of-thought and return content=null unless reasoning effort is tuned to the task budget!
+  let reasoningOpt: Record<string, unknown> | undefined;
+  let effectiveMaxTokens = maxTokens;
+  if (low.includes("deepseek-v4") && maxTokens <= 900) {
+    reasoningOpt = { effort: "none" };
+  } else if (low.includes("gemini-4-neon") || low.includes("gemini-4-carbon")) {
+    reasoningOpt = maxTokens <= 600 ? { effort: "none" } : { effort: "low" };
+    if (maxTokens > 600) effectiveMaxTokens = Math.max(maxTokens + 1500, 4500);
+  }
 
   let body: Record<string, unknown> = {
     model,
     messages,
-    max_tokens: maxTokens,
+    max_tokens: effectiveMaxTokens,
     ...(typeof temperature === "number" ? { temperature } : {}),
     ...(wantsJsonFormat ? { response_format: { type: "json_object" } } : {}),
+    ...(reasoningOpt ? { reasoning: reasoningOpt } : {}),
   };
 
   let res = await postWithRetry(OPENROUTER_URL, headers, body, "openrouter");
 
   if (res.status === 400) {
     const errText = await res.text();
-    if (errText.includes("response_format") || errText.includes("json_object")) {
-      body = { model, messages, max_tokens: maxTokens };
+    if (
+      errText.includes("response_format") ||
+      errText.includes("json_object") ||
+      errText.includes("temperature") ||
+      errText.includes("reasoning")
+    ) {
+      body = { model, messages, max_tokens: effectiveMaxTokens };
       res = await postWithRetry(OPENROUTER_URL, headers, body, "openrouter");
     } else {
       throw new Error(`OpenRouter API 400: ${errText.slice(0, 300)}`);
@@ -486,6 +551,49 @@ async function callOpenAi(
   return text;
 }
 
+function openRouterCandidatesForTier(
+  tier: ModelTier,
+  settings: AiSettings,
+): string[] {
+  const raw: string[] =
+    tier === "flagship"
+      ? [
+          settings.openrouterFlagshipModel,
+          settings.openrouterSynthesisModel,
+          settings.openrouterSmartModel,
+        ]
+      : tier === "synthesis"
+        ? [
+            settings.openrouterSynthesisModel,
+            settings.openrouterFlagshipModel,
+            settings.openrouterSmartModel,
+          ]
+        : tier === "smart"
+          ? [
+              settings.openrouterSmartModel,
+              settings.openrouterFlagshipModel,
+              settings.openrouterFastModel,
+            ]
+          : tier === "ultra"
+            ? [
+                settings.openrouterUltraModel,
+                "openai/gpt-5.6-luna",
+                settings.openrouterFastModel,
+              ]
+            : [
+                settings.openrouterFastModel,
+                "openai/gpt-5.6-luna",
+                settings.openrouterUltraModel,
+              ];
+  const seen = new Set<string>();
+  return raw.filter((m) => {
+    const clean = (m ?? "").trim();
+    if (!clean || seen.has(clean)) return false;
+    seen.add(clean);
+    return true;
+  });
+}
+
 async function runOnProvider(
   provider: AiProvider,
   settings: AiSettings,
@@ -501,27 +609,73 @@ async function runOnProvider(
 ): Promise<string> {
   const jsonMode = opts.jsonMode ?? true;
   if (provider === "openrouter") {
-    const model =
-      opts.tier === "fast"
-        ? settings.openrouterFastModel
-        : settings.openrouterSmartModel;
-    const out = await callOpenRouter(model, opts.system, opts.user, opts.maxTokens, jsonMode, opts.temperature);
-    recordAiCall(provider, model, opts.feature, opts.system.length + opts.user.length, out.length);
-    return out;
+    const candidates = openRouterCandidatesForTier(opts.tier, settings);
+    let lastErr: Error | null = null;
+    for (const model of candidates) {
+      try {
+        const out = await callOpenRouter(
+          model,
+          opts.system,
+          opts.user,
+          opts.maxTokens,
+          jsonMode,
+          opts.temperature,
+        );
+        recordAiCall(
+          provider,
+          model,
+          opts.feature,
+          opts.system.length + opts.user.length,
+          out.length,
+        );
+        return out;
+      } catch (err) {
+        if (err instanceof ProviderQuotaError) throw err;
+        lastErr = err instanceof Error ? err : new Error(String(err));
+        console.warn(
+          `[openrouter] ${model} failed for tier=${opts.tier} (${lastErr.message.slice(0, 120)}); trying next model in fleet…`,
+        );
+      }
+    }
+    throw lastErr ?? new Error("All OpenRouter models in tier failed");
   }
+  const isLight = opts.tier === "fast" || opts.tier === "ultra";
   if (provider === "openai") {
-    const model =
-      opts.tier === "fast" ? settings.openaiFastModel : settings.openaiSmartModel;
-    const out = await callOpenAi(model, opts.system, opts.user, opts.maxTokens, jsonMode, opts.temperature);
-    recordAiCall(provider, model, opts.feature, opts.system.length + opts.user.length, out.length);
+    const model = isLight ? settings.openaiFastModel : settings.openaiSmartModel;
+    const out = await callOpenAi(
+      model,
+      opts.system,
+      opts.user,
+      opts.maxTokens,
+      jsonMode,
+      opts.temperature,
+    );
+    recordAiCall(
+      provider,
+      model,
+      opts.feature,
+      opts.system.length + opts.user.length,
+      out.length,
+    );
     return out;
   }
-  const model =
-    opts.tier === "fast"
-      ? settings.anthropicFastModel
-      : settings.anthropicSmartModel;
-  const out = await callAnthropic(model, opts.system, opts.user, opts.maxTokens, opts.temperature);
-  recordAiCall(provider, model, opts.feature, opts.system.length + opts.user.length, out.length);
+  const model = isLight
+    ? settings.anthropicFastModel
+    : settings.anthropicSmartModel;
+  const out = await callAnthropic(
+    model,
+    opts.system,
+    opts.user,
+    opts.maxTokens,
+    opts.temperature,
+  );
+  recordAiCall(
+    provider,
+    model,
+    opts.feature,
+    opts.system.length + opts.user.length,
+    out.length,
+  );
   return out;
 }
 
@@ -577,26 +731,7 @@ export async function complete(opts: {
         );
         continue;
       }
-      // For OpenRouter model 404/400 fallback to gpt-4o-mini before giving up
-      if (candidate === "openrouter" && opts.tier === "smart") {
-        try {
-          console.warn(
-            `[ai] OpenRouter smart model failed (${lastErr.message.slice(0, 100)}), retrying with openai/gpt-4o-mini`,
-          );
-          return await callOpenRouter(
-            "openai/gpt-4o-mini",
-            opts.system,
-            opts.user,
-            opts.maxTokens,
-            opts.jsonMode ?? true,
-          );
-        } catch (fallbackErr) {
-          lastErr =
-            fallbackErr instanceof Error
-              ? fallbackErr
-              : new Error(String(fallbackErr));
-        }
-      }
+      // Per-tier failover is already handled inside runOnProvider for OpenRouter
       continue;
     }
   }

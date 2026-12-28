@@ -72,6 +72,7 @@ export async function POST(req: NextRequest) {
       maxTokens: 900,
       tier: "fast",
       jsonMode: false,
+      feature: "study-companion",
     });
     return NextResponse.json({ answer: answer.trim() });
   } catch (err) {

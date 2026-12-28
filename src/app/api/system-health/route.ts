@@ -51,9 +51,10 @@ export async function GET() {
           system: "Health probe.",
           user: "Reply with only: OK",
           maxTokens: 16,
-          tier: "fast",
+          tier: "ultra",
           settings,
           jsonMode: false,
+          feature: "health-probe",
         });
         return {
           ok: true,

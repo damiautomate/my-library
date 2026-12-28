@@ -456,7 +456,7 @@ export async function POST(req: NextRequest) {
       system: DIRECTOR_SYSTEM,
       user: userPrompt,
       maxTokens: 320,
-      tier: "fast",
+      tier: "ultra",
       jsonMode: true,
       temperature: forceRefresh ? 0.82 : 0.58,
       feature: "sound-director",

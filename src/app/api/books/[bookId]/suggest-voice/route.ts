@@ -173,7 +173,8 @@ export async function POST(
         "You match books to narrator voices. Reply with JSON only — no prose, no code fences.",
       user: prompt,
       maxTokens: 200,
-      tier: "fast",
+      tier: "ultra",
+      feature: "suggest-voice",
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

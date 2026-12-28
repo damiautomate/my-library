@@ -18,13 +18,31 @@ type Provider = "openrouter" | "anthropic" | "openai";
 
 interface Settings {
   provider: Provider;
+  openrouterFlagshipModel: string;
+  openrouterSynthesisModel: string;
   openrouterSmartModel: string;
   openrouterFastModel: string;
+  openrouterUltraModel: string;
   anthropicSmartModel: string;
   anthropicFastModel: string;
   openaiSmartModel: string;
   openaiFastModel: string;
 }
+
+const FLAGSHIP_PRESETS = [
+  { id: "anthropic/claude-sonnet-5.6", label: "Sonnet 5.6 ($2/$10)" },
+  { id: "google/gemini-4-neon", label: "Gemini 4 Neon ($3/$15)" },
+  { id: "openai/gpt-6.2-sol", label: "GPT-6.2 Sol ($2/$10)" },
+  { id: "openai/gpt-6.1-terra", label: "GPT-6.1 Terra ($1/$5)" },
+  { id: "deepseek/deepseek-v4-pro", label: "DeepSeek V4 Pro ($0.89/$1.51)" },
+];
+
+const FAST_PRESETS = [
+  { id: "anthropic/claude-haiku-5.5", label: "Haiku 5.5 ($0.10/$0.50)" },
+  { id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash ($0.05/$0.24)" },
+  { id: "openai/gpt-5.6-luna", label: "GPT-5.6 Luna ($0.20/$1.20)" },
+  { id: "google/gemma-4-31b-it:free", label: "Gemma 4 31B Free ($0)" },
+];
 
 const PROVIDER_META: Record<
   Provider,
@@ -137,8 +155,11 @@ function AiContent() {
         method: "PUT",
         body: JSON.stringify({
           provider: settings.provider,
+          openrouter_flagship_model: settings.openrouterFlagshipModel,
+          openrouter_synthesis_model: settings.openrouterSynthesisModel,
           openrouter_smart_model: settings.openrouterSmartModel,
           openrouter_fast_model: settings.openrouterFastModel,
+          openrouter_ultra_model: settings.openrouterUltraModel,
           anthropic_smart_model: settings.anthropicSmartModel,
           anthropic_fast_model: settings.anthropicFastModel,
           openai_smart_model: settings.openaiSmartModel,
@@ -224,7 +245,7 @@ function AiContent() {
                 Live AI Usage & Credits
               </h2>
               <span className="rounded-full bg-parchment-100 px-2.5 py-0.5 text-[11px] font-medium text-ink-700">
-                Sound Director cost: ~$0.0002 / scene (&lt;$0.01 / full book)
+                Sound Director (DeepSeek V4.1 Flash): ~$0.00005 / scene (&lt;$0.003 / full book)
               </span>
             </div>
 
@@ -361,50 +382,86 @@ function AiContent() {
           </section>
 
           <section className="ml-card p-5 sm:p-6">
-            <h2 className="text-sm font-semibold text-ink-900">Model Selection</h2>
+            <h2 className="text-sm font-semibold text-ink-900">
+              2026 OpenRouter Model Fleet (Role-Based Routing)
+            </h2>
             <p className="mt-1 text-xs text-ink-500">
-              <strong>Smart</strong> handles Book Prescriber consultations & full
-              book classification. <strong>Fast</strong> handles Coach check-ins &
-              Ask This Book. Changes apply immediately without redeploying.
+              Each task automatically routes to the best model for its depth &amp; cost — with automatic failover inside each tier. Changes apply immediately without redeploying.
             </p>
 
-            <div className="mt-5 grid gap-4 sm:grid-cols-2">
+            <div className="mt-5 grid gap-5 sm:grid-cols-2">
               <ModelRow
-                label="OpenRouter · Smart"
+                label="Flagship · Deep Podcasts & Literary Dialogue"
+                hint="Default: Claude Sonnet 5.6 ($2/$10)"
+                value={settings.openrouterFlagshipModel}
+                onChange={(v) => set("openrouterFlagshipModel", v)}
+                dim={settings.provider !== "openrouter"}
+                presets={FLAGSHIP_PRESETS}
+              />
+              <ModelRow
+                label="Synthesis · Book Prescriber & Whole-Book Reasoning"
+                hint="Default: Gemini 4 Neon ($3/$15)"
+                value={settings.openrouterSynthesisModel}
+                onChange={(v) => set("openrouterSynthesisModel", v)}
+                dim={settings.provider !== "openrouter"}
+                presets={FLAGSHIP_PRESETS}
+              />
+              <ModelRow
+                label="Smart Value · Book AI-Fill Classification & Smart Podcasts"
+                hint="Default: GPT-6.1 Terra ($1/$5)"
                 value={settings.openrouterSmartModel}
                 onChange={(v) => set("openrouterSmartModel", v)}
                 dim={settings.provider !== "openrouter"}
+                presets={FLAGSHIP_PRESETS}
               />
               <ModelRow
-                label="OpenRouter · Fast"
+                label="Fast Everyday · Coach, Ask This Book & Budget Podcasts"
+                hint="Default: Claude Haiku 5.5 ($0.10/$0.50 · fallback GPT-5.6 Luna)"
                 value={settings.openrouterFastModel}
                 onChange={(v) => set("openrouterFastModel", v)}
                 dim={settings.provider !== "openrouter"}
+                presets={FAST_PRESETS}
               />
               <ModelRow
-                label="Anthropic · Smart"
-                value={settings.anthropicSmartModel}
-                onChange={(v) => set("anthropicSmartModel", v)}
-                dim={settings.provider !== "anthropic"}
+                label="Ultra Background · AI Sound Director, Voice Match & Probes"
+                hint="Default: DeepSeek V4.1 Flash ($0.05/$0.24 · fallback GPT-5.6 Luna)"
+                value={settings.openrouterUltraModel}
+                onChange={(v) => set("openrouterUltraModel", v)}
+                dim={settings.provider !== "openrouter"}
+                presets={FAST_PRESETS}
               />
-              <ModelRow
-                label="Anthropic · Fast"
-                value={settings.anthropicFastModel}
-                onChange={(v) => set("anthropicFastModel", v)}
-                dim={settings.provider !== "anthropic"}
-              />
-              <ModelRow
-                label="OpenAI · Smart"
-                value={settings.openaiSmartModel}
-                onChange={(v) => set("openaiSmartModel", v)}
-                dim={settings.provider !== "openai"}
-              />
-              <ModelRow
-                label="OpenAI · Fast"
-                value={settings.openaiFastModel}
-                onChange={(v) => set("openaiFastModel", v)}
-                dim={settings.provider !== "openai"}
-              />
+            </div>
+
+            <div className="mt-6 border-t ml-hairline pt-4">
+              <p className="mb-3 text-[11px] font-semibold uppercase tracking-wider text-ink-400">
+                Direct Vendor Fallbacks (only used if Anthropic or OpenAI direct is selected)
+              </p>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <ModelRow
+                  label="Anthropic Direct · Smart"
+                  value={settings.anthropicSmartModel}
+                  onChange={(v) => set("anthropicSmartModel", v)}
+                  dim={settings.provider !== "anthropic"}
+                />
+                <ModelRow
+                  label="Anthropic Direct · Fast"
+                  value={settings.anthropicFastModel}
+                  onChange={(v) => set("anthropicFastModel", v)}
+                  dim={settings.provider !== "anthropic"}
+                />
+                <ModelRow
+                  label="OpenAI Direct · Smart"
+                  value={settings.openaiSmartModel}
+                  onChange={(v) => set("openaiSmartModel", v)}
+                  dim={settings.provider !== "openai"}
+                />
+                <ModelRow
+                  label="OpenAI Direct · Fast"
+                  value={settings.openaiFastModel}
+                  onChange={(v) => set("openaiFastModel", v)}
+                  dim={settings.provider !== "openai"}
+                />
+              </div>
             </div>
           </section>
 
@@ -455,21 +512,47 @@ function AiContent() {
 
 function ModelRow({
   label,
+  hint,
   value,
   onChange,
   dim,
+  presets,
 }: {
   label: string;
+  hint?: string;
   value: string;
   onChange: (v: string) => void;
   dim: boolean;
+  presets?: Array<{ id: string; label: string }>;
 }) {
   return (
     <div className={dim ? "opacity-55" : undefined}>
-      <label className="mb-1.5 block text-xs font-medium text-ink-600">
+      <label className="mb-1 block text-xs font-semibold text-ink-700">
         {label}
       </label>
+      {hint && <p className="mb-1.5 text-[11px] text-ink-500">{hint}</p>}
       <Input value={value} onChange={(e) => onChange(e.target.value)} />
+      {presets && presets.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap gap-1">
+          {presets.map((p) => {
+            const active = value.trim() === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onChange(p.id)}
+                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                  active
+                    ? "border-oxblood-600 bg-oxblood-50 text-oxblood-700"
+                    : "ml-hairline bg-parchment-50 text-ink-600 hover:bg-parchment-100"
+                }`}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
