@@ -40,6 +40,8 @@ export async function GET(req: NextRequest) {
   let coachTier: "flagship" | "smart" | "fast" = "flagship";
   let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
   let lastWebhook: Record<string, unknown> | null = null;
+  let recentMessages: Array<Record<string, unknown>> | undefined;
+  const includeMessages = req.nextUrl.searchParams.get("includeMessages") === "1";
 
   try {
     const [userSnap, threadSnap, debugSnap] = await Promise.all([
@@ -65,6 +67,9 @@ export async function GET(req: NextRequest) {
       th.whatsapp_voice_mode === "text_only"
     ) {
       whatsappVoiceMode = th.whatsapp_voice_mode;
+    }
+    if (includeMessages && Array.isArray(th.messages)) {
+      recentMessages = (th.messages as Array<Record<string, unknown>>).slice(-6);
     }
   } catch (err) {
     console.warn("[whatsapp/status] Firestore read skipped:", err instanceof Error ? err.message : err);
@@ -99,6 +104,7 @@ export async function GET(req: NextRequest) {
       coachNickname,
       coachTier,
       whatsappVoiceMode,
+      ...(recentMessages ? { recentMessages } : {}),
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } },
   );

@@ -317,6 +317,7 @@ export async function POST(req: NextRequest) {
               text: spoken,
               voice: ctx.coachVoice || "Andrew",
               speed: 1.0,
+              fastFailover: true,
             }),
             new Promise<never>((_, reject) =>
               setTimeout(() => reject(new Error("Voice synthesis timed out after 18s")), 18_000),

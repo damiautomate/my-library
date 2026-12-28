@@ -695,6 +695,8 @@ export async function synthesizeStudioNeural(opts: {
   text: string;
   voiceId?: string | null;
   speed?: number;
+  maxAttempts?: number;
+  timeoutMs?: number;
 }): Promise<StudioSynthesisResult> {
   const voiceInfo = normalizeStudioVoice(opts.voiceId);
   const speed = Math.max(0.5, Math.min(2.25, Number(opts.speed || 1.0)));
@@ -723,15 +725,16 @@ export async function synthesizeStudioNeural(opts: {
 
   // STRICT SPEAKER IDENTITY LOCK: NEVER substitute a different speaker or Multilingual variant
   // (AndrewMultilingual has a noticeably different timbre/cadence than AndrewNeural).
+  const attempts = Math.max(1, Math.min(5, Number(opts.maxAttempts || 5)));
   let lastErr: Error | null = null;
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const tryEdgeVoice = voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
         edgeVoice: tryEdgeVoice,
         rateStr,
-        timeoutMs: attempt === 0 ? 10_000 : 14_000,
+        timeoutMs: opts.timeoutMs ?? (attempt === 0 ? 10_000 : 14_000),
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =
