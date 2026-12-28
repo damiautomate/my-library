@@ -286,20 +286,42 @@ export async function POST(req: NextRequest) {
         persistThread: true,
       });
 
+      // 1. Send the text reply IMMEDIATELY so a slow/hanging TTS socket can NEVER block or drop your reply!
+      const sendRes = await sendWhatsAppText(sender, finalReplyText);
+      if (!sendRes.ok) {
+        console.error("[whatsapp/webhook] sendWhatsAppText failed:", sendRes.error);
+      }
+
       const shouldSendVoice =
         ctx.whatsappVoiceMode !== "text_only" &&
         (ctx.whatsappVoiceMode === "always" || isVoiceInput || structured.wantsVoiceReply);
+
+      // 2. Record text reply immediately before attempting optional voice-note TTS
+      await recordWebhookDebug({
+        lastReplyAtIso: new Date().toISOString(),
+        lastIncomingPreview: userLogLabel.slice(0, 100),
+        lastSendOk: sendRes.ok,
+        lastSendError: sendRes.error ?? null,
+        lastVoiceOk: shouldSendVoice ? null : null,
+        lastVoiceError: null,
+        lastAiError: null,
+      });
 
       let voiceOk: boolean | null = null;
       let voiceError: string | null = null;
       if (shouldSendVoice) {
         try {
           const spoken = cleanCoachForSpeech(structured.reply);
-          const synth = await synthesizeWithFallback({
-            text: spoken,
-            voice: ctx.coachVoice || "Andrew",
-            speed: 1.0,
-          });
+          const synth = await Promise.race([
+            synthesizeWithFallback({
+              text: spoken,
+              voice: ctx.coachVoice || "Andrew",
+              speed: 1.0,
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error("Voice synthesis timed out after 18s")), 18_000),
+            ),
+          ]);
           const aRes = await sendWhatsAppAudio(sender, synth.mp3, "coach-reply.mp3");
           voiceOk = aRes.ok;
           voiceError = aRes.error ?? null;
@@ -311,21 +333,11 @@ export async function POST(req: NextRequest) {
           voiceError = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
           console.warn("[whatsapp/webhook] voice note synth/send failed:", voiceError);
         }
+        await recordWebhookDebug({
+          lastVoiceOk: voiceOk,
+          lastVoiceError: voiceError,
+        });
       }
-
-      const sendRes = await sendWhatsAppText(sender, finalReplyText);
-      if (!sendRes.ok) {
-        console.error("[whatsapp/webhook] sendWhatsAppText failed:", sendRes.error);
-      }
-      await recordWebhookDebug({
-        lastReplyAtIso: new Date().toISOString(),
-        lastIncomingPreview: userLogLabel.slice(0, 100),
-        lastSendOk: sendRes.ok,
-        lastSendError: sendRes.error ?? null,
-        lastVoiceOk: voiceOk,
-        lastVoiceError: voiceError,
-        lastAiError: null,
-      });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error("[whatsapp/webhook] failed:", errMsg);
