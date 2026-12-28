@@ -789,7 +789,7 @@ export async function generateCapableCoachReply(opts: {
   const raw = await complete({
     system: REAL_COACH_SYSTEM,
     user: userPrompt,
-    maxTokens: 950,
+    maxTokens: 1600,
     tier: effectiveTier,
     jsonMode: true,
     temperature: 0.78,
@@ -865,8 +865,19 @@ export async function generateCapableCoachReply(opts: {
     }
   } catch {}
 
+  // Defensive fallback: NEVER leak raw JSON syntax like `{"reply":"...` to WhatsApp!
+  let fallbackText = raw.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
+  const partialMatch = fallbackText.match(/"reply"\s*:\s*"([\s\S]*?)(?:"\s*,|"\s*\}|$)/);
+  if (partialMatch && partialMatch[1]) {
+    fallbackText = partialMatch[1]
+      .replace(/\\n/g, "\n")
+      .replace(/\\"/g, '"')
+      .replace(/\\\\/g, "\\")
+      .trim();
+  }
+
   return {
-    reply: raw.trim(),
+    reply: fallbackText,
     newActionItem: null,
     completeActionId: null,
     logSession: null,

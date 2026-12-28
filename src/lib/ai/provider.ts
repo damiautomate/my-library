@@ -391,8 +391,9 @@ async function callOpenRouter(
   // so only pass response_format for OpenAI/Google/Qwen/DeepSeek models, or retry cleanly without it.
   const wantsJsonFormat = jsonMode && !low.startsWith("anthropic/");
 
-  // Reasoning models (DeepSeek V4.1 Flash, Gemini 4 Neon) can exhaust small max_tokens on hidden
-  // chain-of-thought and return content=null unless reasoning effort is tuned to the task budget!
+  // Reasoning/adaptive-thinking models (DeepSeek V4, Gemini 4 Neon, Claude 5, GPT-6) share
+  // max_tokens between hidden thinking and visible output — tune effort & add headroom so
+  // responses NEVER truncate mid-JSON!
   let reasoningOpt: Record<string, unknown> | undefined;
   let effectiveMaxTokens = maxTokens;
   if (low.includes("deepseek-v4") && maxTokens <= 900) {
@@ -400,6 +401,12 @@ async function callOpenRouter(
   } else if (low.includes("gemini-4-neon") || low.includes("gemini-4-carbon")) {
     reasoningOpt = maxTokens <= 600 ? { effort: "none" } : { effort: "low" };
     if (maxTokens > 600) effectiveMaxTokens = Math.max(maxTokens + 1500, 4500);
+  } else if (low.includes("claude-sonnet-5") || low.includes("claude-opus-5")) {
+    reasoningOpt = { effort: "low" };
+    effectiveMaxTokens = Math.max(maxTokens + 1600, 3200);
+  } else if (low.includes("gpt-6.")) {
+    reasoningOpt = { effort: "low" };
+    effectiveMaxTokens = Math.max(maxTokens + 1200, 2600);
   }
 
   let body: Record<string, unknown> = {
