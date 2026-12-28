@@ -110,7 +110,7 @@ function greetingFor(d: Date): string {
 }
 
 function TodayDeskWorkspace() {
-  const { firebaseUser, userDoc } = useAuth();
+  const { firebaseUser, userDoc, isAdmin, canSeeLibrary, canAddBooks } = useAuth();
   const [books, setBooks] = useState<Book[]>(() => getCachedPublishedBooks());
   const [progressDocs, setProgressDocs] = useState<ReadingProgressDoc[]>([]);
   const [progressLoaded, setProgressLoaded] = useState<boolean>(false);
@@ -170,10 +170,11 @@ function TodayDeskWorkspace() {
   }, [firebaseUser]);
 
   useEffect(() => {
-    listBooks({ status: "published" })
+    if (!firebaseUser) return;
+    listBooks({ status: "published", forceRefresh: true })
       .then(setBooks)
       .finally(() => setLoading(false));
-  }, []);
+  }, [firebaseUser, canSeeLibrary]);
 
   useEffect(() => {
     if (!firebaseUser) return;
@@ -690,9 +691,18 @@ function TodayDeskWorkspace() {
                 Your reading desk is ready
               </h2>
               <p className="mt-1 max-w-sm text-xs text-ink-500">
-                Open any book below or add your first PDF/EPUB to begin reading
-                with free neural voices.
+                {books.length === 0
+                  ? "Books shared with you will appear right here — ready for neural voice narration, highlights, and notes."
+                  : "Open any book below or start a reading plan to begin reading with free neural voices."}
               </p>
+              {canAddBooks && !isAdmin && (
+                <Link
+                  href="/library/upload"
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-oxblood-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-oxblood-700"
+                >
+                  + Upload Your First Book
+                </Link>
+              )}
             </div>
           )}
         </div>

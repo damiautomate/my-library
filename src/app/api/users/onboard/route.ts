@@ -98,7 +98,12 @@ export async function POST(req: NextRequest) {
   const inviteData = invite.data() as {
     invited_by: string;
     role: "admin" | "member";
+    can_see_library?: boolean;
+    can_add_books?: boolean;
   };
+  const isInvitedAdmin = inviteData.role === "admin";
+  const canSeeLibrary = isInvitedAdmin ? true : inviteData.can_see_library === true;
+  const canAddBooks = isInvitedAdmin ? true : inviteData.can_add_books === true;
 
   const fallbackEmailName = (
     typeof decoded.firebase?.identities?.email?.[0] === "string"
@@ -116,6 +121,8 @@ export async function POST(req: NextRequest) {
     display_name: requestedName || decoded.name || fallbackEmailName || "Reader",
     photo_url: decoded.picture ?? null,
     role: inviteData.role,
+    can_see_library: canSeeLibrary,
+    can_add_books: canAddBooks,
     invited_by: inviteData.invited_by,
     reading_days: [],
     disabled: false,

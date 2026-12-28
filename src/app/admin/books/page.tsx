@@ -543,6 +543,7 @@ function StatusPill({ status }: { status: BookStatus }) {
     published: "ml-chip ml-chip--forest",
     draft: "ml-chip ml-chip--gold",
     archived: "ml-chip",
+    personal: "ml-chip ml-chip--accent",
   };
   return <span className={map[status]}>{status}</span>;
 }

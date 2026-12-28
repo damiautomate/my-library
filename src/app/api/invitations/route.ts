@@ -49,7 +49,12 @@ export async function POST(req: NextRequest) {
   const auth = await requireAdmin(req);
   if (auth instanceof NextResponse) return auth;
 
-  let body: { email?: string; role?: "admin" | "member" };
+  let body: {
+    email?: string;
+    role?: "admin" | "member";
+    can_see_library?: boolean;
+    can_add_books?: boolean;
+  };
   try {
     body = await req.json();
   } catch {
@@ -58,6 +63,8 @@ export async function POST(req: NextRequest) {
 
   const email = (body.email ?? "").trim().toLowerCase();
   const role: "admin" | "member" = body.role === "admin" ? "admin" : "member";
+  const canSeeLibrary = role === "admin" ? true : body.can_see_library === true;
+  const canAddBooks = role === "admin" ? true : body.can_add_books === true;
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return NextResponse.json({ error: "Invalid email" }, { status: 400 });
@@ -81,10 +88,19 @@ export async function POST(req: NextRequest) {
     email,
     invited_by: auth.uid,
     role,
+    can_see_library: canSeeLibrary,
+    can_add_books: canAddBooks,
     status: "pending",
     created_at: FieldValue.serverTimestamp(),
   });
-  return NextResponse.json({ id: ref.id, email, role, status: "pending" });
+  return NextResponse.json({
+    id: ref.id,
+    email,
+    role,
+    can_see_library: canSeeLibrary,
+    can_add_books: canAddBooks,
+    status: "pending",
+  });
 }
 
 // DELETE — revoke an invitation by ID (passed as ?id=)

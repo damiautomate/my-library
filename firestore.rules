@@ -19,6 +19,8 @@ rules_version = '2';
 //   - last_active_at: timestamp | null (optional)
 //   - reading_days: list<string> (optional, <= 5000 entries)
 //   - disabled: bool (optional, immutable for non-admins)
+//   - can_see_library: bool (optional, immutable for non-admins; defaults to allowed if absent on legacy docs)
+//   - can_add_books: bool (optional, immutable for non-admins)
 //   - life_profile: map | null (optional, personal growth & Studio preferences;
 //     paper_tint: "crisp" | "warm" | "dim" | "oled";
 //     active_spiritual_pillar_index: number 0..20)
@@ -31,15 +33,21 @@ rules_version = '2';
 //   - invited_by: string (optional, <= 320 chars)
 //   - role: "admin" | "member" (required)
 //   - status: "pending" | "accepted" | "revoked" (required)
+//   - can_see_library: bool (optional)
+//   - can_add_books: bool (optional)
 //   - created_at: timestamp | null (optional)
 //   - accepted_at: timestamp | null (optional)
 //   - expires_at: timestamp | null (optional)
 //
 // Collection: books
 // Document ID: {bookId}
-// Fields (members read published books; admins read/write all):
+// Fields (members read published books if can_see_library, their own personal books,
+//   or books explicitly shared with them via shared_with; admins read/write all):
 //   - title: string (required, 1..500 chars)
-//   - status: "draft" | "published" | "archived" (required)
+//   - status: "draft" | "published" | "archived" | "personal" (required)
+//   - owner_uid: string | null (optional, <= 128 chars; uploader UID for personal books)
+//   - owner_name: string | null (optional, <= 200 chars; display name of uploader/sharer)
+//   - shared_with: list<string> (optional, <= 200 entries; UIDs granted peer read access)
 //   - authors, rooms, spiritual_pillars, spiritual_subcategories, life_domains,
 //     life_stages, reading_modes, cultural_contexts, outcomes, fields,
 //     pairs_with, parent_books, child_books: list (bounded)
@@ -211,6 +219,14 @@ service cloud.firestore {
         && (userDoc().role == "member" || userDoc().role == "admin");
     }
 
+    function userCanSeeLibrary() {
+      return isAdmin()
+        || (
+          isMember()
+          && (!("can_see_library" in userDoc()) || userDoc().can_see_library == true)
+        );
+    }
+
     // Strict schema helper:
     // - On create: every field in the new document must be in `allowed`.
     // - On update: every field added, modified, or removed by the client must be in `allowed`
@@ -353,6 +369,8 @@ service cloud.firestore {
           "last_active_at",
           "reading_days",
           "disabled",
+          "can_see_library",
+          "can_add_books",
           "life_profile",
           "updated_at"
         ])
@@ -366,6 +384,8 @@ service cloud.firestore {
         && isOptionalTimestamp(data, "last_active_at")
         && isOptionalList(data, "reading_days", 5000)
         && isOptionalBool(data, "disabled")
+        && isOptionalBool(data, "can_see_library")
+        && isOptionalBool(data, "can_add_books")
         && (!("life_profile" in data) || data.life_profile == null || isValidLifeProfile(data.life_profile))
         && isOptionalTimestamp(data, "updated_at");
     }
@@ -377,6 +397,8 @@ service cloud.firestore {
           "invited_by",
           "role",
           "status",
+          "can_see_library",
+          "can_add_books",
           "created_at",
           "accepted_at",
           "expires_at"
@@ -385,18 +407,23 @@ service cloud.firestore {
         && isOptionalString(data, "invited_by", 320)
         && isRequiredEnum(data, "role", ["admin", "member"])
         && isRequiredEnum(data, "status", ["pending", "accepted", "revoked"])
+        && isOptionalBool(data, "can_see_library")
+        && isOptionalBool(data, "can_add_books")
         && isOptionalTimestamp(data, "created_at")
         && isOptionalTimestamp(data, "accepted_at")
         && isOptionalTimestamp(data, "expires_at");
     }
 
     function isValidBook(data) {
-      return data.keys().size() <= 70
+      return data.keys().size() <= 75
         && hasOnlyAllowedWriteKeys([
           "id",
           "title",
           "subtitle",
           "authors",
+          "owner_uid",
+          "owner_name",
+          "shared_with",
           "description",
           "cover_url",
           "cover_public_id",
@@ -457,10 +484,13 @@ service cloud.firestore {
           "status"
         ])
         && isRequiredString(data, "title", 1, 500)
-        && isRequiredEnum(data, "status", ["draft", "published", "archived"])
+        && isRequiredEnum(data, "status", ["draft", "published", "archived", "personal"])
         && isOptionalString(data, "id", 200)
         && isOptionalString(data, "subtitle", 1000)
         && isOptionalList(data, "authors", 50)
+        && isOptionalString(data, "owner_uid", 128)
+        && isOptionalString(data, "owner_name", 200)
+        && isOptionalList(data, "shared_with", 200)
         && isOptionalString(data, "description", 30000)
         && isOptionalString(data, "cover_url", 2048)
         && isOptionalString(data, "cover_public_id", 500)
@@ -919,7 +949,15 @@ service cloud.firestore {
                       || (
                         isOwner(userId)
                         && isMember()
-                        && areImmutableFieldsUnchanged(["uid", "role", "disabled", "joined_at", "invited_by"])
+                        && areImmutableFieldsUnchanged([
+                          "uid",
+                          "role",
+                          "disabled",
+                          "joined_at",
+                          "invited_by",
+                          "can_see_library",
+                          "can_add_books"
+                        ])
                       )
                     );
       allow delete: if isAdmin();
@@ -932,10 +970,19 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    // BOOKS — active members read published books only; admins read/write all books.
+    // BOOKS — admins read/write all books; active members may read:
+    //   1. published library books when userCanSeeLibrary() is true,
+    //   2. their own personal books (owner_uid == request.auth.uid), or
+    //   3. books explicitly shared with them (request.auth.uid in shared_with).
+    // Each read rule is a separate allow statement with direct query-provable
+    // field predicates so Firestore allows all 3 client queries and single-doc gets.
+    // Member personal uploads & sharing mutations go through authenticated API routes
+    // (Admin SDK), so direct client writes remain strictly admin-only.
     match /books/{bookId} {
-      allow read: if isMember() && resource.data.status == "published";
       allow read: if isAdmin();
+      allow read: if isMember() && resource.data.status == "published" && userCanSeeLibrary();
+      allow read: if isMember() && resource.data.owner_uid == request.auth.uid;
+      allow read: if isMember() && (request.auth.uid in resource.data.shared_with);
       allow create, update: if isAdmin() && isValidBook(request.resource.data);
       allow delete: if isAdmin();
     }

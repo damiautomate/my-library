@@ -13,6 +13,10 @@ interface RoleBody {
   role?: "admin" | "member";
   /** Set to true to suspend the user, false to re-enable. */
   disabled?: boolean;
+  /** Toggle whether this member can see the shared library catalog. */
+  can_see_library?: boolean;
+  /** Toggle whether this member can upload their own personal books. */
+  can_add_books?: boolean;
 }
 
 async function requireAdmin(
@@ -55,9 +59,14 @@ export async function POST(req: NextRequest) {
   if (!body.uid) {
     return NextResponse.json({ error: "Missing uid" }, { status: 400 });
   }
-  if (body.role === undefined && body.disabled === undefined) {
+  if (
+    body.role === undefined &&
+    body.disabled === undefined &&
+    body.can_see_library === undefined &&
+    body.can_add_books === undefined
+  ) {
     return NextResponse.json(
-      { error: "Provide role and/or disabled" },
+      { error: "Provide at least one field to update" },
       { status: 400 },
     );
   }
@@ -97,6 +106,12 @@ export async function POST(req: NextRequest) {
   };
   if (body.role !== undefined) patch.role = body.role;
   if (body.disabled !== undefined) patch.disabled = body.disabled;
+  if (typeof body.can_see_library === "boolean") {
+    patch.can_see_library = body.can_see_library;
+  }
+  if (typeof body.can_add_books === "boolean") {
+    patch.can_add_books = body.can_add_books;
+  }
   await targetRef.update(patch);
   invalidateMemberCache(body.uid);
   if (body.disabled === true) {

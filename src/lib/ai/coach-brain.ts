@@ -208,7 +208,8 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   const [
     userSnap,
     threadSnap,
-    booksSnap,
+    ownBooksSnap,
+    sharedBooksSnap,
     progressSnap,
     notesSnap,
     slotsSnap,
@@ -220,7 +221,8 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   ] = await Promise.all([
     adminDb.doc(`users/${uid}`).get(),
     adminDb.doc(`accountability_threads/${uid}_coach`).get(),
-    adminDb.collection("books").where("status", "==", "published").limit(300).get(),
+    adminDb.collection("books").where("owner_uid", "==", uid).limit(200).get(),
+    adminDb.collection("books").where("shared_with", "array-contains", uid).limit(200).get(),
     adminDb.collection("reading_progress").where("user_id", "==", uid).limit(300).get(),
     adminDb.collection("book_notes").where("user_id", "==", uid).limit(1000).get(),
     adminDb.collection("reading_timetable").where("user_id", "==", uid).limit(40).get(),
@@ -234,19 +236,30 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   const u = (userSnap.data() ?? {}) as Record<string, unknown>;
   const lp = (u.life_profile ?? {}) as Record<string, unknown>;
   const th = (threadSnap.data() ?? {}) as Record<string, unknown>;
+  const userCanSeeLibrary = u.role === "admin" || u.can_see_library !== false;
 
-  // 1. Full Published Book Catalog Map
+  const publishedSnap = userCanSeeLibrary
+    ? await adminDb.collection("books").where("status", "==", "published").limit(300).get()
+    : null;
+
+  // 1. Visible Book Catalog Map (strictly respects can_see_library + own uploads + shared_with!)
   const bookMap = new Map<string, BookMetaBrief>();
-  for (const bDoc of booksSnap.docs) {
-    const b = bDoc.data() ?? {};
-    bookMap.set(bDoc.id, {
-      id: bDoc.id,
-      title: String(b.title || bDoc.id).trim(),
-      authors: Array.isArray(b.authors) ? b.authors.map(String).slice(0, 2) : [],
-      pageCount: Number(b.page_count || 0),
-      rooms: Array.isArray(b.rooms) ? b.rooms.map(String) : [],
-    });
-  }
+  const ingestBooks = (docs: Array<{ id: string; data: () => Record<string, unknown> }>) => {
+    for (const bDoc of docs) {
+      const b = bDoc.data() ?? {};
+      if (b.status === "archived" && u.role !== "admin") continue;
+      bookMap.set(bDoc.id, {
+        id: bDoc.id,
+        title: String(b.title || bDoc.id).trim(),
+        authors: Array.isArray(b.authors) ? b.authors.map(String).slice(0, 2) : [],
+        pageCount: Number(b.page_count || 0),
+        rooms: Array.isArray(b.rooms) ? b.rooms.map(String) : [],
+      });
+    }
+  };
+  if (publishedSnap) ingestBooks(publishedSnap.docs);
+  ingestBooks(ownBooksSnap.docs);
+  ingestBooks(sharedBooksSnap.docs);
 
   // 2. Reading Progress across ENTIRE library (Active, Near-Done Awaiting Reflection, Finished, Queued)
   const progRows = progressSnap.docs

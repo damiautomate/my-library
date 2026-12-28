@@ -23,6 +23,7 @@ import {
   Stethoscope,
   Sun,
   Sunrise,
+  Upload,
   X as XIcon,
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
@@ -60,7 +61,7 @@ function cleanDisplayName(raw?: string | null): string {
 }
 
 export function Header() {
-  const { firebaseUser, userDoc, isAdmin } = useAuth();
+  const { firebaseUser, userDoc, isAdmin, canAddBooks } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -234,6 +235,30 @@ export function Header() {
               </Link>
             );
           })}
+
+          {!isAdmin && canAddBooks && (
+            <div className="mt-3 border-t ml-hairline pt-3">
+              <Link
+                href="/library/upload"
+                className={
+                  "flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] transition-all " +
+                  (pathname?.startsWith("/library/upload")
+                    ? "bg-oxblood-50 font-semibold text-oxblood-700"
+                    : "font-medium text-ink-600 hover:bg-parchment-100/80 hover:text-ink-900")
+                }
+              >
+                <Upload
+                  size={16}
+                  className={
+                    pathname?.startsWith("/library/upload")
+                      ? "text-oxblood-600"
+                      : "text-ink-400"
+                  }
+                />
+                <span>Upload Book</span>
+              </Link>
+            </div>
+          )}
 
           {isAdmin && (
             <div className="mt-4 border-t ml-hairline pt-3">
@@ -486,6 +511,15 @@ export function Header() {
                       </Link>
                     );
                   })}
+                  {!isAdmin && canAddBooks && (
+                    <Link
+                      href="/library/upload"
+                      className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-ink-700 hover:bg-parchment-100"
+                    >
+                      <Upload size={16} />
+                      Upload Book
+                    </Link>
+                  )}
                   {isAdmin && (
                     <>
                       <Link

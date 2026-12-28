@@ -14,6 +14,8 @@ interface InvitationItem {
   email: string;
   role: "admin" | "member";
   status: "pending" | "accepted" | "revoked";
+  can_see_library?: boolean;
+  can_add_books?: boolean;
   created_at?: { _seconds: number } | null;
 }
 
@@ -34,6 +36,8 @@ function InvitationsContent() {
 
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<"admin" | "member">("member");
+  const [canSeeLibrary, setCanSeeLibrary] = useState(false);
+  const [canAddBooks, setCanAddBooks] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   function buildInviteUrl(inviteEmail: string): string {
@@ -99,7 +103,12 @@ function InvitationsContent() {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ email, role }),
+        body: JSON.stringify({
+          email,
+          role,
+          can_see_library: role === "admin" ? true : canSeeLibrary,
+          can_add_books: role === "admin" ? true : canAddBooks,
+        }),
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
@@ -176,6 +185,34 @@ function InvitationsContent() {
             {busy ? "…" : "Invite"}
           </Button>
         </div>
+        {role === "member" && (
+          <div className="mt-4 flex flex-wrap gap-5 border-t ml-hairline pt-3.5 text-xs text-ink-700">
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={canSeeLibrary}
+                onChange={(e) => setCanSeeLibrary(e.target.checked)}
+                className="h-4 w-4 rounded border-ink-400 accent-oxblood-600"
+              />
+              <span>
+                <strong>Show my shared library</strong>{" "}
+                <span className="text-ink-500">(leave unchecked to start private &amp; share specific books only)</span>
+              </span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={canAddBooks}
+                onChange={(e) => setCanAddBooks(e.target.checked)}
+                className="h-4 w-4 rounded border-ink-400 accent-oxblood-600"
+              />
+              <span>
+                <strong>Allow uploading their own books</strong>{" "}
+                <span className="text-ink-500">(private by default, shareable with you)</span>
+              </span>
+            </label>
+          </div>
+        )}
         {error && (
           <p className="mt-3 text-xs text-oxblood-700">{error}</p>
         )}
@@ -195,6 +232,7 @@ function InvitationsContent() {
               <tr>
                 <th className="px-4 py-3 text-left">Email</th>
                 <th className="px-4 py-3 text-left">Role</th>
+                <th className="px-4 py-3 text-left">Access</th>
                 <th className="px-4 py-3 text-left">Status</th>
                 <th className="px-4 py-3" />
               </tr>
@@ -207,6 +245,20 @@ function InvitationsContent() {
                 >
                   <td className="px-4 py-3 font-mono text-xs">{it.email}</td>
                   <td className="px-4 py-3 capitalize text-ink-700">{it.role}</td>
+                  <td className="px-4 py-3">
+                    {it.role === "admin" ? (
+                      <span className="ml-chip ml-chip--accent">Full Admin</span>
+                    ) : (
+                      <div className="flex flex-wrap gap-1">
+                        <span className={it.can_see_library ? "ml-chip ml-chip--forest" : "ml-chip"}>
+                          {it.can_see_library ? "Library Visible" : "Library Hidden"}
+                        </span>
+                        {it.can_add_books && (
+                          <span className="ml-chip ml-chip--gold">Can Upload</span>
+                        )}
+                      </div>
+                    )}
+                  </td>
                   <td className="px-4 py-3">
                     <StatusPill status={it.status} />
                   </td>

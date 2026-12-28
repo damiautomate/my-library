@@ -64,11 +64,15 @@ export async function GET(
   const shareToken = req.nextUrl.searchParams.get("share");
   const viaShare = await verifyShareGrant(params.bookId, shareToken);
 
+  let callerUid = "";
   let isAdmin = false;
+  let canSeeLibrary = false;
   if (!viaShare) {
     const auth = await verifyRequestUser(req);
     if (auth instanceof NextResponse) return auth;
+    callerUid = auth.uid;
     isAdmin = auth.isAdmin;
+    canSeeLibrary = auth.canSeeLibrary;
   }
 
   const kind = params.kind as Kind;
@@ -97,7 +101,15 @@ export async function GET(
     return NextResponse.json({ error: "Book not found" }, { status: 404 });
   }
 
-  if (book.status !== "published" && !isAdmin && !viaShare) {
+  const isOwner = Boolean(callerUid && book.owner_uid === callerUid);
+  const isSharedRecipient = Boolean(
+    callerUid &&
+      Array.isArray(book.shared_with) &&
+      (book.shared_with as unknown[]).includes(callerUid),
+  );
+  const canReadViaLibrary = book.status === "published" && canSeeLibrary;
+
+  if (!viaShare && !isAdmin && !isOwner && !isSharedRecipient && !canReadViaLibrary) {
     return NextResponse.json({ error: "Not available" }, { status: 403 });
   }
 

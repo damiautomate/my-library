@@ -2,7 +2,16 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { collection, getDocs, orderBy, query } from "firebase/firestore";
-import { Shield, ShieldCheck, UserX, UserCheck, Loader2 } from "lucide-react";
+import {
+  Eye,
+  EyeOff,
+  Loader2,
+  Shield,
+  ShieldCheck,
+  Upload,
+  UserCheck,
+  UserX,
+} from "lucide-react";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { auth, db } from "@/lib/firebase/client";
@@ -40,7 +49,12 @@ function UsersContent() {
 
   async function update(
     targetUid: string,
-    body: { role?: "admin" | "member"; disabled?: boolean },
+    body: {
+      role?: "admin" | "member";
+      disabled?: boolean;
+      can_see_library?: boolean;
+      can_add_books?: boolean;
+    },
     confirmMsg?: string,
   ) {
     if (confirmMsg && !confirm(confirmMsg)) return;
@@ -80,8 +94,10 @@ function UsersContent() {
           The Roll
         </h1>
         <p className="mt-2 max-w-2xl text-sm text-ink-600">
-          Promote, demote, or suspend members. The last active admin can't
-          remove their own admin role — promote someone else first.
+          Control who can see your shared library catalog, who can upload their
+          own books, or promote/suspend members. Even when Shared Library is
+          hidden, you and any member can still share individual books with each
+          other.
         </p>
       </header>
 
@@ -107,6 +123,7 @@ function UsersContent() {
                 <th className="px-4 py-3 text-left">Name</th>
                 <th className="hidden px-4 py-3 text-left md:table-cell">Email</th>
                 <th className="px-4 py-3 text-left">Role</th>
+                <th className="px-4 py-3 text-left">Book Access</th>
                 <th className="px-4 py-3 text-left">Status</th>
                 <th className="px-4 py-3" />
               </tr>
@@ -146,6 +163,61 @@ function UsersContent() {
                       >
                         {u.role}
                       </span>
+                    </td>
+                    <td className="px-4 py-3">
+                      {u.role === "admin" ? (
+                        <span className="text-xs text-ink-500">All books + Upload</span>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void update(u.uid, {
+                                can_see_library: u.can_see_library === false,
+                              })
+                            }
+                            title="Toggle whether this member sees your main shared library catalog"
+                            className={
+                              "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors " +
+                              (u.can_see_library !== false
+                                ? "border-forest-600/35 bg-forest-50 text-forest-700 hover:bg-forest-100"
+                                : "border-ink-400/30 bg-parchment-100 text-ink-600 hover:bg-parchment-200")
+                            }
+                          >
+                            {u.can_see_library !== false ? (
+                              <>
+                                <Eye size={11} />
+                                Library ON
+                              </>
+                            ) : (
+                              <>
+                                <EyeOff size={11} />
+                                Library OFF
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              void update(u.uid, {
+                                can_add_books: u.can_add_books !== true,
+                              })
+                            }
+                            title="Toggle whether this member can upload their own personal books"
+                            className={
+                              "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors " +
+                              (u.can_add_books === true
+                                ? "border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                : "border-ink-400/30 bg-parchment-100 text-ink-500 hover:bg-parchment-200")
+                            }
+                          >
+                            <Upload size={11} />
+                            {u.can_add_books === true ? "Upload ON" : "Upload OFF"}
+                          </button>
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       {u.disabled ? (

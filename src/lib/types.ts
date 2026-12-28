@@ -28,6 +28,10 @@ export interface UserDoc {
   reading_days?: string[];
   /** When true, the member is suspended. Auth still works but the AuthGuard kicks them out. */
   disabled?: boolean;
+  /** Controls whether this member can browse the shared library catalog (`status === "published"`). Admins always see all. */
+  can_see_library?: boolean;
+  /** Controls whether this member is allowed to upload their own personal books. Admins always can. */
+  can_add_books?: boolean;
   /** Personal growth profile, stage alignment, reading rhythm, and Studio preferences. */
   life_profile?: LifeProfile;
 }
@@ -72,6 +76,8 @@ export interface InvitationDoc {
   invited_by: string;
   role: UserRole;
   status: InvitationStatus;
+  can_see_library?: boolean;
+  can_add_books?: boolean;
   created_at: Timestamp;
   accepted_at?: Timestamp;
   expires_at?: Timestamp;
@@ -80,13 +86,19 @@ export interface InvitationDoc {
 // ============================================================
 // BOOKS
 // ============================================================
-export type BookStatus = "draft" | "published" | "archived";
+export type BookStatus = "draft" | "published" | "archived" | "personal";
 
 export interface BookDoc {
   // Core metadata
   title: string;
   subtitle?: string;
   authors: string[];
+  /** Present on member-uploaded personal books (`status === "personal"`). */
+  owner_uid?: string;
+  /** Friendly display name of the person who uploaded/shared the book. */
+  owner_name?: string;
+  /** Array of member UIDs this book has been explicitly shared with. */
+  shared_with?: string[];
   description?: string;
   cover_url?: string;
   isbn_10?: string;

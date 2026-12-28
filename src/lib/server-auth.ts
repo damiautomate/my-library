@@ -93,12 +93,22 @@ export function hasAdminSdkCredentials(): boolean {
 export interface VerifiedCaller {
   uid: string;
   email?: string;
+  displayName?: string;
   isAdmin: boolean;
+  canSeeLibrary: boolean;
+  canAddBooks: boolean;
 }
 
 const VERIFIED_MEMBER_CACHE = new Map<
   string,
-  { isAdmin: boolean; disabled: boolean; at: number }
+  {
+    isAdmin: boolean;
+    disabled: boolean;
+    canSeeLibrary: boolean;
+    canAddBooks: boolean;
+    displayName: string;
+    at: number;
+  }
 >();
 const MEMBER_CACHE_TTL_MS = 15 * 60 * 1000;
 
@@ -141,7 +151,10 @@ export async function verifyRequestUser(
       return {
         uid: decoded.uid,
         email: decoded.email,
+        displayName: cached.displayName,
         isAdmin: cached.isAdmin,
+        canSeeLibrary: cached.canSeeLibrary,
+        canAddBooks: cached.canAddBooks,
       };
     }
 
@@ -153,9 +166,15 @@ export async function verifyRequestUser(
       const data = userSnap.data() ?? {};
       const disabled = Boolean(data.disabled);
       const isAdmin = data.role === "admin";
+      const canSeeLibrary = isAdmin || data.can_see_library !== false;
+      const canAddBooks = isAdmin || data.can_add_books === true;
+      const displayName = String(data.display_name || decoded.email || "Reader").trim();
       VERIFIED_MEMBER_CACHE.set(decoded.uid, {
         isAdmin,
         disabled,
+        canSeeLibrary,
+        canAddBooks,
+        displayName,
         at: Date.now(),
       });
       if (disabled) {
@@ -164,7 +183,10 @@ export async function verifyRequestUser(
       return {
         uid: decoded.uid,
         email: decoded.email,
+        displayName,
         isAdmin,
+        canSeeLibrary,
+        canAddBooks,
       };
     } catch (err) {
       const e = err as { code?: number | string; message?: string; details?: string } | null;
@@ -174,7 +196,10 @@ export async function verifyRequestUser(
         return {
           uid: decoded.uid,
           email: decoded.email,
+          displayName: cached?.displayName ?? decoded.email ?? "Reader",
           isAdmin: cached?.isAdmin ?? false,
+          canSeeLibrary: cached?.canSeeLibrary ?? false,
+          canAddBooks: cached?.canAddBooks ?? false,
         };
       }
       return NextResponse.json(
@@ -190,7 +215,10 @@ export async function verifyRequestUser(
     return {
       uid: verified.uid,
       email: verified.email,
+      displayName: verified.email || "Reader",
       isAdmin: true,
+      canSeeLibrary: true,
+      canAddBooks: true,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

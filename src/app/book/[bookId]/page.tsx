@@ -19,6 +19,9 @@ import {
   CalendarClock,
   CloudDownload,
   CloudOff,
+  Share2,
+  Trash2,
+  Users,
   X as XIcon,
   Star,
 } from "lucide-react";
@@ -31,7 +34,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Textarea } from "@/components/ui/Input";
 import { ReadingProgress } from "@/components/library/ReadingProgress";
 import { BookCompletionModal } from "@/components/readers/BookCompletionModal";
-import { getBook, getCachedBook } from "@/lib/books";
+import { clearPublishedBooksCache, getBook, getCachedBook } from "@/lib/books";
 import { useAuth } from "@/contexts/AuthContext";
 import {
   setStatus,
@@ -89,6 +92,17 @@ function BookDetailContent() {
   const [savedOffline, setSavedOffline] = useState(false);
   const [savingOffline, setSavingOffline] = useState(false);
 
+  // Mutual member-to-member book sharing state
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirMembers, setDirMembers] = useState<
+    Array<{ uid: string; display_name: string; role: "admin" | "member" }>
+  >([]);
+  const [shareDraft, setShareDraft] = useState<Set<string>>(() => new Set());
+  const [shareSaving, setShareSaving] = useState(false);
+  const [shareMsg, setShareMsg] = useState<string | null>(null);
+  const [deletingBook, setDeletingBook] = useState(false);
+
   useEffect(() => {
     if (!book) return;
     const kind = book.pdf_url ? "pdf" : book.epub_url ? "epub" : null;
@@ -140,6 +154,110 @@ function BookDetailContent() {
     (book.voice_segments && book.voice_segments.length > 0)
   );
   const hasAudio = !!book.audio_summary_url;
+  const isPersonalOwner = Boolean(
+    firebaseUser && book.owner_uid && book.owner_uid === firebaseUser.uid,
+  );
+  const canManageSharing = isAdmin || isPersonalOwner;
+  const isSharedWithMe = Boolean(
+    firebaseUser &&
+      !isPersonalOwner &&
+      Array.isArray(book.shared_with) &&
+      book.shared_with.includes(firebaseUser.uid),
+  );
+  const sharedCount = Array.isArray(book.shared_with) ? book.shared_with.length : 0;
+
+  async function openShareModal() {
+    if (!firebaseUser || !book) return;
+    setShareModalOpen(true);
+    setShareMsg(null);
+    setShareDraft(new Set(Array.isArray(book.shared_with) ? book.shared_with : []));
+    setDirLoading(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/members/directory", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        members?: Array<{ uid: string; display_name: string; role: "admin" | "member" }>;
+      };
+      setDirMembers(data.members ?? []);
+    } catch {
+      setShareMsg("Could not load members list.");
+    } finally {
+      setDirLoading(false);
+    }
+  }
+
+  async function handleSaveSharing() {
+    if (!firebaseUser || !book || shareSaving) return;
+    setShareSaving(true);
+    setShareMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(`/api/books/${encodeURIComponent(book.id)}/member-share`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ sharedWith: Array.from(shareDraft) }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not update sharing");
+      setBook((prev) => (prev ? { ...prev, shared_with: data.sharedWith ?? [] } : prev));
+      clearPublishedBooksCache();
+      setShareMsg(
+        data.sharedWith?.length
+          ? `Shared with ${data.sharedWith.length} member${data.sharedWith.length === 1 ? "" : "s"}!`
+          : "Sharing cleared — only you can see this book now.",
+      );
+    } catch (err) {
+      setShareMsg(err instanceof Error ? err.message : "Save failed");
+    } finally {
+      setShareSaving(false);
+    }
+  }
+
+  async function handleLeaveSharedBook() {
+    if (!firebaseUser || !book) return;
+    if (!confirm(`Remove "${book.title}" from your shared books?`)) return;
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(`/api/books/${encodeURIComponent(book.id)}/member-share`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ leaveShare: true }),
+      });
+      if (res.ok) {
+        clearPublishedBooksCache();
+        router.push("/library");
+      }
+    } catch {}
+  }
+
+  async function handleDeletePersonalBook() {
+    if (!firebaseUser || !book || deletingBook) return;
+    if (!confirm(`Delete "${book.title}" permanently? Anyone you shared it with will also lose access.`)) {
+      return;
+    }
+    setDeletingBook(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch(`/api/books/member-upload?bookId=${encodeURIComponent(book.id)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        clearPublishedBooksCache();
+        router.push("/library");
+      }
+    } finally {
+      setDeletingBook(false);
+    }
+  }
   const offlineKind: "pdf" | "epub" | null = book.pdf_url
     ? "pdf"
     : book.epub_url
@@ -340,6 +458,22 @@ function BookDetailContent() {
                 Amazon
               </a>
             )}
+            {canManageSharing && (
+              <Button variant="outline" onClick={() => void openShareModal()}>
+                <Share2 size={14} />
+                {sharedCount > 0 ? `Shared (${sharedCount})` : "Share with Member"}
+              </Button>
+            )}
+            {isPersonalOwner && !isAdmin && (
+              <Button
+                variant="outline"
+                onClick={() => void handleDeletePersonalBook()}
+                disabled={deletingBook}
+              >
+                <Trash2 size={13} />
+                {deletingBook ? "Deleting…" : "Delete"}
+              </Button>
+            )}
             {isAdmin && (
               <Link
                 href={`/admin/books/${book.id}/edit`}
@@ -351,11 +485,115 @@ function BookDetailContent() {
             )}
           </div>
 
-          {book.status === "draft" && (
-            <p className="mt-4 inline-block rounded-sm bg-ink-900/80 px-2 py-0.5 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-parchment-50">
-              Draft — not yet visible to members
-            </p>
-          )}
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            {book.status === "draft" && (
+              <span className="inline-block rounded-sm bg-ink-900/80 px-2 py-0.5 font-mono text-[0.6rem] uppercase tracking-[0.2em] text-parchment-50">
+                Draft — not yet visible to members
+              </span>
+            )}
+            {isPersonalOwner && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/12 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-200">
+                My Uploaded Book
+                {sharedCount > 0 ? ` · Shared with ${sharedCount}` : " · Private"}
+              </span>
+            )}
+            {isSharedWithMe && (
+              <span className="inline-flex items-center gap-2 rounded-full border border-forest-600/30 bg-forest-50 px-2.5 py-0.5 text-xs font-medium text-forest-700">
+                <Users size={12} />
+                Shared with you{book.owner_name ? ` by ${book.owner_name}` : ""}
+                <button
+                  type="button"
+                  onClick={() => void handleLeaveSharedBook()}
+                  className="ml-1 underline opacity-75 hover:opacity-100"
+                >
+                  Remove
+                </button>
+              </span>
+            )}
+          </div>
+
+          {/* Mutual Member Sharing Modal */}
+          <Modal
+            open={shareModalOpen}
+            onClose={() => setShareModalOpen(false)}
+            title={`Share "${book.title}"`}
+          >
+            <div className="space-y-4">
+              <p className="text-xs leading-relaxed text-ink-600">
+                Choose which members can see and read this book in their library. Their reading progress, highlights, and notes stay completely private to them.
+              </p>
+
+              {dirLoading ? (
+                <p className="text-xs text-ink-500">Loading members…</p>
+              ) : dirMembers.length === 0 ? (
+                <p className="rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-600">
+                  No other active members yet. Invite someone in{" "}
+                  <strong>Admin Desk → Invitations</strong> first!
+                </p>
+              ) : (
+                <div className="max-h-64 space-y-1.5 overflow-y-auto rounded-xl border ml-hairline bg-parchment-50 p-2.5">
+                  {dirMembers.map((m) => {
+                    const checked = shareDraft.has(m.uid);
+                    return (
+                      <label
+                        key={m.uid}
+                        className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-3 py-2 text-sm hover:bg-surface"
+                      >
+                        <div className="flex items-center gap-2.5">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setShareDraft((prev) => {
+                                const next = new Set(prev);
+                                if (e.target.checked) next.add(m.uid);
+                                else next.delete(m.uid);
+                                return next;
+                              });
+                            }}
+                            className="h-4 w-4 rounded border-ink-400 accent-oxblood-600"
+                          />
+                          <span className="font-medium text-ink-900">
+                            {m.display_name}
+                          </span>
+                        </div>
+                        <span className="text-[11px] capitalize text-ink-500">
+                          {m.role === "admin" ? "Librarian" : "Member"}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              {shareMsg && (
+                <p className="rounded-lg border border-forest-600/25 bg-forest-50 px-3 py-2 text-xs font-medium text-forest-700">
+                  {shareMsg}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => setShareModalOpen(false)}
+                >
+                  Close
+                </Button>
+                {dirMembers.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="primary"
+                    disabled={shareSaving}
+                    onClick={() => void handleSaveSharing()}
+                  >
+                    <Share2 size={13} />
+                    {shareSaving ? "Saving…" : "Save Sharing"}
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Modal>
         </div>
       </header>
 

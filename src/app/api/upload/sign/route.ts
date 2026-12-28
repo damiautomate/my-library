@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { v2 as cloudinary } from "cloudinary";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { verifyRequestUser } from "@/lib/server-auth";
 
 // Admin SDK at request time only — never statically render.
 export const dynamic = "force-dynamic";
@@ -14,33 +14,15 @@ interface SignRequestBody {
   resource_type?: ResourceType;
 }
 
-/** Validate admin and return UID, or NextResponse on failure. */
-async function requireAdmin(
-  req: NextRequest,
-): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch {
-    return NextResponse.json({ error: "Invalid auth token" }, { status: 401 });
-  }
-  const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!userSnap.exists || userSnap.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
-
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
-  if (auth instanceof NextResponse) return auth;
+  const caller = await verifyRequestUser(req);
+  if (caller instanceof NextResponse) return caller;
+  if (!caller.isAdmin && !caller.canAddBooks) {
+    return NextResponse.json(
+      { error: "Uploading books is not enabled on your account yet." },
+      { status: 403 },
+    );
+  }
 
   const cloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
   const apiKey = process.env.CLOUDINARY_API_KEY;
@@ -60,9 +42,17 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  const folder = (body.folder ?? "my-library").trim();
+  let folder = (body.folder ?? "my-library").trim();
   const publicId = body.public_id?.trim();
   const resourceType: ResourceType = body.resource_type ?? "image";
+
+  // Non-admin members are strictly sandboxed to their own Cloudinary folder prefix
+  if (!caller.isAdmin) {
+    const allowedPrefix = `my-library/member-books/${caller.uid}/`;
+    if (!folder.startsWith(allowedPrefix)) {
+      folder = `${allowedPrefix}uploads`;
+    }
+  }
 
   // Build the params Cloudinary will sign. Cloudinary signs everything that
   // affects the upload outcome; keep this list minimal and deterministic.
