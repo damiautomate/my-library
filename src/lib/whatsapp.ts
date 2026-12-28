@@ -1,0 +1,218 @@
+import "server-only";
+import * as crypto from "node:crypto";
+
+const GRAPH_VERSION = "v21.0";
+
+export interface WhatsAppEnvConfig {
+  accessToken: string;
+  phoneNumberId: string;
+  verifyToken: string;
+  appSecret: string;
+  defaultUid: string;
+}
+
+export function getWhatsAppConfig(): WhatsAppEnvConfig {
+  return {
+    accessToken: (process.env.WHATSAPP_ACCESS_TOKEN || "").trim(),
+    phoneNumberId: (process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim(),
+    verifyToken: (process.env.WHATSAPP_VERIFY_TOKEN || "").trim(),
+    appSecret: (process.env.WHATSAPP_APP_SECRET || "").trim(),
+    defaultUid: (process.env.WHATSAPP_DEFAULT_UID || "").trim(),
+  };
+}
+
+export function isWhatsAppConfigured(): boolean {
+  const cfg = getWhatsAppConfig();
+  return Boolean(cfg.accessToken && cfg.phoneNumberId);
+}
+
+/** Strip spaces, dashes, +, and leading 00 so phone matching works across formats. */
+export function normalizePhoneDigits(raw: string | undefined | null): string {
+  const digits = String(raw ?? "").replace(/[^\d]/g, "");
+  if (digits.startsWith("00") && digits.length > 8) return digits.slice(2);
+  return digits;
+}
+
+/** Verify Meta X-Hub-Signature-256 HMAC if WHATSAPP_APP_SECRET is set. */
+export function verifyMetaSignature(
+  rawBody: string,
+  signatureHeader: string | null,
+): boolean {
+  const { appSecret } = getWhatsAppConfig();
+  if (!appSecret) return true; // Optional secret when user only sets Access Token + Verify Token
+  if (!signatureHeader || !signatureHeader.startsWith("sha256=")) return false;
+  const expected =
+    "sha256=" +
+    crypto.createHmac("sha256", appSecret).update(rawBody, "utf8").digest("hex");
+  try {
+    return crypto.timingSafeEqual(
+      Buffer.from(expected, "utf8"),
+      Buffer.from(signatureHeader, "utf8"),
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function markWhatsAppMessageRead(messageId: string): Promise<void> {
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
+  if (!accessToken || !phoneNumberId || !messageId) return;
+  try {
+    await fetch(`https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        status: "read",
+        message_id: messageId,
+      }),
+    });
+  } catch {}
+}
+
+export async function sendWhatsAppText(
+  toDigits: string,
+  text: string,
+): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
+  if (!accessToken || !phoneNumberId) {
+    return {
+      ok: false,
+      error: "WhatsApp Cloud API is not configured yet (missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID).",
+    };
+  }
+  const to = normalizePhoneDigits(toDigits);
+  if (to.length < 7) return { ok: false, error: "Invalid WhatsApp recipient phone number." };
+
+  const bodyText = text.trim().slice(0, 3900);
+  const res = await fetch(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to,
+        type: "text",
+        text: { preview_url: false, body: bodyText },
+      }),
+    },
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    messages?: Array<{ id?: string }>;
+    error?: { message?: string };
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: data.error?.message || `Meta WhatsApp API HTTP ${res.status}`,
+    };
+  }
+  return { ok: true, messageId: data.messages?.[0]?.id };
+}
+
+/** Upload an MP3 audio buffer to Meta Graph Media API and send it as a playable WhatsApp Voice/Audio message. */
+export async function sendWhatsAppAudio(
+  toDigits: string,
+  mp3Buffer: Buffer,
+  filename = "coach-reply.mp3",
+): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
+  if (!accessToken || !phoneNumberId) {
+    return { ok: false, error: "WhatsApp Cloud API is not configured yet." };
+  }
+  const to = normalizePhoneDigits(toDigits);
+  if (to.length < 7) return { ok: false, error: "Invalid WhatsApp recipient phone number." };
+
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("type", "audio/mpeg");
+  const blob = new Blob([new Uint8Array(mp3Buffer)], { type: "audio/mpeg" });
+  form.append("file", blob, filename);
+
+  const upRes = await fetch(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/media`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      body: form,
+    },
+  );
+  const upData = (await upRes.json().catch(() => ({}))) as {
+    id?: string;
+    error?: { message?: string };
+  };
+  if (!upRes.ok || !upData.id) {
+    return {
+      ok: false,
+      error: upData.error?.message || `Media upload failed (HTTP ${upRes.status})`,
+    };
+  }
+
+  const sendRes = await fetch(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to,
+        type: "audio",
+        audio: { id: upData.id },
+      }),
+    },
+  );
+  const sendData = (await sendRes.json().catch(() => ({}))) as {
+    messages?: Array<{ id?: string }>;
+    error?: { message?: string };
+  };
+  if (!sendRes.ok) {
+    return {
+      ok: false,
+      error: sendData.error?.message || `Audio send failed (HTTP ${sendRes.status})`,
+    };
+  }
+  return { ok: true, messageId: sendData.messages?.[0]?.id };
+}
+
+/** Download an incoming WhatsApp voice note / audio media binary from Meta Graph API. */
+export async function downloadWhatsAppMedia(
+  mediaId: string,
+): Promise<{ buffer: Buffer; mimeType: string } | null> {
+  const { accessToken } = getWhatsAppConfig();
+  if (!accessToken || !mediaId) return null;
+
+  const metaRes = await fetch(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  );
+  if (!metaRes.ok) return null;
+  const meta = (await metaRes.json().catch(() => ({}))) as {
+    url?: string;
+    mime_type?: string;
+  };
+  if (!meta.url) return null;
+
+  const binRes = await fetch(meta.url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!binRes.ok) return null;
+  const arrBuf = await binRes.arrayBuffer();
+  return {
+    buffer: Buffer.from(arrBuf),
+    mimeType: meta.mime_type || "audio/ogg",
+  };
+}

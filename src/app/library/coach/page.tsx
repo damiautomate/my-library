@@ -10,19 +10,26 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  Copy,
   EyeOff,
   Flame,
   HeartHandshake,
   MessageCircle,
+  Mic,
+  MicOff,
   Plus,
   RefreshCw,
   RotateCcw,
+  Send,
   Shuffle,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Star,
   Target,
   Trash2,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
@@ -152,6 +159,32 @@ function CoachHubWorkspace() {
   const [toast, setToast] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
+  // Live Voice Talk with Coach (Web Speech mic + free Edge Neural TTS reply!)
+  const [voiceRepliesOn, setVoiceRepliesOn] = useState(false);
+  const [micRecording, setMicRecording] = useState(false);
+  const [speakingIdx, setSpeakingIdx] = useState<number | null>(null);
+  const coachAudioRef = useRef<HTMLAudioElement | null>(null);
+  const coachBlobUrlRef = useRef<string | null>(null);
+  const coachRecogRef = useRef<{ stop?: () => void } | null>(null);
+
+  // WhatsApp AI Bridge Setup & Live Test Modal
+  const [waModalOpen, setWaModalOpen] = useState(false);
+  const [waLoading, setWaLoading] = useState(false);
+  const [waSaving, setWaSaving] = useState(false);
+  const [waTesting, setWaTesting] = useState<null | "text" | "voice">(null);
+  const [waStatus, setWaStatus] = useState<{
+    configured: boolean;
+    hasAccessToken: boolean;
+    hasPhoneNumberId: boolean;
+    hasVerifyToken: boolean;
+    hasAppSecret: boolean;
+    webhookUrl: string;
+  } | null>(null);
+  const [waPhoneDraft, setWaPhoneDraft] = useState("");
+  const [waVoiceDraft, setWaVoiceDraft] = useState("Andrew");
+  const [waVoiceModeDraft, setWaVoiceModeDraft] = useState<"on_voice" | "always" | "text_only">("on_voice");
+  const [waTestMsg, setWaTestMsg] = useState<string | null>(null);
+
   // Recall rotation, hidden items, and editable Turn-Into-Action modal
   const [recallShuffleSeed, setRecallShuffleSeed] = useState<number>(() => {
     const d = new Date();
@@ -215,6 +248,217 @@ function CoachHubWorkspace() {
   function flash(msg: string) {
     setToast(msg);
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000);
+  }
+
+  // Stop Coach TTS audio on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        coachAudioRef.current?.pause();
+        if (coachBlobUrlRef.current) URL.revokeObjectURL(coachBlobUrlRef.current);
+      } catch {}
+    };
+  }, []);
+
+  async function speakCoachReply(text: string, idx: number, voiceOverride?: string) {
+    if (!firebaseUser || !text.trim()) return;
+    if (speakingIdx === idx) {
+      coachAudioRef.current?.pause();
+      setSpeakingIdx(null);
+      return;
+    }
+    try {
+      coachAudioRef.current?.pause();
+      setSpeakingIdx(idx);
+      const token = await firebaseUser.getIdToken();
+      const cleaned = text
+        .replace(/\*+/g, "")
+        .replace(/[_`#>~]/g, "")
+        .replace(/✅ Added to your Action Board:[\s\S]*$/i, "")
+        .trim()
+        .slice(0, 1400);
+      const res = await fetch("/api/tts/studio", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          text: cleaned,
+          voice: voiceOverride || waVoiceDraft || "Andrew",
+          speed: 1.0,
+        }),
+      });
+      if (!res.ok) throw new Error("Voice unavailable");
+      const blob = await res.blob();
+      if (coachBlobUrlRef.current) URL.revokeObjectURL(coachBlobUrlRef.current);
+      const url = URL.createObjectURL(blob);
+      coachBlobUrlRef.current = url;
+      const audio = coachAudioRef.current || new Audio();
+      coachAudioRef.current = audio;
+      audio.src = url;
+      audio.onended = () => setSpeakingIdx(null);
+      audio.onerror = () => setSpeakingIdx(null);
+      await audio.play();
+    } catch {
+      setSpeakingIdx(null);
+    }
+  }
+
+  function toggleCoachMic() {
+    if (micRecording) {
+      try {
+        coachRecogRef.current?.stop?.();
+      } catch {}
+      setMicRecording(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SR) {
+      flash("Voice mic isn't supported in this browser — type your message or use WhatsApp Voice Notes!");
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.lang = "en-US";
+      rec.interimResults = false;
+      rec.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+          if (voiceRepliesOn) {
+            void handleSendCoach(transcript);
+          }
+        }
+      };
+      rec.onerror = () => setMicRecording(false);
+      rec.onend = () => setMicRecording(false);
+      coachRecogRef.current = rec;
+      setMicRecording(true);
+      rec.start();
+    } catch {
+      setMicRecording(false);
+    }
+  }
+
+  async function openWhatsAppBridgeModal() {
+    setWaModalOpen(true);
+    setWaTestMsg(null);
+    if (!firebaseUser) return;
+    setWaLoading(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/status", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setWaStatus({
+          configured: Boolean(data.configured),
+          hasAccessToken: Boolean(data.hasAccessToken),
+          hasPhoneNumberId: Boolean(data.hasPhoneNumberId),
+          hasVerifyToken: Boolean(data.hasVerifyToken),
+          hasAppSecret: Boolean(data.hasAppSecret),
+          webhookUrl: String(data.webhookUrl || "https://my-library-gold.vercel.app/api/whatsapp/webhook"),
+        });
+        setWaPhoneDraft(
+          String(
+            data.savedPhone ||
+              liveUser?.life_profile?.whatsapp_phone ||
+              userDoc?.life_profile?.whatsapp_phone ||
+              "",
+          ),
+        );
+        setWaVoiceDraft(String(data.coachVoice || "Andrew"));
+        setWaVoiceModeDraft(
+          data.whatsappVoiceMode === "always" || data.whatsappVoiceMode === "text_only"
+            ? data.whatsappVoiceMode
+            : "on_voice",
+        );
+      }
+    } catch {} finally {
+      setWaLoading(false);
+    }
+  }
+
+  async function handleSaveWhatsAppPrefs(e: React.FormEvent) {
+    e.preventDefault();
+    if (!firebaseUser || waSaving) return;
+    setWaSaving(true);
+    setWaTestMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          whatsappPhone: waPhoneDraft.trim(),
+          coachVoice: waVoiceDraft,
+          whatsappVoiceMode: waVoiceModeDraft,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Save failed");
+      flash("Saved your WhatsApp AI Coach number & voice preferences!");
+    } catch (err) {
+      setWaTestMsg(err instanceof Error ? err.message : "Could not save settings");
+    } finally {
+      setWaSaving(false);
+    }
+  }
+
+  async function handleSendWhatsAppTest(sendVoice: boolean) {
+    if (!firebaseUser || waTesting) return;
+    setWaTesting(sendVoice ? "voice" : "text");
+    setWaTestMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/checkin", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          sendVoice,
+          phoneOverride: waPhoneDraft.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setWaTestMsg(
+        sendVoice
+          ? "✅ Sent live AI text + Neural Voice Note to your WhatsApp!"
+          : "✅ Sent live AI check-in message to your WhatsApp!",
+      );
+    } catch (err) {
+      setWaTestMsg(`⚠️ ${err instanceof Error ? err.message : "Failed to send"}`);
+    } finally {
+      setWaTesting(null);
+    }
   }
 
   const bookMap = useMemo(() => new Map(books.map((b) => [b.id, b])), [books]);
@@ -362,6 +606,7 @@ function CoachHubWorkspace() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
+          voiceMode: voiceRepliesOn,
           messages: nextMessages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -395,6 +640,12 @@ function CoachHubWorkspace() {
         mood_or_obstacle: text.slice(0, 600),
         coach_reply: replyText.slice(0, 1200),
       });
+      if (data.newActionItem) {
+        flash(`✅ Added action to your Action Board: "${data.newActionItem}"`);
+      }
+      if (voiceRepliesOn && replyText) {
+        void speakCoachReply(replyText, finalMessages.length - 1, data.coachVoice);
+      }
       setLastCoachPrompt(null);
     } catch (err) {
       setCoachError(err instanceof Error ? err.message : String(err));
@@ -591,19 +842,14 @@ function CoachHubWorkspace() {
             <Target size={13} />
             Commitment
           </Button>
-          <a
-            href={whatsappDeepLink(
-              liveUser?.life_profile?.whatsapp_phone ??
-                userDoc?.life_profile?.whatsapp_phone,
-              buildWhatsAppCheckInReport(),
-            )}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-forest-600/25 bg-forest-50 px-3 py-1.5 text-xs font-semibold text-forest-700 hover:bg-forest-100"
+          <button
+            type="button"
+            onClick={() => void openWhatsAppBridgeModal()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-forest-600/30 bg-forest-50 px-3 py-1.5 text-xs font-semibold text-forest-700 hover:bg-forest-100"
           >
             <MessageCircle size={13} />
-            WhatsApp
-          </a>
+            WhatsApp AI
+          </button>
         </div>
       </header>
 
@@ -695,13 +941,35 @@ function CoachHubWorkspace() {
           ) : (
             <div className="mx-auto max-w-3xl space-y-6 pb-4">
               {messages.map((m, idx) => (
-                <AiChatMessage
-                  key={idx}
-                  role={m.role === "user" ? "user" : "assistant"}
-                  content={m.content}
-                  assistantName="Accountability Coach"
-                  assistantIcon={<HeartHandshake size={14} />}
-                />
+                <div key={idx} className="space-y-1">
+                  <AiChatMessage
+                    role={m.role === "user" ? "user" : "assistant"}
+                    content={m.content}
+                    assistantName="Accountability Coach"
+                    assistantIcon={<HeartHandshake size={14} />}
+                  />
+                  {m.role === "coach" && (
+                    <div className="flex items-center gap-2 pl-10">
+                      <button
+                        type="button"
+                        onClick={() => void speakCoachReply(m.content, idx)}
+                        className="inline-flex items-center gap-1 rounded-full border ml-hairline bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-500 hover:bg-parchment-100 hover:text-ink-900"
+                      >
+                        {speakingIdx === idx ? (
+                          <>
+                            <Square size={10} className="text-oxblood-600" />
+                            Stop Voice
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 size={11} />
+                            Listen
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
               ))}
 
               <div className="flex flex-wrap gap-1.5 pl-10">
@@ -769,9 +1037,51 @@ function CoachHubWorkspace() {
                 className="w-full resize-none bg-transparent py-1 text-[0.9375rem] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:outline-none"
               />
               <div className="mt-1 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-ink-400">
-                  Enter to send · Shift+Enter for new line
-                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={toggleCoachMic}
+                    disabled={sending}
+                    title={micRecording ? "Stop speaking" : "Talk to your Coach"}
+                    className={
+                      "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors " +
+                      (micRecording
+                        ? "border-rose-500 bg-rose-600 text-white animate-pulse"
+                        : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                    }
+                  >
+                    {micRecording ? <MicOff size={12} /> : <Mic size={12} />}
+                    {micRecording ? "Listening…" : "Talk"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !voiceRepliesOn;
+                      setVoiceRepliesOn(next);
+                      if (!next) {
+                        coachAudioRef.current?.pause();
+                        setSpeakingIdx(null);
+                      }
+                      flash(
+                        next
+                          ? "🔊 Live Voice Talk ON — Coach will speak replies aloud!"
+                          : "🔇 Voice Replies muted",
+                      );
+                    }}
+                    className={
+                      "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors " +
+                      (voiceRepliesOn
+                        ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
+                        : "ml-hairline bg-parchment-50 text-ink-500 hover:text-ink-800")
+                    }
+                  >
+                    {voiceRepliesOn ? <Volume2 size={12} /> : <VolumeX size={12} />}
+                    {voiceRepliesOn ? "Voice ON" : "Voice Off"}
+                  </button>
+                  <span className="hidden text-[11px] text-ink-400 sm:inline">
+                    · GPT-6.1 Terra · Reads your books &amp; highlights
+                  </span>
+                </div>
                 <button
                   type="submit"
                   disabled={sending || !input.trim()}
@@ -1430,6 +1740,186 @@ function CoachHubWorkspace() {
             </div>
           </form>
         )}
+      </StudioDialog>
+      {/* ================================================================= */}
+      {/* MODAL 4: CONNECT 2-WAY WHATSAPP AI COACH (CHAT + VOICE NOTES)     */}
+      {/* ================================================================= */}
+      <StudioDialog
+        open={waModalOpen}
+        onClose={() => setWaModalOpen(false)}
+        title="WhatsApp AI Accountability Coach"
+        subtitle="Chat AND exchange live Voice Notes with your GPT-6.1 Terra Coach right inside WhatsApp — synced live with your books, highlights & Action Board"
+        maxWidthClass="max-w-lg"
+      >
+        <div className="space-y-4">
+          {/* Live Bridge Status Pill */}
+          <div
+            className={
+              "flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs " +
+              (waStatus?.configured
+                ? "border-forest-600/30 bg-forest-50 text-forest-800"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-900")
+            }
+          >
+            <span className="font-semibold">
+              {waLoading
+                ? "Checking WhatsApp Cloud Bridge…"
+                : waStatus?.configured
+                  ? "🟢 Connected to Meta WhatsApp Cloud API (2-Way Chat + Voice Ready!)"
+                  : "🟡 Webhook Ready — Add Free Meta WhatsApp Cloud Keys in Vercel"}
+            </span>
+          </div>
+
+          <form onSubmit={handleSaveWhatsAppPrefs} className="space-y-3">
+            <div>
+              <label className="block text-xs font-semibold text-ink-800">
+                Your WhatsApp Number (with country code)
+              </label>
+              <input
+                type="tel"
+                value={waPhoneDraft}
+                onChange={(e) => setWaPhoneDraft(e.target.value)}
+                placeholder="e.g. +2348031234567"
+                className="ml-input mt-1"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-ink-800">
+                  Coach Voice (Free Studio Neural)
+                </label>
+                <select
+                  value={waVoiceDraft}
+                  onChange={(e) => setWaVoiceDraft(e.target.value)}
+                  className="ml-input mt-1"
+                >
+                  <option value="Andrew">Andrew (Warm Male)</option>
+                  <option value="Ava">Ava (Expressive Female)</option>
+                  <option value="Brian">Brian (Deep Calm Male)</option>
+                  <option value="Emma">Emma (Warm Conversational)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-ink-800">
+                  WhatsApp Voice Note Mode
+                </label>
+                <select
+                  value={waVoiceModeDraft}
+                  onChange={(e) =>
+                    setWaVoiceModeDraft(
+                      e.target.value as "on_voice" | "always" | "text_only",
+                    )
+                  }
+                  className="ml-input mt-1"
+                >
+                  <option value="on_voice">Voice Note when I send Voice</option>
+                  <option value="always">Always Voice Note + Text</option>
+                  <option value="text_only">Text Replies Only</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <Button type="submit" size="sm" variant="primary" disabled={waSaving}>
+                <Check size={13} />
+                {waSaving ? "Saving…" : "Save WhatsApp Settings"}
+              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!waStatus?.configured || waTesting !== null}
+                  onClick={() => void handleSendWhatsAppTest(false)}
+                >
+                  <Send size={12} />
+                  {waTesting === "text" ? "Sending…" : "Test Text"}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!waStatus?.configured || waTesting !== null}
+                  onClick={() => void handleSendWhatsAppTest(true)}
+                >
+                  <Volume2 size={12} />
+                  {waTesting === "voice" ? "Sending…" : "Test Voice"}
+                </Button>
+              </div>
+            </div>
+          </form>
+
+          {waTestMsg && (
+            <div className="rounded-xl border ml-hairline bg-parchment-50 px-3 py-2 text-xs text-ink-800">
+              {waTestMsg}
+            </div>
+          )}
+
+          {/* Exact Webhook URL & 3-Step Free Setup */}
+          <div className="space-y-2 rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-700">
+            <div className="font-semibold text-ink-900">
+              1-Time Free Connection (Meta WhatsApp Cloud API — Free Unlimited Replies)
+            </div>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 truncate rounded-lg border ml-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-800">
+                {waStatus?.webhookUrl ||
+                  "https://my-library-gold.vercel.app/api/whatsapp/webhook"}
+              </code>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  const u =
+                    waStatus?.webhookUrl ||
+                    "https://my-library-gold.vercel.app/api/whatsapp/webhook";
+                  void navigator.clipboard?.writeText(u);
+                  flash("Copied Webhook URL!");
+                }}
+              >
+                <Copy size={12} />
+                Copy
+              </Button>
+            </div>
+            <ol className="list-decimal space-y-1 pl-4 text-[11px] leading-relaxed text-ink-600">
+              <li>
+                Open <strong>developers.facebook.com</strong> → Create App → Business → Add{" "}
+                <strong>WhatsApp</strong> (free test &amp; personal number).
+              </li>
+              <li>
+                In Vercel Project Settings → Environment Variables, add:{" "}
+                <code className="font-mono">WHATSAPP_ACCESS_TOKEN</code>,{" "}
+                <code className="font-mono">WHATSAPP_PHONE_NUMBER_ID</code>, and a secret{" "}
+                <code className="font-mono">WHATSAPP_VERIFY_TOKEN</code> (e.g. any password you pick).
+              </li>
+              <li>
+                In Meta WhatsApp → Configuration → Webhook, paste the URL above + your{" "}
+                <code className="font-mono">WHATSAPP_VERIFY_TOKEN</code>, subscribe to{" "}
+                <strong>messages</strong>, and message or send a Voice Note to your Coach!
+              </li>
+            </ol>
+          </div>
+
+          <div className="flex items-center justify-between border-t ml-hairline pt-2 text-xs">
+            <a
+              href={whatsappDeepLink(
+                waPhoneDraft ||
+                  liveUser?.life_profile?.whatsapp_phone ||
+                  userDoc?.life_profile?.whatsapp_phone,
+                buildWhatsAppCheckInReport(),
+              )}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-forest-700 hover:underline"
+            >
+              Or share today&apos;s check-in summary via WhatsApp →
+            </a>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setWaModalOpen(false)}>
+              Close
+            </Button>
+          </div>
+        </div>
       </StudioDialog>
     </main>
   );

@@ -1,21 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import { complete } from "@/lib/ai/provider";
+import {
+  generateCapableCoachReply,
+  loadFullCoachContext,
+} from "@/lib/ai/coach-brain";
+import { adminDb } from "@/lib/firebase/admin";
 import { verifyRequestUser } from "@/lib/server-auth";
+import { FieldValue } from "firebase-admin/firestore";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
-
-const ACCOUNTABILITY_SYSTEM = `You are a thoughtful, calm, deeply observant Reading & Life Accountability Partner inside My Library Studio.
-
-YOUR VOICE & PHILOSOPHY:
-- Talk like a wise, caring friend who genuinely remembers what matters to this reader.
-- Keep replies concise, grounded, and natural (typically 80–180 words).
-- Skip guilt, shame, streak-anxiety, and generic cheerleading ("Great job!! You got this!!").
-- After a win or completed session: be genuinely curious about what landed, what shifted in their thinking, or how they'll test one idea in real life.
-- After a miss, slump, or procrastination: normalize the friction without excusing stagnation — ask calmly what got in the way (energy, timing, wrong book for the season, phone distraction) and propose ONE tiny, realistic adjustment to their timetable or sprint so momentum restarts tonight or tomorrow.
-- Remember the reader's active books, daily timetable slots, active 1-2 day Intense Reading Sprints, active Book Prescriptions, and open Action Board items provided in context.
-- End with ONE concrete, gentle question or next commitment step.`;
 
 export async function POST(req: NextRequest) {
   const caller = await verifyRequestUser(req);
@@ -23,6 +17,7 @@ export async function POST(req: NextRequest) {
 
   let body: {
     messages?: Array<{ role: "user" | "coach"; content: string }>;
+    voiceMode?: boolean;
     context?: {
       displayName?: string;
       activeCommitment?: string;
@@ -50,50 +45,75 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const ctx = body.context ?? {};
-  const ctxBlock = [
-    ctx.displayName ? `Reader: ${ctx.displayName}` : null,
-    ctx.activeCommitment ? `Current Commitment: ${ctx.activeCommitment}` : null,
-    ctx.checkInTime ? `Preferred Daily Check-In Time: ${ctx.checkInTime}` : null,
-    typeof ctx.currentStreak === "number"
-      ? `Current Reading Rhythm Streak: ${ctx.currentStreak} day(s)`
-      : null,
-    ctx.currentlyReading?.length
-      ? `Currently Reading: ${ctx.currentlyReading.join("; ")}`
-      : null,
-    ctx.todaySlots?.length
-      ? `Today's Timetable Slots: ${ctx.todaySlots.join(" | ")}`
-      : null,
-    ctx.activeSprints?.length
-      ? `Active Intense Sprints: ${ctx.activeSprints.join(" | ")}`
-      : null,
-    ctx.recentCheckouts?.length
-      ? `Recent Session Check-Outs:\n${ctx.recentCheckouts.slice(0, 6).map((s) => `- ${s}`).join("\n")}`
-      : null,
-    typeof ctx.openActionsCount === "number"
-      ? `Open Items on Action & Exercise Board: ${ctx.openActionsCount}`
-      : null,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const transcript = messages
-    .slice(-16)
-    .map((m) => `${m.role === "user" ? "READER" : "PARTNER"}: ${m.content}`)
-    .join("\n\n");
-
-  const userPrompt = `LIVE READER CONTEXT:\n${ctxBlock || "No extra context yet."}\n\nCONVERSATION:\n${transcript}\n\nRespond warmly as their Accountability Partner:`;
+  const lastUserMsg =
+    [...messages].reverse().find((m) => m.role === "user")?.content?.trim() ||
+    messages[messages.length - 1]?.content?.trim() ||
+    "";
 
   try {
-    const reply = await complete({
-      system: ACCOUNTABILITY_SYSTEM,
-      user: userPrompt,
-      maxTokens: 600,
-      tier: "fast",
-      jsonMode: false,
-      feature: "accountability",
+    // Load rich live Firestore context (recent highlights, books, open actions, schedule)
+    const serverCtx = await loadFullCoachContext(caller.uid);
+    const clientCtx = body.context ?? {};
+
+    const mergedCtx = {
+      ...serverCtx,
+      displayName: clientCtx.displayName || serverCtx.displayName,
+      activeCommitment: clientCtx.activeCommitment || serverCtx.activeCommitment,
+      checkInTime: clientCtx.checkInTime || serverCtx.checkInTime,
+      todaySlots: clientCtx.todaySlots?.length ? clientCtx.todaySlots : serverCtx.todaySlots,
+      activeSprints: clientCtx.activeSprints?.length ? clientCtx.activeSprints : serverCtx.activeSprints,
+      recentCheckouts: clientCtx.recentCheckouts?.length ? clientCtx.recentCheckouts : serverCtx.recentCheckouts,
+      currentlyReading: clientCtx.currentlyReading?.length ? clientCtx.currentlyReading : serverCtx.currentlyReading,
+      currentStreak:
+        typeof clientCtx.currentStreak === "number"
+          ? clientCtx.currentStreak
+          : serverCtx.currentStreak,
+      openActionsCount:
+        typeof clientCtx.openActionsCount === "number"
+          ? clientCtx.openActionsCount
+          : serverCtx.openActionsCount,
+      messages: messages.slice(0, -1).map((m, idx) => ({
+        role: m.role,
+        content: m.content,
+        created_at_ms: Date.now() - (messages.length - idx) * 1000,
+      })),
+    };
+
+    const { reply, newActionItem } = await generateCapableCoachReply({
+      ctx: mergedCtx,
+      incomingText: lastUserMsg,
+      channel: body.voiceMode ? "whatsapp_voice" : "web",
+      tier: "smart",
     });
-    return NextResponse.json({ reply: reply.trim() });
+
+    // If user asked Coach to capture an Action Item, save it directly to their Action Board!
+    if (newActionItem) {
+      try {
+        await adminDb.collection("book_notes").add({
+          user_id: caller.uid,
+          book_id: "general",
+          user_book: `${caller.uid}_general`,
+          type: "action",
+          body: newActionItem,
+          done: false,
+          starred: false,
+          order: Date.now(),
+          anchor: { source: "coach", page: null, chapter_title: null },
+          created_at: FieldValue.serverTimestamp(),
+          updated_at: FieldValue.serverTimestamp(),
+        });
+      } catch {}
+    }
+
+    const finalReply = newActionItem
+      ? `${reply}\n\n✅ Added to your Action Board: "${newActionItem}"`
+      : reply;
+
+    return NextResponse.json({
+      reply: finalReply,
+      newActionItem,
+      coachVoice: mergedCtx.coachVoice || "Andrew",
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error("[accountability] failed:", msg);

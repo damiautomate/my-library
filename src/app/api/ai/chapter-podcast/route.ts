@@ -29,6 +29,8 @@ export interface PodcastTurn {
   speaker: "A" | "B";
   text: string;
   highlight?: boolean;
+  kind?: "episode" | "listener" | "live_reply";
+  listenerPrompt?: string;
 }
 
 export interface ChapterPodcastPayload {
@@ -69,27 +71,27 @@ const DEPTH_SPEC: Record<
   }
 > = {
   focused: {
-    turnsMin: 8,
-    turnsMax: 11,
+    turnsMin: 14,
+    turnsMax: 18,
     pacingGuide:
-      "8 to 11 rich, unhurried turns (total ~1,050–1,450 words). Let core arguments breathe (65–145 words on main thoughts; 25–65 words on probing follow-ups). Never rush into shallow 1-line ping-pong.",
-    maxTokens: 2600,
+      "14 to 18 vibrant, interactive turns (~1,050–1,450 words total). Use dynamic accordion pacing: ~35% crisp 8–24 word cut-ins & pushbacks, ~45% lively 28–60 word co-thinking riffs, and ~20% earned 65–110 word deeper unpackings. NEVER put two 70+ word turns back-to-back!",
+    maxTokens: 3200,
     twoAct: false,
   },
   deep: {
-    turnsMin: 12,
-    turnsMax: 16,
+    turnsMin: 22,
+    turnsMax: 28,
     pacingGuide:
-      "12 to 16 substantive, unhurried turns (total ~1,800–2,600 words). Let a speaker hold the floor for 75–175 words (4–8 crisp sentences) when developing a real line of thought, analogy, or honest life struggle — contrasted with sharp 25–75 word challenges, follow-up questions, and counter-angles. Follow ONE clear evolving thread so the listener never feels lost.",
-    maxTokens: 4200,
+      "22 to 28 electric, deeply interactive turns (~1,750–2,450 words total). Use NotebookLM-style accordion pacing: ~35% crisp 8–24 word cut-ins, finishing each other's metaphors, and sharp questions; ~45% 28–60 word back-and-forth riffing; and ~20% earned 65–115 word deep-breath insights (ALWAYS immediately reacted to by the other host). NEVER stack two long monologues back-to-back!",
+    maxTokens: 4800,
     twoAct: false,
   },
   masterclass: {
-    turnsMin: 22,
-    turnsMax: 30,
+    turnsMin: 36,
+    turnsMax: 46,
     pacingGuide:
-      "Unhurried two-act seminar (22 to 30 deeply developed turns total, ~3,400–4,800 words). Zero time cap — unpack every major tension, hidden assumption, real-world friction, counter-example, and lasting personal shift with complete intellectual honesty.",
-    maxTokens: 4000,
+      "Unhurried two-act studio deep dive (36 to 46 vividly interactive turns total, ~3,200–4,400 words). Zero time cap — combine fierce real-time host chemistry (cut-ins, pushback, shared metaphors) with deep, life-shaping intellectual honesty.",
+    maxTokens: 4500,
     twoAct: true,
   },
 };
@@ -98,19 +100,19 @@ function scopeInstruction(scope: PodcastScope, scopeLabel: string): string {
   switch (scope) {
     case "whole_book":
       return `SOURCE SCOPE: WHOLE BOOK ("${scopeLabel || "Entire Book"}").
-Synthesize the book's deepest unifying worldview — the hidden architecture connecting its opening tension to its final conclusion. Do NOT walk through chapters one by one like a table of contents! Instead, pull out the 3–4 load-bearing ideas that genuinely reshape how a person sees life, show how they interlock, and wrestle with what it costs to live by them.`;
+Synthesize the book's deepest unifying worldview — the hidden architecture connecting its opening tension to its final conclusion. Do NOT walk through chapters like a table of contents! Pull out the 3–4 load-bearing ideas that genuinely rewire how a person sees life, show how they collide, and wrestle with what it actually costs to live by them.`;
     case "selected_chapters":
       return `SOURCE SCOPE: SELECTED CHAPTERS ("${scopeLabel}").
-Put the chosen chapters into deep conversation with each other — surface the hidden link, escalation, or tension between them rather than recapping each chapter separately.`;
+Put the chosen chapters into live conversation with each other — surface the hidden link, escalation, or tension between them rather than recapping each chapter separately.`;
     case "highlights":
       return `SOURCE SCOPE: LISTENER'S PERSONAL HIGHLIGHTS & NOTES ("${scopeLabel || "My Highlights & Notes"}").
-These exact lines caught the listener's attention while reading! Notice the pattern in what moved them — what hunger, question, or conviction runs through their highlights? Go two layers deeper into the ideas they marked, challenge where those insights get tested in real life, and connect them into a cohesive personal turning point.`;
+These exact lines stopped the listener in their tracks while reading! Spot the hidden pattern running through what they highlighted — what hunger, tension, or conviction connects them? Go two layers deeper, challenge where those insights get tested on a stressful weekday, and weave them into a genuine turning point.`;
     case "chapter":
       return `SOURCE SCOPE: FULL CHAPTER ("${scopeLabel}").
-Engage the deepest core argument and spiritual/intellectual weight of this chapter — trace the real human problem it confronts, why shallow answers fail, and what genuine transformation looks like.`;
+Engage the deepest core argument and spiritual/intellectual weight of this chapter — trace the real human problem it confronts, why shallow fixes fail, and what real transformation actually feels like.`;
     default:
       return `SOURCE SCOPE: CURRENT PASSAGE ("${scopeLabel}").
-Zoom deep into the piercing reality hidden inside these pages — unpack the unspoken assumptions, everyday counterfeits, and lived implications buried inside the text.`;
+Zoom deep into the piercing reality hidden inside these pages — unpack the unspoken assumptions, clever counterfeits, and lived stakes buried inside the text.`;
   }
 }
 
@@ -120,19 +122,109 @@ function styleInstruction(
   style: PodcastStyle,
 ): string {
   if (style === "quick_recap") {
-    return `CONVERSATIONAL LENS: Sharp Clarity & First Principles.
-Strip away all noise to uncover the single deepest truth underneath this text — why conventional thinking gets it backwards, and the clearest mental model the listener can carry out the door.`;
+    return `CONVERSATIONAL LENS: Razor-Sharp Clarity & First Principles.
+Strip away every ounce of fluff to expose the core mental model underneath this text — why conventional instincts get it backwards, tested live between ${hostAName} and ${hostBName} until it clicks unmistakably.`;
   }
   if (style === "debate") {
-    return `CONVERSATIONAL LENS: Honest Intellectual Wrestling & Steel-Manning.
-${hostAName} makes the strongest, most compelling case for the text's radical claim; ${hostBName} refuses easy slogans and presses with genuine real-world friction, honest doubts, psychological blind spots, and tough "what if" scenarios — not to score points, but so both arrive at a harder-won, more authentic truth.`;
+    return `CONVERSATIONAL LENS: High-Voltage Honest Wrestling & Steel-Manning.
+${hostAName} argues the boldest, most compelling version of the text's claim; ${hostBName} refuses easy slogans and interrupts with honest real-world pushback, psychological blind spots, and gritty "yeah, try saying that when..." counter-scenarios — sharpening each other until a harder-won truth emerges.`;
   }
   if (style === "coach") {
-    return `CONVERSATIONAL LENS: Deep Inner Transformation to Lived Practice.
-Bridge the painful gap between *admiring* a profound idea and actually *living* it on an ordinary Tuesday. ${hostAName} exposes why good intentions collapse under pressure; ${hostBName} helps trace concrete inward shifts, diagnostic self-questions, and durable practices that rewire daily habits.`;
+    return `CONVERSATIONAL LENS: From Admiring an Idea to Actually Living It.
+Bridge the uncomfortable gap between nodding at a profound truth and living it on a chaotic Tuesday. ${hostAName} uncovers why good intentions quietly collapse under pressure; ${hostBName} pushes for concrete diagnostic self-questions and real-life friction tests.`;
   }
-  return `CONVERSATIONAL LENS: Deep Soulful & Intellectual Exploration.
-Two deeply thoughtful, widely read, emotionally honest friends sitting down with zero rush to genuinely think through the big truths stirred up by this passage. ${hostAName} has a gift for naming the hidden tension beneath ordinary life and tracing root causes; ${hostBName} brings razor-sharp distinctions, vivid lived metaphors, candid self-examination, and piercing follow-up questions that elevate the whole conversation.`;
+  return `CONVERSATIONAL LENS: NotebookLM+ Deep Studio Chemistry (Alive, Candid, Life-Transforming).
+Two razor-sharp, deeply human co-hosts at live microphones who genuinely think BETTER together than either could alone. They riff, interrupt when a lightbulb hits, finish each other's metaphors, laugh gently at human blind spots, and push straight past surface clichés into ideas that genuinely change how you see your own life.`;
+}
+
+interface ProducerBrief {
+  openingParadox: string;
+  hiddenMechanisms: string[];
+  vividAnalogies: string[];
+  hostBChallenges: string[];
+  groundedAnchors: string[];
+  transformativeShift: string;
+}
+
+async function generateProducerBrief(opts: {
+  bookTitle: string;
+  authors: string[];
+  scope: PodcastScope;
+  scopeLabel: string;
+  style: PodcastStyle;
+  customFocus: string;
+  excerpt: string;
+  quality: PodcastQuality;
+}): Promise<ProducerBrief | null> {
+  const { bookTitle, authors, scope, scopeLabel, style, customFocus, excerpt, quality } = opts;
+  const briefTier = quality === "fast" ? "fast" : "smart";
+
+  const system = `You are the Senior Executive Producer for an extraordinary two-host audio show (NotebookLM-level conversational electricity + C.S. Lewis / Malcolm Gladwell intellectual depth).
+Your job is PASS 1 ONLY: extract the non-obvious intellectual and emotional spine of the source text so our two hosts NEVER fall into summarizing or reciting a book report.
+
+Respond ONLY with strict JSON matching:
+{
+  "openingParadox": "<1 crisp sentence: an arresting, slightly uncomfortable real-life contradiction or paradox hidden in this text so the hosts can open IN MEDIAS RES without any 'Today we are discussing...' intro>",
+  "hiddenMechanisms": [
+    "<deep non-obvious truth or clever human counterfeit exposed by the text 1>",
+    "<deep non-obvious truth or root psychological/spiritual dynamic 2>",
+    "<deep non-obvious truth 3>"
+  ],
+  "vividAnalogies": [
+    "<unexpected, vivid modern-day everyday analogy or sensory metaphor that makes an abstract idea click immediately 1>",
+    "<unexpected everyday modern analogy 2>"
+  ],
+  "hostBChallenges": [
+    "<honest, gritty real-world objection or pushback Host B should hit Host A with mid-conversation 1>",
+    "<sharp skeptical question or 'wait, what about...' tension 2>"
+  ],
+  "groundedAnchors": [
+    "<short authentic concept, illustration, or phrase directly grounded in the source text 1>",
+    "<short authentic anchor from the text 2>"
+  ],
+  "transformativeShift": "<the unforgettable shift in vision, posture, or lived habit the conversation should land on>"
+}`;
+
+  const user = [
+    `Book: "${bookTitle}"${authors.length ? ` by ${authors.join(", ")}` : ""}`,
+    `Scope: ${scope} — ${scopeLabel}`,
+    `Lens: ${style}`,
+    customFocus ? `Listener's Specific Focus: ${customFocus}` : "",
+    `\nSOURCE TEXT:\n"""\n${excerpt.slice(0, 18000)}\n"""`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  try {
+    const raw = await complete({
+      system,
+      user,
+      maxTokens: 900,
+      tier: briefTier,
+      jsonMode: true,
+      temperature: 0.65,
+      feature: "chapter-podcast-brief",
+    });
+    const parsed = parseAiJson(raw);
+    const arr = (v: unknown) =>
+      Array.isArray(v)
+        ? v.map((x) => String(x ?? "").trim()).filter(Boolean).slice(0, 4)
+        : [];
+    const openingParadox = String(parsed.openingParadox ?? "").trim();
+    const hiddenMechanisms = arr(parsed.hiddenMechanisms);
+    if (!openingParadox && hiddenMechanisms.length === 0) return null;
+    return {
+      openingParadox,
+      hiddenMechanisms,
+      vividAnalogies: arr(parsed.vividAnalogies),
+      hostBChallenges: arr(parsed.hostBChallenges),
+      groundedAnchors: arr(parsed.groundedAnchors),
+      transformativeShift: String(parsed.transformativeShift ?? "").trim(),
+    };
+  } catch (err) {
+    console.warn("[chapter-podcast] Pass 1 producer brief skipped:", err instanceof Error ? err.message : err);
+    return null;
+  }
 }
 
 function buildSystemPrompt(opts: {
@@ -164,19 +256,20 @@ function buildSystemPrompt(opts: {
 
   const actRules =
     actMode === "act1"
-      ? `ACT 1 OF 2 (${turnsMin} to ${turnsMax} deeply developed turns):
-- Cover Movement 1 (The Uncomfortable Human Diagnosis) and Movement 2 (Exposing the Counterfeit & Tracing the Root Mechanism).
-- End Act 1 on a genuine, unresolved intellectual/personal question that Act 2 will immediately wrestle with — do NOT wrap up or summarize yet!`
+      ? `ACT 1 OF 2 (${turnsMin} to ${turnsMax} vividly interactive turns):
+- Open IN MEDIAS RES right inside the human tension (NO "Welcome to..." intro!).
+- Cover Movement 1 (The Uncomfortable Everyday Tension) and Movement 2 (Exposing the Clever Counterfeit & Root Mechanism) using lively NotebookLM accordion rhythm!
+- End Act 1 right as ${hostBName} hits ${hostAName} with a sharp, unresolved real-world challenge that Act 2 will immediately jump onto — do NOT wrap up or summarize yet!`
       : actMode === "act2"
-        ? `ACT 2 OF 2 — SEAMLESS CONTINUATION (${turnsMin} to ${turnsMax} deeply developed turns):
-- Continue IMMEDIATELY mid-thought right after Act 1's final turns below — ZERO re-introductions, ZERO "welcome back", ZERO repeating earlier arguments!
-- Deliver Movement 3 (Honest Real-Life Friction, Hard Objections & Counter-Examples) and Movement 4 (The Piercing Reframing & Lasting Shift).
-FINAL TURNS OF ACT 1 TO CONTINUE DIRECTLY FROM:
+        ? `ACT 2 OF 2 — SEAMLESS CONTINUATION (${turnsMin} to ${turnsMax} vividly interactive turns):
+- Continue IMMEDIATELY mid-conversation right off Act 1's final line below — ZERO re-introductions, ZERO "welcome back", ZERO recapping!
+- Deliver Movement 3 (Honest Real-Life Friction, Steel-Manned Pushback & Vivid Modern Analogies) and Movement 4 (The Piercing Breakthrough Shift).
+FINAL TURNS OF ACT 1 TO PICK UP IMMEDIATELY FROM:
 ${act1Tail ?? ""}`
-        : `DEPTH & PACING: ${pacingGuide}`;
+        : `DEPTH & INTERACTIVE PACING: ${pacingGuide}`;
 
   const focusBlock = customFocus
-    ? `\nLISTENER'S SPECIFIC QUESTION / ANGLE:\n"${customFocus}"\nMake this the central compass of the entire conversation!`
+    ? `\nLISTENER'S SPECIFIC QUESTION / ANGLE:\n"${customFocus}"\nWeave this directly into the beating heart of the dialogue!`
     : "";
 
   const jsonShape =
@@ -189,8 +282,8 @@ ${act1Tail ?? ""}`
   ]
 }`
       : `{
-  "episodeTitle": "<evocative 4-9 word title that captures the real human tension>",
-  "hook": "<1 sharp, thought-provoking sentence framing the central question>",
+  "episodeTitle": "<evocative 4-9 word title capturing the real human tension>",
+  "hook": "<1 sharp, intriguing sentence framing the episode's central paradox>",
   "takeaways": ["<deep non-obvious insight 1>", "<deep non-obvious insight 2>", "<deep non-obvious insight 3>", "<deep non-obvious insight 4>"],
   "turns": [
     { "speaker": "A", "text": "...", "highlight": false },
@@ -198,46 +291,52 @@ ${act1Tail ?? ""}`
   ]
 }`;
 
-  return `You are producing a genuinely remarkable, intellectually serious, life-transforming two-person audio conversation — like two deeply wise, articulate friends (think C.S. Lewis, Tim Keller, Malcolm Gladwell, and an honest investigative thinker over late-night coffee) wrestling together with the deepest ideas sparked by a book.
+  return `You are writing PASS 2 — the LIVE UNSCRIPTED-FEELING STUDIO PERFORMANCE for a world-class two-host audio conversation.
+Your mission is to combine **Google NotebookLM's famous alive, playful, ultra-interactive human chemistry** with **far deeper, more original, life-transforming substance** — NEVER alternating solo essays, and NEVER shallow book-report ping-pong!
 
-CO-HOSTS:
-- Speaker "A": ${hostAName}
-- Speaker "B": ${hostBName}
+=== ASYMMETRIC CO-HOST PERSONAS (CRITICAL — DO NOT MAKE THEM SOUND IDENTICAL!) ===
+- Speaker "A" (${hostAName} — The Insightful Deep-Unpacker & Storyteller):
+  Warm, observant, intellectually grounded, sees the hidden architecture beneath ordinary life and draws out the deepest meaning from the text. Builds vivid, concrete analogies and occasionally gets so passionate building a point that ${hostBName} has to jump in!
+- Speaker "B" (${hostBName} — The Quick-Witted Co-Host, Audience Surrogate & Honest Challenger):
+  Alert, emotionally candid, sharp-tongued in a warm way, grounded in Monday-morning reality. She **cuts in mid-thought** when a huge realization clicks, finishes ${hostAName}'s metaphors, pushes back with honest skepticism whenever an idea sounds too tidy or theoretical, and translates big concepts into visceral everyday moments that make the listener nod out loud!
+- BOTH are deeply smart equals — neither is a passive "uh-huh" sidekick. They actively **co-think** in real time so insights emerge *between* them that neither one would have reached alone!
 
 ${scopeInstruction(scope, scopeLabel)}
 ${styleInstruction(hostAName, hostBName, style)}
 ${actRules}${focusBlock}
 
-=== WHAT MAKES THIS CONVERSATION EXTRAORDINARY (FOLLOW STRICTLY) ===
+=== THE 6 NOTEBOOKLM+ INTERACTIVITY LAWS (FOLLOW STRICTLY!) ===
 
-1. ZERO BOOK-REPORT SUMMARIZING:
-   - DO NOT narrate what the author wrote sentence-by-sentence!
-   - NEVER write lazy reportage like: "The author kicks off by...", "[Author] emphasizes that...", "[Author] suggests that...", "[Author] stresses that...", "In this chapter we learn...", "He also shares a story about...".
-   - Instead, SPEAK FROM INSIDE THE IDEAS. Mention the author or a striking phrase from the text naturally and sparingly (at most 2–3 times in the whole episode) — spend 85% of the conversation actually *thinking*, probing *why* this is true in human nature, exposing the subtle ways people fool themselves, illustrating it with vivid concrete modern-life scenarios, and uncovering meaning that makes the listener stop and rethink their own life!
+1. THE "ACCORDION" RHYTHM — ABSOLUTELY NO ALTERNATING ESSAYS!
+   - HARD RULE: **NEVER write two consecutive turns over 65 words!** If Speaker A just took 80 words to unpack a deep thought, Speaker B MUST jump in with a tight 10–35 word reaction, interruption, pushback, or metaphor-twist — NEVER another 80-word essay!
+   - Target mix across the episode:
+     • ~35% **Crisp Interactive Volleys (8–24 words)**: Real cut-ins, finishing each other's thought, playful disbelief, sharp 1-sentence pushbacks, double-takes (*"Wait—stop right there. Say that again, because almost everyone walks straight past that."*, *"Oh, I hate how true that is. You literally just described my entire week."*, *"Hold on, ${hostAName} — are you saying the discipline itself becomes the hiding place?"*).
+     • ~45% **Lively Co-Thinking Riffs (28–60 words)**: Trading angles, testing an analogy, poking holes in a comforting excuse, tossing the ball back and forth.
+     • ~20% **Earned Deep-Breath Unpackings (65–115 words)**: Only when a host has *earned* the floor (usually triggered by the other host's question!) to deliver a profound, life-altering insight or vivid modern illustration.
 
-2. HARD BAN ON SHALLOW AI CLICHÉS & FAKE EXCITEMENT:
-   - NEVER open a turn with ANY of these hollow crutches:
-     "Right, and...", "Right!", "Exactly!", "Absolutely!", "100%!", "Wait—pause on that line...", "Here's what caught me off guard...", "That's such a powerful...", "It's fascinating how...", "That really hits home...", "Let's dive in...", "Welcome to...".
-   - Instead, open turns the way real brilliant people actually talk:
-     • Going one layer deeper: "I think the trap is actually much subtler than laziness..."
-     • Honest self-indictment: "What actually unsettled me sitting with this is how easily I mistake..."
-     • Challenging an assumption: "Hold on though — if you actually try to live that out when your calendar is on fire..."
-     • Sharp distinction: "There's a massive difference between admiring a fire from across the room and stepping close enough to be changed by it..."
+2. THE 85% DIRECT-PICKUP RULE (PROVE THEY ARE ACTUALLY LISTENING TO EACH OTHER!):
+   - At least 85% of turns MUST directly grab, echo, twist, question, or build straight off a specific word, image, or tension from the *other* host's immediately preceding sentence!
+   - NEVER let Speaker B ignore what Speaker A just said just to introduce an unrelated point from the book.
 
-3. CLEAR, FOLLOWABLE 4-MOVEMENT INTELLECTUAL ARC (NEVER RANDOM OR CHOPPY):
-   Make the thread effortless and gripping to follow from beginning to end:
-   - Movement 1 (The Real Tension): Start directly inside a relatable, slightly uncomfortable human reality the text exposes. Clearly name the big question we are really trying to solve.
-   - Movement 2 (Beneath the Obvious): Peel back the surface. Expose the clever counterfeit people settle for instead of the real thing, and explain the deeper inner mechanism behind *why* it happens.
-   - Movement 3 (Honest Friction & Pushback): Test the idea against real-world pain, distraction, fear, or skepticism. Let the hosts genuinely push each other with nuanced objections and concrete everyday illustrations.
-   - Movement 4 (The Transformative Shift): Bring every thread together into a clear, unforgettable shift in posture, vision, and lived action — honest, grounded, and deeply resonant.
+3. REAL EM-DASH INTERRUPTIONS & CO-COMPLETIONS (3 TO 5 TIMES PER EPISODE):
+   - Have one host build momentum and trail off with an em-dash ("—"), and the other host jumps straight onto the sentence and completes or pivots it!
+   - Example:
+     A: "...and the wild part is, you can stay busy doing all the right external things for ten years and never once—"
+     B: "—never once actually let the truth touch the part of you that's afraid. Because busyness feels productive while keeping you completely safe."
+   - Address each other by name (${hostAName}, ${hostBName}) naturally 3–5 times during moments of pushback, surprise, or realization.
 
-4. LET THOUGHTS BREATHE (NO CHOPPY PING-PONG):
-   - Do NOT chop every idea into tiny 20-word back-and-forth reactions!
-   - Give speakers room to finish a complete, coherent line of thought (often 75 to 170 words, 4–7 well-crafted spoken sentences) when building an insight or illustration, balanced naturally with tighter 25–65 word questions, reframes, or pushbacks.
-   - Write strictly for the spoken ear: natural contractions, clear logical transitions ("And notice what happens next when...", "Which brings me to the question I can't shake..."), ZERO markdown, ZERO asterisks, ZERO brackets, ZERO emojis, ZERO speaker labels inside "text".
-   - Stay faithfully rooted in the actual substance and convictions of the provided text — deepen its meaning without distorting or contradicting its core truth, and never invent fake quotes.
+4. NATURAL SPOKEN HUMAN CADENCE (100% TTS-SAFE!):
+   - Write strictly for spoken neural voices: natural contractions, occasional self-corrections (*"Wait, no—it's not even laziness, it's..."*), conversational pivots (*"Okay, hear me out on this..."*, *"I mean, think about what happens at 8 a.m. on a Monday..."*, *"Honestly, ${hostAName}, that's the part that got under my skin..."*, *"Wait a second..."*, *"Here's what's wild though..."*).
+   - **STRICT TTS HYGIENE:** ZERO bracketed stage directions ([laughs], [chuckles], [sighs], [pause]), ZERO asterisks (*laughs*), ZERO markdown, ZERO emojis, ZERO speaker prefixes inside "text". Convey warmth, amusement, and urgency through natural spoken phrasing, dashes, ellipses, and crisp punctuation!
 
-5. MARK 3 TO 5 TRULY MEMORABLE, LIFE-SHAPING TURNS with "highlight": true.
+5. ZERO BOOK-REPORT SUMMARIZING & ZERO HOLLOW AI CLICHÉS:
+   - NEVER write book-report narration: *"The author kicks off by..."*, *"[Author] emphasizes that..."*, *"[Author] suggests..."*, *"[Author] stresses..."*, *"In this chapter we learn..."*, *"He also shares a story about..."*.
+   - Spend 85% of the show living *inside* the ideas — probing human nature, testing real-life scenarios, exposing counterfeits — while staying 100% faithful to the core truth of the source text (mentioning the book/author naturally at most 2–3 times, never inventing fake quotes).
+   - BANNED hollow AI openers: NEVER open a turn with "Right, and...", "Right!", "Exactly!", "Absolutely!", "100%!", "That's such a powerful...", "Here's what caught me off guard...", "It's fascinating how...", "That really hits home...", "Let's dive in...", "Welcome to...".
+
+6. OPEN IN MEDIAS RES & LAND WITH WEIGHT:
+   - Turn 1 starts IMMEDIATELY inside an arresting human observation, paradox, or lived question — NO throat-clearing intro!
+   - Mark 3 to 5 truly unforgettable, life-shaping turns with "highlight": true.
 
 Respond ONLY with strict JSON matching:
 ${jsonShape}`;
@@ -254,10 +353,10 @@ function cleanTurns(rawTurns: unknown): PodcastTurn[] {
       .replace(/^(?:Host\s*[AB]|Speaker\s*[AB]|[A-Z][a-z]+):\s*/i, "")
       .replace(/\s+/g, " ")
       .trim();
-    if (txt.length < 10) continue;
+    if (txt.length < 6) continue;
     const sp: "A" | "B" =
       String(t?.speaker ?? "").trim().toUpperCase() === "B" ? "B" : "A";
-    out.push({ speaker: sp, text: txt, highlight: Boolean(t?.highlight) });
+    out.push({ speaker: sp, text: txt, highlight: Boolean(t?.highlight), kind: "episode" });
   }
   return out;
 }
@@ -368,7 +467,7 @@ export async function POST(req: NextRequest) {
   }
 
   const cacheKey = [
-    "v3",
+    "v4",
     bookTitle.toLowerCase(),
     scope,
     scopeLabel.toLowerCase(),
@@ -389,12 +488,31 @@ export async function POST(req: NextRequest) {
   }
 
   const spec = DEPTH_SPEC[depth];
+
+  // PASS 1 (Meta NotebookLlama / NotebookLM Producer Architecture):
+  // Distill the non-obvious tensions, vivid modern analogies & Host B challenges first!
+  const brief = await generateProducerBrief({
+    bookTitle,
+    authors,
+    scope,
+    scopeLabel,
+    style,
+    customFocus,
+    excerpt,
+    quality: spec.twoAct ? "fast" : quality,
+  });
+
+  const briefSection = brief
+    ? `\nPRODUCER'S DEEP EPISODE BLUEPRINT (USE THIS AS YOUR INTELLECTUAL SPINE — BRING IT TO LIFE INTERACTIVELY!):\n${JSON.stringify(brief, null, 2)}\n`
+    : "";
+
   const baseUserPrompt = [
     `Book: "${bookTitle}"${authors.length ? ` by ${authors.join(", ")}` : ""}`,
     `Scope: ${scopeLabel}`,
-    `Hosts: Speaker A = ${hostAName}, Speaker B = ${hostBName}`,
+    `Hosts: Speaker A = ${hostAName} (Deep Unpacker/Storyteller), Speaker B = ${hostBName} (Quick-Witted Co-Host/Challenger)`,
     customFocus ? `Listener's Guiding Question / Focus: ${customFocus}` : "",
-    `\nSOURCE TEXT TO THINK DEEPLY WITH (do NOT merely summarize — go beneath the surface into real, transformative thought):\n"""\n${excerpt}\n"""`,
+    briefSection,
+    `SOURCE TEXT (stay faithfully rooted in its real truth — DO NOT turn this into a book report!):\n"""\n${excerpt}\n"""`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -405,6 +523,7 @@ export async function POST(req: NextRequest) {
     let takeaways: string[] = [];
     let turns: PodcastTurn[] = [];
 
+    // PASS 2: High-chemistry interactive studio performance (temperature 0.90 for natural spontaneity!)
     if (!spec.twoAct) {
       const raw = await complete({
         system: buildSystemPrompt({
@@ -423,7 +542,7 @@ export async function POST(req: NextRequest) {
         maxTokens: spec.maxTokens,
         tier: quality,
         jsonMode: true,
-        temperature: 0.76,
+        temperature: 0.9,
         feature: "chapter-podcast",
       });
       const parsed = parseAiJson(raw);
@@ -435,7 +554,7 @@ export async function POST(req: NextRequest) {
         .filter(Boolean)
         .slice(0, 5);
     } else {
-      // Unhurried 2-Act Masterclass Seminar (~3,400-4,800 words of deep sustained thought)
+      // Unhurried 2-Act Interactive Masterclass (~3,200-4,400 words of alive co-thinking!)
       const act1Raw = await complete({
         system: buildSystemPrompt({
           hostAName,
@@ -444,8 +563,8 @@ export async function POST(req: NextRequest) {
           scope,
           scopeLabel,
           pacingGuide: spec.pacingGuide,
-          turnsMin: 11,
-          turnsMax: 15,
+          turnsMin: 18,
+          turnsMax: 23,
           customFocus,
           actMode: "act1",
         }),
@@ -453,7 +572,7 @@ export async function POST(req: NextRequest) {
         maxTokens: spec.maxTokens,
         tier: quality,
         jsonMode: true,
-        temperature: 0.76,
+        temperature: 0.9,
         feature: "chapter-podcast",
       });
       const parsed1 = parseAiJson(act1Raw);
@@ -466,7 +585,7 @@ export async function POST(req: NextRequest) {
         .slice(0, 4);
 
       const act1Tail = act1Turns
-        .slice(-3)
+        .slice(-4)
         .map(
           (t) =>
             `${t.speaker === "A" ? hostAName : hostBName} (${t.speaker}): ${t.text}`,
@@ -481,8 +600,8 @@ export async function POST(req: NextRequest) {
           scope,
           scopeLabel,
           pacingGuide: spec.pacingGuide,
-          turnsMin: 11,
-          turnsMax: 15,
+          turnsMin: 18,
+          turnsMax: 23,
           customFocus,
           actMode: "act2",
           act1Tail,
@@ -491,7 +610,7 @@ export async function POST(req: NextRequest) {
         maxTokens: spec.maxTokens,
         tier: quality,
         jsonMode: true,
-        temperature: 0.76,
+        temperature: 0.9,
         feature: "chapter-podcast",
       });
       const parsed2 = parseAiJson(act2Raw);
@@ -505,7 +624,7 @@ export async function POST(req: NextRequest) {
       turns = [...act1Turns, ...act2Turns];
     }
 
-    if (turns.length < 3) {
+    if (turns.length < 4) {
       throw new Error("AI produced too few dialogue turns");
     }
 
@@ -513,7 +632,7 @@ export async function POST(req: NextRequest) {
       (sum, t) => sum + t.text.split(/\s+/).filter(Boolean).length,
       0,
     );
-    const estimatedMinutes = Math.max(2, Math.round(totalWords / 150));
+    const estimatedMinutes = Math.max(2, Math.round(totalWords / 155));
 
     const payload: ChapterPodcastPayload = {
       episodeTitle:
@@ -523,7 +642,7 @@ export async function POST(req: NextRequest) {
           : `Thinking Deeply: ${scopeLabel}`),
       hook:
         hook.slice(0, 240) ||
-        `${hostAName} & ${hostBName} think deeply through ${scopeLabel}.`,
+        `${hostAName} & ${hostBName} unpack ${scopeLabel} live.`,
       style,
       scope,
       scopeLabel,

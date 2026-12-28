@@ -5,18 +5,23 @@ import {
   BookOpen,
   Check,
   Clock,
+  Hand,
   History,
   Loader2,
+  Mic,
+  MicOff,
   Pause,
   Play,
   Radio,
   RefreshCw,
+  Send,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { getStudioAmbienceEngine } from "@/lib/studio-ambience";
 import type {
   ChapterPodcastPayload,
   PodcastLength,
@@ -201,6 +206,12 @@ export function ChapterPodcastStage({
   const [bufferedTurns, setBufferedTurns] = useState(0);
   const [savedTurns, setSavedTurns] = useState<Set<number>>(() => new Set());
 
+  // NotebookLM Interactive Mode ("Jump In / Ask the Hosts" mid-podcast)
+  const [joinInput, setJoinInput] = useState("");
+  const [joiningLive, setJoiningLive] = useState(false);
+  const [joinListening, setJoinListening] = useState(false);
+  const joinRecogRef = useRef<{ stop?: () => void } | null>(null);
+
   const audioARef = useRef<HTMLAudioElement | null>(null);
   const audioBRef = useRef<HTMLAudioElement | null>(null);
   const activeSlotRef = useRef<0 | 1>(0);
@@ -256,6 +267,9 @@ export function ChapterPodcastStage({
   }, [length, quality, scope]);
 
   const unlockAudio = useCallback(() => {
+    try {
+      getStudioAmbienceEngine().ensureContext();
+    } catch {}
     for (const el of [audioARef.current, audioBRef.current]) {
       if (!el) continue;
       try {
@@ -535,6 +549,11 @@ export function ChapterPodcastStage({
       playingRef.current = true;
       setPlaying(true);
       setLoadingTurn(true);
+      onRuntimeChange({
+        playing: true,
+        speakerRole: ep.turns[0]?.speaker ?? "A",
+        wordPulse: performance.now(),
+      });
 
       startEpisodeBuffer(ep, epGen);
 
@@ -871,6 +890,151 @@ export function ChapterPodcastStage({
     },
     [activePage, book, chapterTitle, duoConfig.hostA, duoConfig.hostB, onToast, userId],
   );
+
+  const toggleJoinMic = useCallback(() => {
+    if (joinListening) {
+      try {
+        joinRecogRef.current?.stop?.();
+      } catch {}
+      setJoinListening(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SR) {
+      onToast("Voice mic isn't supported in this browser — type your question!");
+      return;
+    }
+    try {
+      const rec = new SR();
+      rec.lang = "en-US";
+      rec.interimResults = false;
+      rec.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          setJoinInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        }
+      };
+      rec.onerror = () => setJoinListening(false);
+      rec.onend = () => setJoinListening(false);
+      joinRecogRef.current = rec;
+      setJoinListening(true);
+      rec.start();
+    } catch {
+      setJoinListening(false);
+    }
+  }, [joinListening, onToast]);
+
+  const handleJumpIn = useCallback(async () => {
+    const ep = episodeRef.current;
+    const q = joinInput.trim();
+    if (!ep || !q || joiningLive || !book) return;
+    unlockAudio();
+    stopAudio(false);
+    setJoiningLive(true);
+    setJoinInput("");
+    setAudioError(null);
+
+    try {
+      const curIdx = Math.max(0, Math.min(ep.turns.length - 1, turnIdxRef.current));
+      const recentTurns = ep.turns
+        .slice(Math.max(0, curIdx - 4), curIdx + 1)
+        .map((t) => ({ speaker: t.speaker, text: t.text }));
+      const nextTurnHint = ep.turns[curIdx + 1]?.text ?? "";
+
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (idTokenGetter) {
+        try {
+          const tok = await idTokenGetter(false);
+          if (tok) headers.Authorization = `Bearer ${tok}`;
+        } catch {}
+      }
+
+      const res = await fetch("/api/ai/podcast-join", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          bookTitle: book.title,
+          scopeLabel: ep.scopeLabel,
+          hostAName: duoRef.current.hostA,
+          hostBName: duoRef.current.hostB,
+          listenerQuestion: q,
+          recentTurns,
+          nextTurnHint,
+          takeaways: ep.takeaways,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        turns?: ChapterPodcastPayload["turns"];
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !Array.isArray(data.turns) || !data.turns.length) {
+        throw new Error(data.error || "Could not connect live to the hosts");
+      }
+
+      const insertAt = curIdx + 1;
+      const mergedTurns = [
+        ...ep.turns.slice(0, insertAt),
+        ...data.turns,
+        ...ep.turns.slice(insertAt),
+      ];
+      const updated: ChapterPodcastPayload = { ...ep, turns: mergedTurns };
+      setEpisode(updated);
+      episodeRef.current = updated;
+
+      // Persist updated episode with your live Q&A locally
+      saveEpisodeToLocal({
+        id: `pod_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        bookId: book.id,
+        createdAt: Date.now(),
+        hostA: duoRef.current.hostA,
+        hostB: duoRef.current.hostB,
+        customFocus: customFocus.trim(),
+        payload: updated,
+      });
+      setSavedEpisodes(loadSavedEpisodes(book.id));
+
+      const epGen = ++episodeGenRef.current;
+      startEpisodeBuffer(updated, epGen);
+      setJoiningLive(false);
+      onToast(`✋ ${duoRef.current.hostA} & ${duoRef.current.hostB} are answering you live!`);
+      void playTurn(insertAt, updated);
+    } catch (err) {
+      setJoiningLive(false);
+      onToast(err instanceof Error ? err.message : "Could not jump in right now");
+    }
+  }, [
+    book,
+    customFocus,
+    idTokenGetter,
+    joinInput,
+    joiningLive,
+    onToast,
+    playTurn,
+    startEpisodeBuffer,
+    stopAudio,
+    unlockAudio,
+  ]);
 
   const toggleChapterSelection = (idx: number) => {
     setSelectedChapters((prev) =>
@@ -1356,6 +1520,11 @@ export function ChapterPodcastStage({
                   }
                 >
                   <div className="min-w-0 flex-1 space-y-1">
+                    {turn.listenerPrompt && (
+                      <div className="mb-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-1 text-[11px] text-emerald-200">
+                        <span className="font-bold">✋ You jumped in:</span> “{turn.listenerPrompt}”
+                      </div>
+                    )}
                     <div className="flex items-center gap-1.5">
                       <span
                         className={
@@ -1367,6 +1536,11 @@ export function ChapterPodcastStage({
                       >
                         {hostName}
                       </span>
+                      {turn.kind === "live_reply" && (
+                        <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-200">
+                          ✋ Live Q&amp;A
+                        </span>
+                      )}
                       {turn.highlight && (
                         <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold text-amber-300">
                           <Sparkles size={9} /> Key Insight
@@ -1474,6 +1648,58 @@ export function ChapterPodcastStage({
             </div>
           )}
         </div>
+
+        {/* NotebookLM-Style LIVE "Jump In & Ask the Hosts" Bar */}
+        {episode && !viewSavedList && !generating && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleJumpIn();
+            }}
+            className="mt-2.5 flex items-center gap-1.5 rounded-xl border border-emerald-400/30 bg-black/50 px-2.5 py-1.5"
+          >
+            <Hand size={13} className="shrink-0 text-emerald-300" />
+            <input
+              type="text"
+              value={joinInput}
+              onChange={(e) => setJoinInput(e.target.value)}
+              disabled={joiningLive}
+              maxLength={400}
+              placeholder={
+                joiningLive
+                  ? `${duoConfig.hostA} & ${duoConfig.hostB} are listening to you…`
+                  : `Jump in & ask ${duoConfig.hostA} & ${duoConfig.hostB} live…`
+              }
+              className="min-w-0 flex-1 bg-transparent text-xs text-white placeholder:text-white/45 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={toggleJoinMic}
+              disabled={joiningLive}
+              title={joinListening ? "Stop voice mic" : "Speak your question"}
+              className={
+                "flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors " +
+                (joinListening
+                  ? "border-rose-400 bg-rose-500 text-white animate-pulse"
+                  : "border-white/12 bg-white/8 text-white/75 hover:bg-white/16")
+              }
+            >
+              {joinListening ? <MicOff size={12} /> : <Mic size={12} />}
+            </button>
+            <button
+              type="submit"
+              disabled={joiningLive || !joinInput.trim()}
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-emerald-500 px-2.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
+            >
+              {joiningLive ? (
+                <Loader2 size={11} className="animate-spin" />
+              ) : (
+                <Send size={11} />
+              )}
+              <span>{joiningLive ? "Live…" : "Jump In"}</span>
+            </button>
+          </form>
+        )}
       </div>
     </div>
   );

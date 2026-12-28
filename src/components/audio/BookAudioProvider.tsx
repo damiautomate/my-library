@@ -701,7 +701,7 @@ export function BookAudioProvider({
                 p.{studioState.page}
               </button>
             )}
-            <AmbienceControl book={book} voicePlaying={playing} compact />
+            <AmbienceControl book={book} voicePlaying={playing || podcastPlaying} compact />
             <button
               type="button"
               onClick={() => setImmersiveOpen(true)}
@@ -1079,7 +1079,7 @@ export function BookAudioProvider({
                     </button>
 
                     {/* Background Music & Soundscapes */}
-                    <AmbienceControl book={book} voicePlaying={playing} />
+                    <AmbienceControl book={book} voicePlaying={playing || podcastPlaying} />
 
                     {/* Sleep Timer & Offline Cache Popover Trigger */}
                     <div className="relative">

@@ -1,0 +1,106 @@
+import { NextRequest, NextResponse } from "next/server";
+import {
+  cleanCoachForSpeech,
+  generateCapableCoachReply,
+  loadFullCoachContext,
+  persistCoachExchange,
+} from "@/lib/ai/coach-brain";
+import { synthesizeStudioNeural } from "@/lib/edge-tts";
+import { verifyRequestUser } from "@/lib/server-auth";
+import {
+  getWhatsAppConfig,
+  isWhatsAppConfigured,
+  normalizePhoneDigits,
+  sendWhatsAppAudio,
+  sendWhatsAppText,
+} from "@/lib/whatsapp";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
+/**
+ * Trigger a live AI Accountability Check-In message (and optional Neural Voice Note!)
+ * straight to the user's WhatsApp — callable from /library/coach ("Send Test / Check-In")
+ * OR from a daily cron job using `x-cron-secret: WHATSAPP_VERIFY_TOKEN` (or CRON_SECRET).
+ */
+export async function POST(req: NextRequest) {
+  let uid = "";
+  let body: { sendVoice?: boolean; customPrompt?: string; phoneOverride?: string } = {};
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {}
+
+  const cronHeader =
+    req.headers.get("x-cron-secret") ||
+    req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ||
+    "";
+  const cfg = getWhatsAppConfig();
+  const cronSecret = (process.env.CRON_SECRET || cfg.verifyToken || "").trim();
+
+  if (cronSecret && cronHeader && cronHeader === cronSecret && cfg.defaultUid) {
+    uid = cfg.defaultUid;
+  } else {
+    const caller = await verifyRequestUser(req);
+    if (caller instanceof NextResponse) return caller;
+    uid = caller.uid;
+  }
+
+  if (!isWhatsAppConfigured()) {
+    return NextResponse.json(
+      {
+        error:
+          "WhatsApp Cloud API credentials are not added to Vercel yet (WHATSAPP_ACCESS_TOKEN & WHATSAPP_PHONE_NUMBER_ID).",
+      },
+      { status: 400 },
+    );
+  }
+
+  const ctx = await loadFullCoachContext(uid);
+  const targetPhone = normalizePhoneDigits(body.phoneOverride || ctx.whatsappPhone);
+  if (targetPhone.length < 7) {
+    return NextResponse.json(
+      { error: "Save your WhatsApp phone number first (with country code, e.g. +234...)." },
+      { status: 400 },
+    );
+  }
+
+  const prompt =
+    String(body.customPrompt || "").trim() ||
+    "Send me a warm, sharp live check-in on WhatsApp referencing what I'm currently reading, my commitment, and one thoughtful question to kick off our conversation.";
+
+  const { reply } = await generateCapableCoachReply({
+    ctx,
+    incomingText: prompt,
+    channel: body.sendVoice ? "whatsapp_voice" : "whatsapp",
+    tier: "smart",
+  });
+
+  let voiceSent = false;
+  if (body.sendVoice) {
+    const synth = await synthesizeStudioNeural({
+      text: cleanCoachForSpeech(reply),
+      voiceId: ctx.coachVoice || "Andrew",
+      speed: 1.0,
+    });
+    const audioRes = await sendWhatsAppAudio(targetPhone, synth.mp3, "coach-checkin.mp3");
+    if (!audioRes.ok) {
+      return NextResponse.json({ error: audioRes.error || "Voice send failed" }, { status: 502 });
+    }
+    voiceSent = true;
+  }
+
+  const textRes = await sendWhatsAppText(targetPhone, reply);
+  if (!textRes.ok) {
+    return NextResponse.json({ error: textRes.error || "WhatsApp send failed" }, { status: 502 });
+  }
+
+  await persistCoachExchange({
+    uid,
+    prevMessages: ctx.messages,
+    userText: body.sendVoice ? "🎙️ Requested live WhatsApp voice check-in" : "📱 Requested live WhatsApp check-in",
+    coachReply: reply,
+  });
+
+  return NextResponse.json({ ok: true, voiceSent, reply });
+}
