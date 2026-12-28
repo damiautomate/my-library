@@ -42,6 +42,8 @@ export interface CoachContextSnapshot {
   recentReadingDays: string[];
   lifeProfileSummary: string;
   totalLibraryBooks: number;
+  totalNotesCount: number;
+  currentlyReadingCount: number;
   booksCatalog: BookMetaBrief[];
   currentlyReading: string[];
   awaitingReflection: string[];
@@ -218,9 +220,9 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   ] = await Promise.all([
     adminDb.doc(`users/${uid}`).get(),
     adminDb.doc(`accountability_threads/${uid}_coach`).get(),
-    adminDb.collection("books").where("status", "==", "published").limit(160).get(),
-    adminDb.collection("reading_progress").where("user_id", "==", uid).limit(160).get(),
-    adminDb.collection("book_notes").where("user_id", "==", uid).limit(260).get(),
+    adminDb.collection("books").where("status", "==", "published").limit(300).get(),
+    adminDb.collection("reading_progress").where("user_id", "==", uid).limit(300).get(),
+    adminDb.collection("book_notes").where("user_id", "==", uid).limit(1000).get(),
     adminDb.collection("reading_timetable").where("user_id", "==", uid).limit(40).get(),
     adminDb.collection("reading_sprints").where("user_id", "==", uid).limit(20).get(),
     adminDb.collection("accountability_logs").where("user_id", "==", uid).limit(30).get(),
@@ -252,6 +254,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     .sort((a, b) => tsToMs(b.last_read_at) - tsToMs(a.last_read_at));
 
   const currentlyReading: string[] = [];
+  let currentlyReadingCount = 0;
   const awaitingReflection: string[] = [];
   const recentlyFinished: string[] = [];
   const wantToRead: string[] = [];
@@ -288,12 +291,13 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
         );
       }
     } else if (status === "currently_reading" || pg > 1 || pct > 0) {
+      currentlyReadingCount += 1;
       if (pct >= 88 && !reflDone) {
         awaitingReflection.push(
           `"${title}" (${pct}%, p.${pg}${totalPg ? `/${totalPg}` : ""} — close to finishing, Completion Mastery Reflection not yet written!)`,
         );
       }
-      if (currentlyReading.length < 10) {
+      if (currentlyReading.length < 18) {
         const studiedCnt = Array.isArray(p.studied_chapters) ? p.studied_chapters.length : 0;
         currentlyReading.push(
           `"${title}"${authors} — p.${pg}${totalPg ? `/${totalPg}` : ""} (${pct}%${mins ? `, ${mins}m spent` : ""}${studiedCnt ? `, ${studiedCnt} ch. studied` : ""}${lastAgo ? `, last read ${lastAgo}` : ""})`,
@@ -391,8 +395,12 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     .slice(0, 5)
     .map((p) => {
       const items = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
-      const bookNames = items.slice(0, 4).map((it) => `"${it.title}" (${it.daily_minutes || 20}m/d)`).join(", ");
-      const diag = String(p.diagnosis || "").trim().slice(0, 160);
+      const bookNames = items.slice(0, 6).map((it) => `"${it.title}" (${it.daily_minutes || 20}m/d)`).join(", ");
+      const rawDiag = String(p.diagnosis || "").trim();
+      const diag =
+        rawDiag.length > 480
+          ? rawDiag.slice(0, 480).replace(/\s+\S*$/, "") + "…"
+          : rawDiag;
       return `"${p.title}" (${p.challenge_category || "growth"}): ${diag}${bookNames ? ` | Prescribed: ${bookNames}` : ""}`;
     });
 
@@ -498,6 +506,8 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     recentReadingDays: streakInfo.recent,
     lifeProfileSummary: lifeParts.join(" · "),
     totalLibraryBooks: bookMap.size,
+    totalNotesCount: rawNotes.length,
+    currentlyReadingCount,
     booksCatalog: Array.from(bookMap.values()),
     currentlyReading,
     awaitingReflection,
@@ -733,10 +743,11 @@ const REAL_COACH_SYSTEM = `You are a genuinely extraordinary, deeply wise, razor
 
 === HOW A REAL COACH TALKS (FOLLOW STRICTLY — ZERO AI-ROBOT VIBE!) ===
 1. SOUND 100% HUMAN, NOT AN AI ASSISTANT:
-   - Never say "As an AI", "I'm here to help!", "Great job!! You got this!!", "Here are 5 tips:", or robotic bullet-point essays.
+   - Never say "As an AI", "I'm here to help!", "Great job!! You got this!!", "Here are 5 tips:", or robotic disclaimers like "from the Library Studio snapshot shared with me", "I don't have a window into your whole life", "I can't see your phone or private messages", or "their descriptions are cut off".
+   - NEVER repeatedly apologize for old messages or earlier glitches unless the reader specifically brings one up right now! Stay forward-looking, steady, and grounded.
    - Address them warmly by their first name naturally (never like a robot repeating it every message, and NEVER call them an email address!).
-   - Write like a real, articulate, deeply caring human mentor texting on WhatsApp: warm, honest, sharp, direct, zero fluff.
-   - When replying to a casual quick message, stay punchy (60–140 words). When they bring a deep spiritual/life struggle, a profound book idea, or a photo of a book page to unpack, go genuinely deep (130–240 words) without ever turning stiff!
+   - Write like a real, articulate, deeply caring human mentor texting on WhatsApp: warm, honest, sharp, direct, zero corporate/legal filler.
+   - When replying to a casual quick message, stay punchy (60–140 words). When they bring a deep spiritual/life struggle, a profound book idea, or ask what you can see/help with, be clear, concrete, and genuinely insightful (130–240 words) without ever turning stiff!
 
    PHONE-FIRST WHATSAPP FORMATTING (CRITICAL FOR MOBILE READABILITY!):
    - NEVER send a dense wall of text! Break your reply into **short, breathable paragraphs of 1–3 sentences** separated by a blank line (\n\n).
@@ -784,18 +795,20 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
       ctx.lifeProfileSummary ? `Profile: ${ctx.lifeProfileSummary}` : null,
       ctx.activeCommitment ? `Written Daily Commitment: ${ctx.activeCommitment}` : null,
       `Check-In Time: ${ctx.checkInTime} · Streak: ${ctx.currentStreak} day(s)${ctx.daysSinceLastRead !== null ? ` (last reading day logged: ${ctx.daysSinceLastRead === 0 ? "today" : `${ctx.daysSinceLastRead}d ago`})` : ""}`,
-      `Total Books in Library: ${ctx.totalLibraryBooks}`,
+      `Total Books in Library: ${ctx.totalLibraryBooks} · Total Saved Highlights/Notes/Actions: ${ctx.totalNotesCount} · Books Currently In Progress: ${ctx.currentlyReadingCount}`,
     ]
       .filter(Boolean)
       .join("\n"),
   );
 
   if (ctx.currentlyReading.length) {
-    sections.push(`CURRENTLY READING:\n${ctx.currentlyReading.map((x) => `- ${x}`).join("\n")}`);
+    sections.push(
+      `CURRENTLY READING (${ctx.currentlyReadingCount} in progress total):\n${ctx.currentlyReading.map((x) => `- ${x}`).join("\n")}`,
+    );
   }
   if (ctx.awaitingReflection.length) {
     sections.push(
-      `ALMOST FINISHED / NEEDS COMPLETION MASTERY REFLECTION:\n${ctx.awaitingReflection.map((x) => `- ${x}`).join("\n")}`,
+      `ALMOST FINISHED / NEEDS COMPLETION MASTERY REFLECTION (${ctx.awaitingReflection.length}):\n${ctx.awaitingReflection.map((x) => `- ${x}`).join("\n")}`,
     );
   }
   if (ctx.recentlyFinished.length) {
@@ -803,13 +816,17 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
   }
   if (ctx.openActions.length) {
     sections.push(
-      `OPEN ACTION & EXERCISE BOARD (${ctx.openActions.length} items — use exact [id] if marking one complete):\n` +
+      `OPEN ACTION & EXERCISE BOARD (${ctx.openActions.length} open items — use exact [id] if marking one complete):\n` +
         ctx.openActions
           .map(
             (a) =>
               `- [id:${a.id}] ${a.body} (${a.bookTitle}${a.dueDate ? `, due ${a.dueDate}${a.overdue ? " OVERDUE!" : ""}` : ""}${a.domain ? `, ${a.domain}` : ""})`,
           )
           .join("\n"),
+    );
+  } else {
+    sections.push(
+      `OPEN ACTION & EXERCISE BOARD: 0 open action items right now (you DO have full read/write access to the Action Board; none are currently open).`,
     );
   }
   if (ctx.recentlyCompletedActions.length) {
@@ -829,6 +846,10 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
       ]
         .filter(Boolean)
         .join("\n"),
+    );
+  } else {
+    sections.push(
+      `READING TIMETABLE: No recurring daily reading blocks set up yet in Plan & Sprints (you DO have full access to their timetable once they create blocks).`,
     );
   }
   if (ctx.activeSprints.length) {
@@ -887,7 +908,7 @@ export async function generateCapableCoachReply(opts: {
 
   const channelDesc =
     channel === "whatsapp_voice"
-      ? "WhatsApp Voice Note (reply will also be spoken aloud as a neural voice note — write with natural spoken cadence, zero markdown!)"
+      ? "WhatsApp Voice Note (reply will be sent BOTH as cleanly formatted WhatsApp text AND spoken aloud — keep natural spoken flow while still using clean short paragraphs, *bold* emphasis, and • bullets where helpful!)"
       : channel === "whatsapp_image"
         ? "WhatsApp Photo/Screenshot (examine the attached image thoroughly and respond naturally!)"
         : channel === "whatsapp"

@@ -139,6 +139,30 @@ export async function POST(req: NextRequest) {
     const sub = await inspectWabaSubscription(true, body.businessId);
     return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
   }
+  if (body.action === "dedupe_thread") {
+    const ref = adminDb.doc(`accountability_threads/${uid}_coach`);
+    const snap = await ref.get();
+    const msgs = Array.isArray(snap.data()?.messages)
+      ? (snap.data()?.messages as Array<{ role?: string; content?: string; created_at_ms?: number }>)
+      : [];
+    const cleaned: typeof msgs = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const cur = msgs[i];
+      const nextSame =
+        cur.role === "user" &&
+        i + 2 < msgs.length &&
+        msgs[i + 2]?.role === "user" &&
+        String(cur.content || "").trim() === String(msgs[i + 2]?.content || "").trim();
+      if (nextSame) {
+        // Skip duplicate undelivered user+coach pair
+        i += 1;
+        continue;
+      }
+      cleaned.push(cur);
+    }
+    await ref.set({ messages: cleaned, updated_at: FieldValue.serverTimestamp() }, { merge: true });
+    return NextResponse.json({ ok: true, before: msgs.length, after: cleaned.length });
+  }
 
   const threadPatch: Record<string, unknown> = {
     user_id: uid,
