@@ -179,7 +179,14 @@ function CoachHubWorkspace() {
     hasVerifyToken: boolean;
     hasAppSecret: boolean;
     webhookUrl: string;
+    metaProbe?: {
+      ok: boolean;
+      displayPhone?: string;
+      verifiedName?: string;
+      error?: string;
+    } | null;
   } | null>(null);
+  const [waStatusErr, setWaStatusErr] = useState<string | null>(null);
   const [waPhoneDraft, setWaPhoneDraft] = useState("");
   const [waVoiceDraft, setWaVoiceDraft] = useState("Andrew");
   const [waVoiceModeDraft, setWaVoiceModeDraft] = useState<"on_voice" | "always" | "text_only">("on_voice");
@@ -369,39 +376,47 @@ function CoachHubWorkspace() {
   async function openWhatsAppBridgeModal() {
     setWaModalOpen(true);
     setWaTestMsg(null);
+    setWaStatusErr(null);
+    const localSaved =
+      liveUser?.life_profile?.whatsapp_phone ||
+      userDoc?.life_profile?.whatsapp_phone ||
+      "";
+    if (localSaved && !waPhoneDraft) setWaPhoneDraft(localSaved);
     if (!firebaseUser) return;
     setWaLoading(true);
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch("/api/whatsapp/status", {
+      const res = await fetch(`/api/whatsapp/status?t=${Date.now()}`, {
+        cache: "no-store",
         headers: { Authorization: `Bearer ${token}` },
       });
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        setWaStatus({
-          configured: Boolean(data.configured),
-          hasAccessToken: Boolean(data.hasAccessToken),
-          hasPhoneNumberId: Boolean(data.hasPhoneNumberId),
-          hasVerifyToken: Boolean(data.hasVerifyToken),
-          hasAppSecret: Boolean(data.hasAppSecret),
-          webhookUrl: String(data.webhookUrl || "https://my-library-gold.vercel.app/api/whatsapp/webhook"),
-        });
-        setWaPhoneDraft(
-          String(
-            data.savedPhone ||
-              liveUser?.life_profile?.whatsapp_phone ||
-              userDoc?.life_profile?.whatsapp_phone ||
-              "",
-          ),
-        );
-        setWaVoiceDraft(String(data.coachVoice || "Andrew"));
-        setWaVoiceModeDraft(
-          data.whatsappVoiceMode === "always" || data.whatsappVoiceMode === "text_only"
-            ? data.whatsappVoiceMode
-            : "on_voice",
-        );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Status check failed (HTTP ${res.status})`);
       }
-    } catch {} finally {
+      setWaStatus({
+        configured: Boolean(data.configured),
+        hasAccessToken: Boolean(data.hasAccessToken),
+        hasPhoneNumberId: Boolean(data.hasPhoneNumberId),
+        hasVerifyToken: Boolean(data.hasVerifyToken),
+        hasAppSecret: Boolean(data.hasAppSecret),
+        webhookUrl: String(
+          data.webhookUrl || "https://my-library-gold.vercel.app/api/whatsapp/webhook",
+        ),
+        metaProbe: data.metaProbe ?? null,
+      });
+      setWaPhoneDraft(String(data.savedPhone || localSaved || ""));
+      setWaVoiceDraft(String(data.coachVoice || "Andrew"));
+      setWaVoiceModeDraft(
+        data.whatsappVoiceMode === "always" || data.whatsappVoiceMode === "text_only"
+          ? data.whatsappVoiceMode
+          : "on_voice",
+      );
+    } catch (err) {
+      setWaStatusErr(
+        err instanceof Error ? err.message : "Could not check WhatsApp status",
+      );
+    } finally {
       setWaLoading(false);
     }
   }
@@ -1760,19 +1775,42 @@ function CoachHubWorkspace() {
           {/* Live Bridge Status Pill */}
           <div
             className={
-              "flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs " +
-              (waStatus?.configured
-                ? "border-forest-600/30 bg-forest-50 text-forest-800"
-                : "border-amber-500/30 bg-amber-500/10 text-amber-900")
+              "space-y-1.5 rounded-xl border px-3.5 py-2.5 text-xs " +
+              (waStatus?.configured && waStatus?.metaProbe?.ok !== false
+                ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-200"
+                : "border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-200")
             }
           >
-            <span className="font-semibold">
-              {waLoading
-                ? "Checking WhatsApp Cloud Bridge…"
-                : waStatus?.configured
-                  ? "🟢 Connected to Meta WhatsApp Cloud API (2-Way Chat + Voice Ready!)"
-                  : "🟡 Webhook Ready — Add Free Meta WhatsApp Cloud Keys in Vercel"}
-            </span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">
+                {waLoading
+                  ? "Checking WhatsApp Cloud Bridge…"
+                  : waStatusErr
+                    ? `⚠️ ${waStatusErr}`
+                    : waStatus?.configured && waStatus?.metaProbe?.ok
+                      ? `🟢 Connected (${waStatus.metaProbe.displayPhone || "Meta WhatsApp Cloud API"}) — Ready!`
+                      : waStatus?.configured && waStatus?.metaProbe && !waStatus.metaProbe.ok
+                        ? `⚠️ Keys found, but Meta rejected token/ID: ${waStatus.metaProbe.error}`
+                        : waStatus?.configured
+                          ? "🟢 Connected to Meta WhatsApp Cloud API (2-Way Chat + Voice Ready!)"
+                          : "🟡 Webhook Ready — Add Free Meta WhatsApp Cloud Keys in Vercel"}
+              </span>
+              <button
+                type="button"
+                onClick={() => void openWhatsAppBridgeModal()}
+                disabled={waLoading}
+                className="shrink-0 rounded-md border border-current/25 px-2 py-0.5 text-[10px] font-semibold opacity-80 hover:opacity-100"
+              >
+                ↻ Refresh
+              </button>
+            </div>
+            {waStatus && !waLoading && (
+              <div className="flex flex-wrap gap-2 text-[10.5px] opacity-85">
+                <span>{waStatus.hasAccessToken ? "✅" : "❌"} Access Token</span>
+                <span>{waStatus.hasPhoneNumberId ? "✅" : "❌"} Phone ID</span>
+                <span>{waStatus.hasVerifyToken ? "✅" : "❌"} Verify Token</span>
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSaveWhatsAppPrefs} className="space-y-3">

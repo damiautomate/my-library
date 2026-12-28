@@ -6,6 +6,7 @@ import {
   persistCoachExchange,
 } from "@/lib/ai/coach-brain";
 import { synthesizeWithFallback } from "@/lib/studio-tts-server";
+import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
 import { verifyRequestUser } from "@/lib/server-auth";
 import {
   getWhatsAppConfig,
@@ -38,7 +39,11 @@ export async function POST(req: NextRequest) {
   const cfg = getWhatsAppConfig();
   const cronSecret = (process.env.CRON_SECRET || cfg.verifyToken || "").trim();
 
-  if (cronSecret && cronHeader && cronHeader === cronSecret && cfg.defaultUid) {
+  if (req.headers.get("x-sync-token")) {
+    const syncAuth = await verifyDesktopSyncRequest(req);
+    if (syncAuth instanceof NextResponse) return syncAuth;
+    uid = syncAuth.ownerUid;
+  } else if (cronSecret && cronHeader && cronHeader === cronSecret && cfg.defaultUid) {
     uid = cfg.defaultUid;
   } else {
     const caller = await verifyRequestUser(req);

@@ -1,48 +1,90 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
+import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
 import { verifyRequestUser } from "@/lib/server-auth";
-import { getWhatsAppConfig, isWhatsAppConfigured } from "@/lib/whatsapp";
+import {
+  getWhatsAppConfig,
+  isWhatsAppConfigured,
+  probeWhatsAppNumber,
+} from "@/lib/whatsapp";
 import type { WhatsAppVoiceMode } from "@/lib/ai/coach-brain";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-export async function GET(req: NextRequest) {
+async function resolveUid(req: NextRequest): Promise<string | NextResponse> {
+  if (req.headers.get("x-sync-token")) {
+    const syncAuth = await verifyDesktopSyncRequest(req);
+    if (syncAuth instanceof NextResponse) return syncAuth;
+    return syncAuth.ownerUid;
+  }
   const caller = await verifyRequestUser(req);
   if (caller instanceof NextResponse) return caller;
+  return caller.uid;
+}
+
+export async function GET(req: NextRequest) {
+  const uidOrErr = await resolveUid(req);
+  if (uidOrErr instanceof NextResponse) return uidOrErr;
+  const uid = uidOrErr;
 
   const cfg = getWhatsAppConfig();
-  const [userSnap, threadSnap] = await Promise.all([
-    adminDb.doc(`users/${caller.uid}`).get(),
-    adminDb.doc(`accountability_threads/${caller.uid}_coach`).get(),
-  ]);
-  const u = (userSnap.data() ?? {}) as Record<string, unknown>;
-  const lp = (u.life_profile ?? {}) as Record<string, unknown>;
-  const th = (threadSnap.data() ?? {}) as Record<string, unknown>;
+  const configured = isWhatsAppConfigured();
+
+  let savedPhone = "";
+  let coachVoice = "Andrew";
+  let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
+
+  try {
+    const [userSnap, threadSnap] = await Promise.all([
+      adminDb.doc(`users/${uid}`).get(),
+      adminDb.doc(`accountability_threads/${uid}_coach`).get(),
+    ]);
+    const u = (userSnap.data() ?? {}) as Record<string, unknown>;
+    const lp = (u.life_profile ?? {}) as Record<string, unknown>;
+    const th = (threadSnap.data() ?? {}) as Record<string, unknown>;
+    savedPhone = String(lp.whatsapp_phone || "");
+    coachVoice = String(th.coach_voice || lp.preferred_voice || "Andrew");
+    if (
+      th.whatsapp_voice_mode === "always" ||
+      th.whatsapp_voice_mode === "text_only"
+    ) {
+      whatsappVoiceMode = th.whatsapp_voice_mode;
+    }
+  } catch (err) {
+    console.warn("[whatsapp/status] Firestore read skipped:", err instanceof Error ? err.message : err);
+  }
+
+  const probe = configured ? await probeWhatsAppNumber() : null;
 
   const origin =
     req.headers.get("x-forwarded-proto") && req.headers.get("host")
       ? `${req.headers.get("x-forwarded-proto")}://${req.headers.get("host")}`
       : "https://my-library-gold.vercel.app";
 
-  return NextResponse.json({
-    ok: true,
-    configured: isWhatsAppConfigured(),
-    hasAccessToken: Boolean(cfg.accessToken),
-    hasPhoneNumberId: Boolean(cfg.phoneNumberId),
-    hasVerifyToken: Boolean(cfg.verifyToken),
-    hasAppSecret: Boolean(cfg.appSecret),
-    webhookUrl: `${origin}/api/whatsapp/webhook`,
-    savedPhone: String(lp.whatsapp_phone || ""),
-    coachVoice: String(th.coach_voice || lp.preferred_voice || "Andrew"),
-    whatsappVoiceMode: (th.whatsapp_voice_mode as WhatsAppVoiceMode) || "on_voice",
-  });
+  return NextResponse.json(
+    {
+      ok: true,
+      configured,
+      hasAccessToken: Boolean(cfg.accessToken),
+      hasPhoneNumberId: Boolean(cfg.phoneNumberId),
+      hasVerifyToken: Boolean(cfg.verifyToken),
+      hasAppSecret: Boolean(cfg.appSecret),
+      metaProbe: probe,
+      webhookUrl: `${origin}/api/whatsapp/webhook`,
+      savedPhone,
+      coachVoice,
+      whatsappVoiceMode,
+    },
+    { headers: { "Cache-Control": "no-store, max-age=0" } },
+  );
 }
 
 export async function POST(req: NextRequest) {
-  const caller = await verifyRequestUser(req);
-  if (caller instanceof NextResponse) return caller;
+  const uidOrErr = await resolveUid(req);
+  if (uidOrErr instanceof NextResponse) return uidOrErr;
+  const uid = uidOrErr;
 
   let body: {
     whatsappPhone?: string;
@@ -62,7 +104,7 @@ export async function POST(req: NextRequest) {
     rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
 
   await Promise.all([
-    adminDb.doc(`users/${caller.uid}`).set(
+    adminDb.doc(`users/${uid}`).set(
       {
         life_profile: {
           whatsapp_phone: phone,
@@ -72,9 +114,9 @@ export async function POST(req: NextRequest) {
       },
       { merge: true },
     ),
-    adminDb.doc(`accountability_threads/${caller.uid}_coach`).set(
+    adminDb.doc(`accountability_threads/${uid}_coach`).set(
       {
-        user_id: caller.uid,
+        user_id: uid,
         coach_voice: voice,
         whatsapp_voice_mode: mode,
         updated_at: FieldValue.serverTimestamp(),

@@ -1,7 +1,50 @@
 import "server-only";
 import * as crypto from "node:crypto";
 
-const GRAPH_VERSION = "v21.0";
+const GRAPH_VERSION = "v22.0";
+
+/** Verify live Meta Graph API connectivity using configured token & phone number ID (never returns secrets). */
+export async function probeWhatsAppNumber(): Promise<{
+  ok: boolean;
+  displayPhone?: string;
+  verifiedName?: string;
+  error?: string;
+}> {
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
+  if (!accessToken || !phoneNumberId) {
+    return { ok: false, error: "Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID" };
+  }
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}?fields=display_phone_number,verified_name`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        cache: "no-store",
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      display_phone_number?: string;
+      verified_name?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error?.message || `Meta Graph HTTP ${res.status}`,
+      };
+    }
+    return {
+      ok: true,
+      displayPhone: data.display_phone_number,
+      verifiedName: data.verified_name,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Could not reach Meta Graph API",
+    };
+  }
+}
 
 export interface WhatsAppEnvConfig {
   accessToken: string;

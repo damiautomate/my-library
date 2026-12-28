@@ -112,6 +112,11 @@ export async function POST(req: NextRequest) {
     if (msgId) void markWhatsAppMessageRead(msgId);
 
     const uid = await findUserByWhatsAppPhone(sender);
+    console.log("[whatsapp/webhook] incoming", {
+      fromLast4: sender.slice(-4),
+      type: msg.type,
+      uidFound: Boolean(uid),
+    });
     if (!uid) {
       await sendWhatsAppText(
         sender,
