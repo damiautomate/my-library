@@ -329,9 +329,14 @@ export async function POST(req: NextRequest) {
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error("[whatsapp/webhook] failed:", errMsg);
+      const isOutOfCredits = /402|insufficient credits|credit balance|quota|more credits/i.test(
+        errMsg,
+      );
       const fbRes = await sendWhatsAppText(
         sender,
-        "I hit a brief hiccup reaching my AI brain — give me a second and try sending that again!",
+        isOutOfCredits
+          ? "I got your message, but your *OpenRouter AI credits just ran out ($0.00 remaining)*.\n\nTop up at https://openrouter.ai/credits (or switch to a free model) and I'll be right back!"
+          : "I hit a brief hiccup reaching my AI brain — give me a second and try sending that again!",
       );
       await recordWebhookDebug({
         lastReplyAtIso: new Date().toISOString(),
