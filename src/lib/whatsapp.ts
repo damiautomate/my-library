@@ -359,6 +359,34 @@ export async function markWhatsAppMessageRead(messageId: string): Promise<void> 
   } catch {}
 }
 
+/** Convert standard Markdown into crisp, phone-friendly native WhatsApp formatting. */
+export function formatForWhatsApp(raw: string): string {
+  let out = raw.replace(/\r\n/g, "\n").trim();
+
+  // Convert Markdown headings (### Title) -> WhatsApp *Title* on its own line
+  out = out.replace(/^#{1,6}\s+(.+)$/gm, (_m, title: string) => `*${title.trim()}*`);
+
+  // Convert Markdown links [Label](url) -> Label (url)
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1 ($2)");
+
+  // Convert **double-asterisk bold** -> WhatsApp native *single-asterisk bold*
+  out = out.replace(/\*\*([^*\n]+?)\*\*/g, "*$1*");
+
+  // Convert Markdown list hyphens at line start ("- item") -> crisp WhatsApp bullet "• item"
+  out = out.replace(/^\s*[-*]\s+/gm, "• ");
+
+  // Ensure a clean blank line before a list block if directly glued to a text line
+  out = out.replace(/([^\n])\n(• |\d+\.\s)/g, "$1\n\n$2");
+
+  // Keep consecutive list bullets tight together (no awkward double-spaced bullets)
+  out = out.replace(/(• [^\n]+)\n\n(• )/g, "$1\n$2");
+
+  // Collapse 3+ newlines into clean double-newline paragraph breaks
+  out = out.replace(/\n{3,}/g, "\n\n");
+
+  return out.trim().slice(0, 3900);
+}
+
 export async function sendWhatsAppText(
   toDigits: string,
   text: string,
@@ -373,7 +401,7 @@ export async function sendWhatsAppText(
   const to = normalizePhoneDigits(toDigits);
   if (to.length < 7) return { ok: false, error: "Invalid WhatsApp recipient phone number." };
 
-  const bodyText = text.trim().slice(0, 3900);
+  const bodyText = formatForWhatsApp(text);
   const res = await fetch(
     `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
     {
