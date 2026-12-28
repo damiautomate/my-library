@@ -679,6 +679,10 @@ export interface AccountabilityThreadDoc {
   user_id: string;
   active_commitment?: string;
   PreferredCheckInTime?: string; // e.g. "19:00"
+  coach_tier?: "flagship" | "smart" | "fast";
+  coach_voice?: string;
+  coach_nickname?: string;
+  whatsapp_voice_mode?: "on_voice" | "always" | "text_only";
   messages: CoachMessage[];
   updated_at: Timestamp;
 }

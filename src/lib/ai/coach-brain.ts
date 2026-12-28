@@ -5,7 +5,7 @@ import { complete, type AiImageInput } from "@/lib/ai/provider";
 import { normalizePhoneDigits, getWhatsAppConfig } from "@/lib/whatsapp";
 
 export type WhatsAppVoiceMode = "on_voice" | "always" | "text_only";
-export type CoachModelChoice = "flagship" | "smart";
+export type CoachModelChoice = "flagship" | "smart" | "fast";
 
 export interface OpenActionRef {
   id: string;
@@ -475,7 +475,8 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   const whatsappVoiceMode: WhatsAppVoiceMode =
     rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
   const rawTier = String(th.coach_tier || "flagship");
-  const coachTier: CoachModelChoice = rawTier === "smart" ? "smart" : "flagship";
+  const coachTier: CoachModelChoice =
+    rawTier === "smart" || rawTier === "fast" ? rawTier : "flagship";
 
   const coachNickname = cleanHumanName(u.display_name, th.coach_nickname);
 

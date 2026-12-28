@@ -37,7 +37,7 @@ export async function GET(req: NextRequest) {
   let savedPhone = "";
   let coachVoice = "Andrew";
   let coachNickname = "";
-  let coachTier: "flagship" | "smart" = "flagship";
+  let coachTier: "flagship" | "smart" | "fast" = "flagship";
   let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
   let lastWebhook: Record<string, unknown> | null = null;
 
@@ -56,7 +56,10 @@ export async function GET(req: NextRequest) {
     savedPhone = String(lp.whatsapp_phone || "");
     coachVoice = String(th.coach_voice || lp.preferred_voice || "Andrew");
     coachNickname = String(th.coach_nickname || "");
-    coachTier = th.coach_tier === "smart" ? "smart" : "flagship";
+    coachTier =
+      th.coach_tier === "smart" || th.coach_tier === "fast"
+        ? th.coach_tier
+        : "flagship";
     if (
       th.whatsapp_voice_mode === "always" ||
       th.whatsapp_voice_mode === "text_only"
@@ -131,44 +134,68 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
   }
 
-  const phone = String(body.whatsappPhone ?? "").trim().slice(0, 32);
-  const voice = String(body.coachVoice ?? "Andrew").trim().slice(0, 40) || "Andrew";
-  const nickname = String(body.coachNickname ?? "").trim().slice(0, 40);
-  const tier = body.coachTier === "smart" ? "smart" : "flagship";
-  const rawMode = String(body.whatsappVoiceMode ?? "on_voice");
-  const mode: WhatsAppVoiceMode =
-    rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
+  const threadPatch: Record<string, unknown> = {
+    user_id: uid,
+    updated_at: FieldValue.serverTimestamp(),
+  };
+  let savedPhone: string | undefined;
+  let savedVoice: string | undefined;
+  let savedNickname: string | undefined;
+  let savedTier: "flagship" | "smart" | "fast" | undefined;
+  let savedMode: WhatsAppVoiceMode | undefined;
 
-  await Promise.all([
-    adminDb.doc(`users/${uid}`).set(
-      {
-        life_profile: {
-          whatsapp_phone: phone,
-          updated_at_ms: Date.now(),
+  if (body.coachVoice !== undefined) {
+    savedVoice = String(body.coachVoice).trim().slice(0, 40) || "Andrew";
+    threadPatch.coach_voice = savedVoice;
+  }
+  if (body.coachNickname !== undefined) {
+    savedNickname = String(body.coachNickname).trim().slice(0, 40);
+    threadPatch.coach_nickname = savedNickname;
+  }
+  if (body.coachTier !== undefined) {
+    savedTier =
+      body.coachTier === "smart" || body.coachTier === "fast"
+        ? body.coachTier
+        : "flagship";
+    threadPatch.coach_tier = savedTier;
+  }
+  if (body.whatsappVoiceMode !== undefined) {
+    const rawMode = String(body.whatsappVoiceMode);
+    savedMode =
+      rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
+    threadPatch.whatsapp_voice_mode = savedMode;
+  }
+
+  const writes: Promise<unknown>[] = [
+    adminDb
+      .doc(`accountability_threads/${uid}_coach`)
+      .set(threadPatch, { merge: true }),
+  ];
+
+  if (body.whatsappPhone !== undefined) {
+    savedPhone = String(body.whatsappPhone).trim().slice(0, 32);
+    writes.push(
+      adminDb.doc(`users/${uid}`).set(
+        {
+          life_profile: {
+            whatsapp_phone: savedPhone,
+            updated_at_ms: Date.now(),
+          },
+          updated_at: FieldValue.serverTimestamp(),
         },
-        updated_at: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    ),
-    adminDb.doc(`accountability_threads/${uid}_coach`).set(
-      {
-        user_id: uid,
-        coach_voice: voice,
-        coach_nickname: nickname,
-        coach_tier: tier,
-        whatsapp_voice_mode: mode,
-        updated_at: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    ),
-  ]);
+        { merge: true },
+      ),
+    );
+  }
+
+  await Promise.all(writes);
 
   return NextResponse.json({
     ok: true,
-    savedPhone: phone,
-    coachVoice: voice,
-    coachNickname: nickname,
-    coachTier: tier,
-    whatsappVoiceMode: mode,
+    ...(savedPhone !== undefined ? { savedPhone } : {}),
+    ...(savedVoice !== undefined ? { coachVoice: savedVoice } : {}),
+    ...(savedNickname !== undefined ? { coachNickname: savedNickname } : {}),
+    ...(savedTier !== undefined ? { coachTier: savedTier } : {}),
+    ...(savedMode !== undefined ? { whatsappVoiceMode: savedMode } : {}),
   });
 }

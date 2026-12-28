@@ -102,28 +102,160 @@ function normTitle(s: string): string {
     .trim();
 }
 
-function candidateTitleKeys(rawTitle?: string, rawFileName?: string): string[] {
-  const keys = new Set<string>();
-  const add = (s?: string) => {
-    if (!s) return;
-    const cleaned = s.replace(/\.[a-z0-9]{2,4}$/i, "");
+const AUTHOR_STOP_WORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "into",
+  "your",
+  "pdf",
+  "book",
+  "edition",
+  "revised",
+  "updated",
+  "complete",
+  "vol",
+  "volume",
+  "part",
+  "pastor",
+  "bishop",
+  "dr",
+  "rev",
+  "prof",
+  "author",
+  "oceanofpdf",
+  "com",
+]);
+
+function extractAuthorTokens(raw?: string | string[] | null): string[] {
+  const joined = Array.isArray(raw) ? raw.join(" ") : String(raw ?? "");
+  const norm = normTitle(joined);
+  if (!norm) return [];
+  return Array.from(
+    new Set(
+      norm
+        .split(" ")
+        .filter((w) => w.length >= 3 && !AUTHOR_STOP_WORDS.has(w)),
+    ),
+  );
+}
+
+interface DesktopTitleInfo {
+  coreKeys: string[];
+  allKeys: string[];
+  authorTokens: string[];
+}
+
+function extractDesktopTitleInfo(
+  rawTitle?: string,
+  rawFileName?: string,
+): DesktopTitleInfo {
+  const coreKeys = new Set<string>();
+  const allKeys = new Set<string>();
+  const authorParts: string[] = [];
+
+  const inspect = (raw?: string) => {
+    if (!raw) return;
+    const cleaned = raw
+      .replace(/^_?oceanofpdf\.com[_-]?/i, "")
+      .replace(/\.[a-z0-9]{2,4}$/i, "")
+      .replace(/[_]+/g, " ")
+      .trim();
     const full = normTitle(cleaned);
-    if (full) keys.add(full);
-    // Split on " - " or " by " to separate "Book Title - Author Name"
-    const beforeDash = cleaned.split(/\s+[-–—]\s+/)[0];
-    if (beforeDash && beforeDash !== cleaned) {
-      const k = normTitle(beforeDash);
-      if (k.length >= 4) keys.add(k);
+    if (full) allKeys.add(full);
+
+    let extractedCore = false;
+    // Split on " - " / " – " / " — " to separate "Book Title - Author Name"
+    const dashParts = cleaned.split(/\s+[-–—]\s+/);
+    if (dashParts.length >= 2) {
+      const left = normTitle(dashParts[0]);
+      const right = dashParts.slice(1).join(" ").trim();
+      if (left.length >= 3) {
+        coreKeys.add(left);
+        allKeys.add(left);
+        extractedCore = true;
+      }
+      if (right) authorParts.push(right);
     }
-    const beforeBy = cleaned.split(/\s+by\s+/i)[0];
-    if (beforeBy && beforeBy !== cleaned) {
-      const k = normTitle(beforeBy);
-      if (k.length >= 4) keys.add(k);
+
+    // Split on " by " to separate "Book Title by Author Name"
+    const byParts = cleaned.split(/\s+by\s+/i);
+    if (byParts.length >= 2) {
+      const left = normTitle(byParts[0]);
+      const right = byParts.slice(1).join(" ").trim();
+      if (left.length >= 3) {
+        coreKeys.add(left);
+        allKeys.add(left);
+        extractedCore = true;
+      }
+      if (right) authorParts.push(right);
+    }
+
+    // If no explicit author delimiter was found, the full normalized string is a core title key
+    if (!extractedCore && full) {
+      coreKeys.add(full);
+    }
+
+    // Also add title-before-colon subtitle variant (only if >= 2 words or >= 6 chars)
+    const primaryStr = dashParts[0] || cleaned;
+    const colonParts = primaryStr.split(/\s*:\s*/);
+    if (colonParts.length >= 2) {
+      const beforeColon = normTitle(colonParts[0]);
+      if (beforeColon.length >= 6 || beforeColon.split(" ").length >= 2) {
+        coreKeys.add(beforeColon);
+        allKeys.add(beforeColon);
+      }
     }
   };
-  add(rawTitle);
-  add(rawFileName);
-  return Array.from(keys);
+
+  inspect(rawTitle);
+  inspect(rawFileName);
+
+  return {
+    coreKeys: Array.from(coreKeys),
+    allKeys: Array.from(allKeys),
+    authorTokens: extractAuthorTokens(authorParts),
+  };
+}
+
+function authorsConflict(
+  desktopAuthorTokens: string[],
+  rowAuthorTokens: string[],
+): boolean {
+  if (desktopAuthorTokens.length === 0 || rowAuthorTokens.length === 0) {
+    return false;
+  }
+  for (const a of desktopAuthorTokens) {
+    for (const b of rowAuthorTokens) {
+      if (a === b) return false;
+      if (a.length >= 5 && b.length >= 5 && (a.startsWith(b) || b.startsWith(a))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function pagesCompatible(dPages: number, rPages: number, minRatio = 0.5): boolean {
+  if (dPages <= 0 || rPages <= 0) return true;
+  const lo = Math.min(dPages, rPages);
+  const hi = Math.max(dPages, rPages);
+  return lo / hi >= minRatio;
+}
+
+function tokenJaccard(a: string, b: string): number {
+  const sa = new Set(a.split(" ").filter((w) => w.length >= 2));
+  const sb = new Set(b.split(" ").filter((w) => w.length >= 2));
+  if (sa.size === 0 || sb.size === 0) return 0;
+  let inter = 0;
+  for (const w of sa) {
+    if (sb.has(w)) inter += 1;
+  }
+  return inter / (sa.size + sb.size - inter);
 }
 
 function safeDocIdPart(s: string): string {
@@ -290,43 +422,260 @@ export async function POST(req: NextRequest) {
     data: Record<string, unknown>;
     mode: "setMerge" | "update";
   }> = [];
+  const pendingDeletes: DocumentReference[] = [];
+  let catalogMutated = false;
 
-  type CatalogRow = { id: string; norm: string; data: Record<string, unknown> };
+  type CatalogRow = {
+    id: string;
+    norm: string;
+    normNoSubtitle: string;
+    authorTokens: string[];
+    pageCount: number;
+    data: Record<string, unknown>;
+  };
   const allRows: CatalogRow[] = [];
   const byDesktopId = new Map<string, CatalogRow>();
-  const byNormTitle = new Map<string, CatalogRow>();
+  const byNormTitle = new Map<string, CatalogRow[]>();
+
+  const indexNorm = (k: string, row: CatalogRow) => {
+    if (!k) return;
+    const arr = byNormTitle.get(k) ?? [];
+    if (!arr.some((x) => x.id === row.id)) {
+      arr.push(row);
+      byNormTitle.set(k, arr);
+    }
+  };
 
   for (const d of bookDocs) {
     const data = d.data;
-    const norm = typeof data.title === "string" ? normTitle(data.title) : "";
-    const row: CatalogRow = { id: d.id, norm, data };
+    const rawTitle = typeof data.title === "string" ? data.title : "";
+    const norm = rawTitle ? normTitle(rawTitle) : "";
+    const beforeColon = rawTitle.includes(":") ? rawTitle.split(":")[0] : "";
+    const normNoSubtitle = beforeColon ? normTitle(beforeColon) : "";
+    const authorTokens = extractAuthorTokens(
+      Array.isArray(data.authors) ? (data.authors as string[]) : [],
+    );
+    const pageCount = Number(data.page_count ?? 0) || 0;
+    const row: CatalogRow = {
+      id: d.id,
+      norm,
+      normNoSubtitle,
+      authorTokens,
+      pageCount,
+      data,
+    };
     allRows.push(row);
     if (typeof data.desktop_doc_id === "string" && data.desktop_doc_id) {
       byDesktopId.set(data.desktop_doc_id, row);
     }
-    if (norm) {
-      byNormTitle.set(norm, row);
+    if (norm) indexNorm(norm, row);
+    if (normNoSubtitle && normNoSubtitle !== norm) {
+      indexNorm(normNoSubtitle, row);
     }
   }
 
-  function findMatch(did: string, dBook: DesktopBookPayload): CatalogRow | undefined {
-    const direct = byDesktopId.get(did);
-    if (direct) return direct;
-    const keys = candidateTitleKeys(dBook.title, dBook.fileName);
-    for (const k of keys) {
-      const exact = byNormTitle.get(k);
-      if (exact) return exact;
+  function isStrongTitleMatch(
+    dInfo: DesktopTitleInfo,
+    dBook: DesktopBookPayload,
+    row: CatalogRow,
+  ): boolean {
+    if (!row.norm) return false;
+    // Hard guard: never match books with explicitly conflicting authors (e.g. A.W. Tozer vs Amy Cuddy!)
+    if (authorsConflict(dInfo.authorTokens, row.authorTokens)) return false;
+
+    const dPages = Number(dBook.pageCount ?? 0) || 0;
+    const rowNorms = Array.from(
+      new Set([row.norm, row.normNoSubtitle].filter(Boolean)),
+    );
+
+    // Tier 1: Exact normalized title match
+    for (const k of dInfo.coreKeys) {
+      if (rowNorms.includes(k)) {
+        const isShortSingleWord = k.split(" ").length === 1 && k.length <= 8;
+        if (
+          isShortSingleWord &&
+          dInfo.authorTokens.length === 0 &&
+          !pagesCompatible(dPages, row.pageCount, 0.45)
+        ) {
+          continue;
+        }
+        return true;
+      }
     }
-    // Containment fallback for titles >= 8 chars (e.g. "the force of freedom" vs "the force of freedom david oyedepo")
-    for (const k of keys) {
-      if (k.length < 8) continue;
-      for (const row of allRows) {
-        if (!row.norm || row.norm.length < 8) continue;
-        if (k.includes(row.norm) || row.norm.includes(k)) {
+
+    // Tier 2: Safe prefix-on-word-boundary containment (NEVER blind middle/suffix `.includes()`!)
+    // Requires BOTH titles to have >= 2 words and >= 10 chars so a 1-word title like "presence"
+    // can NEVER falsely absorb a distinct book like "the fire of gods presence".
+    for (const k of dInfo.allKeys) {
+      if (k.length < 10 || k.split(" ").length < 2) continue;
+      for (const rNorm of rowNorms) {
+        if (rNorm.length < 10 || rNorm.split(" ").length < 2) continue;
+        let shorter = "";
+        let longer = "";
+        if (k.startsWith(`${rNorm} `)) {
+          shorter = rNorm;
+          longer = k;
+        } else if (rNorm.startsWith(`${k} `)) {
+          shorter = k;
+          longer = rNorm;
+        } else {
+          continue;
+        }
+
+        const tailTokens = extractAuthorTokens(longer.slice(shorter.length + 1));
+        const knownAuthors = new Set([
+          ...row.authorTokens,
+          ...dInfo.authorTokens,
+        ]);
+        const tailIsAuthor =
+          tailTokens.length > 0 &&
+          knownAuthors.size > 0 &&
+          tailTokens.every((t) => knownAuthors.has(t));
+
+        if (tailIsAuthor) return true;
+
+        if (
+          shorter.length / longer.length >= 0.65 &&
+          shorter.split(" ").length >= 3 &&
+          pagesCompatible(dPages, row.pageCount, 0.55)
+        ) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  function isExistingBindingCorrupted(
+    dInfo: DesktopTitleInfo,
+    dBook: DesktopBookPayload,
+    row: CatalogRow,
+  ): boolean {
+    if (isStrongTitleMatch(dInfo, dBook, row)) return false;
+    // Case A: Explicit conflicting authors (e.g. "The Fire of God's Presence - A.W. Tozer" linked to "Presence" by Amy Cuddy)
+    if (authorsConflict(dInfo.authorTokens, row.authorTokens)) return true;
+    // Case B: Wildly different page counts + weak title word overlap
+    const dPages = Number(dBook.pageCount ?? 0) || 0;
+    const bestOverlap = Math.max(
+      0,
+      ...dInfo.coreKeys.map((k) => tokenJaccard(k, row.norm)),
+    );
+    if (
+      dPages > 0 &&
+      row.pageCount > 0 &&
+      !pagesCompatible(dPages, row.pageCount, 0.55) &&
+      bestOverlap < 0.5
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  const repairedBindings: Array<{
+    desktopDocId: string;
+    desktopTitle: string;
+    unlinkedBookId: string;
+    unlinkedTitle: string;
+    cleanedNotes: number;
+    removedWrongProgress: boolean;
+  }> = [];
+
+  function repairCorruptedBinding(
+    did: string,
+    dBook: DesktopBookPayload,
+    wrongRow: CatalogRow,
+  ) {
+    const wrongBookId = wrongRow.id;
+    const dPage1 = Math.max(1, Number(dBook.place?.page ?? 0) + 1);
+
+    // 1. Detach desktop_doc_id & desktop_file_sig from the wrongly-linked book
+    pendingWrites.push({
+      ref: adminDb.collection("books").doc(wrongBookId),
+      mode: "update",
+      data: {
+        desktop_doc_id: FieldValue.delete(),
+        desktop_file_sig: FieldValue.delete(),
+        updated_at: FieldValue.serverTimestamp(),
+      },
+    });
+    byDesktopId.delete(did);
+    catalogMutated = true;
+
+    // 2. Remove Desktop-synced notes/highlights that were mistakenly written onto the wrong book
+    const wrongBookNotes = notesByBookId.get(wrongBookId) ?? [];
+    let cleanedNotes = 0;
+    let nativeWebNotes = 0;
+    for (const nd of wrongBookNotes) {
+      if (
+        nd.id.startsWith(`${ownerUid}_deskhl_${wrongBookId}_`) ||
+        nd.id.startsWith(`${ownerUid}_desk_${wrongBookId}_`)
+      ) {
+        pendingDeletes.push(adminDb.collection("book_notes").doc(nd.id));
+        cleanedNotes += 1;
+      } else {
+        nativeWebNotes += 1;
+      }
+    }
+
+    // 3. Remove the wrongly-synced reading_progress doc if it solely mirrors the mismatched Desktop book
+    const wrongProg = progByBookId.get(wrongBookId);
+    let removedWrongProgress = false;
+    if (
+      wrongProg &&
+      !wrongProg.completion_reflection &&
+      nativeWebNotes === 0 &&
+      (Number(wrongProg.current_page ?? 0) === dPage1 ||
+        Number(wrongProg.max_page_reached ?? 0) === dPage1)
+    ) {
+      pendingDeletes.push(
+        adminDb.collection("reading_progress").doc(`${ownerUid}_${wrongBookId}`),
+      );
+      progByBookId.delete(wrongBookId);
+      removedWrongProgress = true;
+    }
+
+    repairedBindings.push({
+      desktopDocId: did,
+      desktopTitle: String(dBook.title ?? dBook.fileName ?? did),
+      unlinkedBookId: wrongBookId,
+      unlinkedTitle: String(wrongRow.data.title ?? wrongBookId),
+      cleanedNotes,
+      removedWrongProgress,
+    });
+  }
+
+  function findMatch(did: string, dBook: DesktopBookPayload): CatalogRow | undefined {
+    const dInfo = extractDesktopTitleInfo(dBook.title, dBook.fileName);
+
+    const direct = byDesktopId.get(did);
+    if (direct) {
+      if (isExistingBindingCorrupted(dInfo, dBook, direct)) {
+        // Self-heal historical false match (e.g. "The Fire of God's Presence" wrongly bound to "Presence")!
+        repairCorruptedBinding(did, dBook, direct);
+      } else {
+        return direct;
+      }
+    }
+
+    // Tier 1: Exact normalized title match (author-checked!)
+    for (const k of dInfo.coreKeys) {
+      const candidates = byNormTitle.get(k);
+      if (!candidates) continue;
+      for (const row of candidates) {
+        if (isStrongTitleMatch(dInfo, dBook, row)) {
           return row;
         }
       }
     }
+
+    // Tier 2: Safe prefix/author containment match (never blind single-word substring!)
+    for (const row of allRows) {
+      if (isStrongTitleMatch(dInfo, dBook, row)) {
+        return row;
+      }
+    }
+
     return undefined;
   }
 
@@ -937,16 +1286,30 @@ export async function POST(req: NextRequest) {
     };
   }
 
-  // Commit all accumulated Firestore writes in parallel batches of 400 (sub-second!)
-  if (pendingWrites.length > 0) {
+  // Invalidate warm catalog cache whenever books are added/repaired/uploaded so the immediate follow-up exchange sees fresh data
+  if (catalogMutated || needUpload.length > 0) {
+    cachedBooksCatalog = null;
+  }
+
+  // Commit all accumulated Firestore writes & self-healing deletes in parallel batches of 400 (sub-second!)
+  const totalOps = pendingWrites.length + pendingDeletes.length;
+  if (totalOps > 0) {
     USER_SYNC_CACHE.delete(ownerUid);
     try {
       const CHUNK = 400;
+      const allOps: Array<
+        | { kind: "write"; ref: DocumentReference; data: Record<string, unknown>; mode: "setMerge" | "update" }
+        | { kind: "delete"; ref: DocumentReference }
+      > = [
+        ...pendingWrites.map((w) => ({ kind: "write" as const, ...w })),
+        ...pendingDeletes.map((ref) => ({ kind: "delete" as const, ref })),
+      ];
       const commits: Promise<unknown>[] = [];
-      for (let i = 0; i < pendingWrites.length; i += CHUNK) {
+      for (let i = 0; i < allOps.length; i += CHUNK) {
         const batch = adminDb.batch();
-        for (const op of pendingWrites.slice(i, i + CHUNK)) {
-          if (op.mode === "update") batch.update(op.ref, op.data);
+        for (const op of allOps.slice(i, i + CHUNK)) {
+          if (op.kind === "delete") batch.delete(op.ref);
+          else if (op.mode === "update") batch.update(op.ref, op.data);
           else batch.set(op.ref, op.data, { merge: true });
         }
         commits.push(batch.commit());
@@ -972,11 +1335,13 @@ export async function POST(req: NextRequest) {
     needUpload,
     needCover,
     matched: matchedBooksSummary,
+    repairedBindings,
     stats: {
       matchedCount: matchedBooksSummary.length,
       syncedNotesCount,
       syncedHighlightsCount,
       needUploadCount: needUpload.length,
+      repairedCount: repairedBindings.length,
     },
     merged: {
       books: mergedBooks,

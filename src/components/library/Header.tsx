@@ -19,6 +19,7 @@ import {
   Plus,
   Search as SearchIcon,
   Settings,
+  Sparkles,
   Stethoscope,
   Sun,
   Sunrise,
@@ -253,7 +254,7 @@ export function Header() {
                 href="/admin"
                 className={
                   "flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] transition-all " +
-                  (pathname?.startsWith("/admin")
+                  (pathname === "/admin" || (pathname?.startsWith("/admin/") && !pathname?.startsWith("/admin/ai"))
                     ? "bg-oxblood-50 font-semibold text-oxblood-700"
                     : "font-medium text-ink-600 hover:bg-parchment-100/80 hover:text-ink-900")
                 }
@@ -261,12 +262,31 @@ export function Header() {
                 <Settings
                   size={16}
                   className={
-                    pathname?.startsWith("/admin")
+                    pathname === "/admin" || (pathname?.startsWith("/admin/") && !pathname?.startsWith("/admin/ai"))
                       ? "text-oxblood-600"
                       : "text-ink-400"
                   }
                 />
                 <span>Admin Desk</span>
+              </Link>
+              <Link
+                href="/admin/ai"
+                className={
+                  "flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13.5px] transition-all " +
+                  (pathname?.startsWith("/admin/ai")
+                    ? "bg-oxblood-50 font-semibold text-oxblood-700"
+                    : "font-medium text-ink-600 hover:bg-parchment-100/80 hover:text-ink-900")
+                }
+              >
+                <Sparkles
+                  size={16}
+                  className={
+                    pathname?.startsWith("/admin/ai")
+                      ? "text-oxblood-600"
+                      : "text-ink-400"
+                  }
+                />
+                <span>AI Models</span>
               </Link>
             </div>
           )}
@@ -467,13 +487,22 @@ export function Header() {
                     );
                   })}
                   {isAdmin && (
-                    <Link
-                      href="/admin"
-                      className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-ink-700 hover:bg-parchment-100"
-                    >
-                      <Settings size={16} />
-                      Admin Desk
-                    </Link>
+                    <>
+                      <Link
+                        href="/admin"
+                        className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-ink-700 hover:bg-parchment-100"
+                      >
+                        <Settings size={16} />
+                        Admin Desk
+                      </Link>
+                      <Link
+                        href="/admin/ai"
+                        className="flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-ink-700 hover:bg-parchment-100"
+                      >
+                        <Sparkles size={16} />
+                        AI Models
+                      </Link>
+                    </>
                   )}
                 </div>
               </div>

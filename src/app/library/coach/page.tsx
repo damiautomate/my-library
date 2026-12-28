@@ -200,7 +200,8 @@ function CoachHubWorkspace() {
   const [waStatusErr, setWaStatusErr] = useState<string | null>(null);
   const [waPhoneDraft, setWaPhoneDraft] = useState("");
   const [waNicknameDraft, setWaNicknameDraft] = useState("");
-  const [waTierDraft, setWaTierDraft] = useState<"flagship" | "smart">("flagship");
+  const [waTierDraft, setWaTierDraft] = useState<"flagship" | "smart" | "fast">("flagship");
+  const [waTierSaving, setWaTierSaving] = useState(false);
   const [waVoiceDraft, setWaVoiceDraft] = useState("Andrew");
   const [waVoiceModeDraft, setWaVoiceModeDraft] = useState<"on_voice" | "always" | "text_only">("on_voice");
   const [waTestMsg, setWaTestMsg] = useState<string | null>(null);
@@ -263,7 +264,48 @@ function CoachHubWorkspace() {
       setCheckInTimeDraft(thread.PreferredCheckInTime ?? "20:00");
       setCommitmentInit(true);
     }
+    if (thread?.coach_tier) {
+      setWaTierDraft(
+        thread.coach_tier === "smart" || thread.coach_tier === "fast"
+          ? thread.coach_tier
+          : "flagship",
+      );
+    }
+    if (thread?.coach_voice) {
+      setWaVoiceDraft(thread.coach_voice);
+    }
   }, [thread, commitmentInit]);
+
+  async function handleQuickSwitchCoachModel(nextTier: "flagship" | "smart" | "fast") {
+    const prev = waTierDraft;
+    setWaTierDraft(nextTier);
+    if (!firebaseUser) return;
+    setWaTierSaving(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ coachTier: nextTier }),
+      });
+      if (!res.ok) throw new Error("Could not switch AI model");
+      const label =
+        nextTier === "flagship"
+          ? "💎 Claude Sonnet 5.6"
+          : nextTier === "smart"
+            ? "🧭 GPT-6.1 Terra"
+            : "⚡ Claude Haiku 5.5";
+      flash(`Coach AI (Web + WhatsApp) switched to ${label}`);
+    } catch {
+      setWaTierDraft(prev);
+      flash("Could not save AI model change — please try again.");
+    } finally {
+      setWaTierSaving(false);
+    }
+  }
 
   const messages: CoachMessage[] = thread?.messages ?? [];
 
@@ -427,7 +469,11 @@ function CoachHubWorkspace() {
       });
       setWaPhoneDraft(String(data.savedPhone || localSaved || ""));
       setWaNicknameDraft(String(data.coachNickname || ""));
-      setWaTierDraft(data.coachTier === "smart" ? "smart" : "flagship");
+      setWaTierDraft(
+        data.coachTier === "smart" || data.coachTier === "fast"
+          ? data.coachTier
+          : "flagship",
+      );
       setWaVoiceDraft(String(data.coachVoice || "Andrew"));
       setWaVoiceModeDraft(
         data.whatsappVoiceMode === "always" || data.whatsappVoiceMode === "text_only"
@@ -1211,9 +1257,23 @@ function CoachHubWorkspace() {
                     {voiceRepliesOn ? <Volume2 size={12} /> : <VolumeX size={12} />}
                     {voiceRepliesOn ? "Voice ON" : "Voice Off"}
                   </button>
-                  <span className="hidden text-[11px] text-ink-400 sm:inline">
-                    · Full Library + Growth Radar + Vision
-                  </span>
+                  <select
+                    aria-label="Coach AI model (Web & WhatsApp)"
+                    title="Switch Coach AI model for both Web & WhatsApp"
+                    disabled={waTierSaving || sending}
+                    value={waTierDraft}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      void handleQuickSwitchCoachModel(
+                        v === "smart" || v === "fast" ? v : "flagship",
+                      );
+                    }}
+                    className="rounded-full border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100 focus:outline-none focus:border-oxblood-600/50 cursor-pointer"
+                  >
+                    <option value="flagship">💎 Sonnet 5.6</option>
+                    <option value="smart">🧭 GPT-6.1 Terra</option>
+                    <option value="fast">⚡ Haiku 5.5 (Low Cost)</option>
+                  </select>
                 </div>
                 <button
                   type="submit"
@@ -1881,7 +1941,7 @@ function CoachHubWorkspace() {
         open={waModalOpen}
         onClose={() => setWaModalOpen(false)}
         title="WhatsApp AI Accountability Coach"
-        subtitle="Chat AND exchange live Voice Notes with your GPT-6.1 Terra Coach right inside WhatsApp — synced live with your books, highlights & Action Board"
+        subtitle="Chat AND exchange live Voice Notes with your AI Coach right inside WhatsApp — synced live with your books, highlights & Action Board"
         maxWidthClass="max-w-lg"
       >
         <div className="space-y-4">
@@ -1977,13 +2037,15 @@ function CoachHubWorkspace() {
               </label>
               <select
                 value={waTierDraft}
-                onChange={(e) =>
-                  setWaTierDraft(e.target.value === "smart" ? "smart" : "flagship")
-                }
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setWaTierDraft(v === "smart" || v === "fast" ? v : "flagship");
+                }}
                 className="ml-input mt-1"
               >
                 <option value="flagship">💎 Claude Sonnet 5.6 (Smartest Real-Coach EQ + Vision)</option>
                 <option value="smart">🧭 GPT-6.1 Terra (Smart, Fast &amp; 2× Lower Cost + Vision)</option>
+                <option value="fast">⚡ Claude Haiku 5.5 (Ultra-Fast &amp; ~20× Lower Cost + Vision)</option>
               </select>
             </div>
 
