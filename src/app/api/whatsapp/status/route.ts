@@ -5,6 +5,7 @@ import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
 import { verifyRequestUser } from "@/lib/server-auth";
 import {
   getWhatsAppConfig,
+  inspectWabaSubscription,
   isWhatsAppConfigured,
   probeWhatsAppNumber,
   registerWhatsAppNumber,
@@ -62,7 +63,12 @@ export async function GET(req: NextRequest) {
     console.warn("[whatsapp/status] Firestore read skipped:", err instanceof Error ? err.message : err);
   }
 
-  const probe = configured ? await probeWhatsAppNumber() : null;
+  const [probe, waba] = configured
+    ? await Promise.all([
+        probeWhatsAppNumber(),
+        inspectWabaSubscription(true),
+      ])
+    : [null, null];
 
   const origin =
     req.headers.get("x-forwarded-proto") && req.headers.get("host")
@@ -78,6 +84,7 @@ export async function GET(req: NextRequest) {
       hasVerifyToken: Boolean(cfg.verifyToken),
       hasAppSecret: Boolean(cfg.appSecret),
       metaProbe: probe,
+      wabaSubscription: waba,
       lastWebhook,
       webhookUrl: `${origin}/api/whatsapp/webhook`,
       savedPhone,
@@ -109,6 +116,10 @@ export async function POST(req: NextRequest) {
   if (body.action === "register_phone") {
     const reg = await registerWhatsAppNumber(body.pin || "123456");
     return NextResponse.json(reg, { status: reg.ok ? 200 : 502 });
+  }
+  if (body.action === "subscribe_waba") {
+    const sub = await inspectWabaSubscription(true);
+    return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
   }
 
   const phone = String(body.whatsappPhone ?? "").trim().slice(0, 32);

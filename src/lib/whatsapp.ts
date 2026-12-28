@@ -60,6 +60,138 @@ export async function probeWhatsAppNumber(): Promise<{
   }
 }
 
+/** Discover the WABA ID from the token's granular scopes and check/fix subscribed_apps! */
+export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
+  wabaId?: string;
+  appId?: string;
+  subscribedApps?: Array<{ id?: string; name?: string }>;
+  isSubscribed?: boolean;
+  autoSubscribed?: boolean;
+  error?: string;
+}> {
+  const { accessToken } = getWhatsAppConfig();
+  if (!accessToken) return { error: "Missing WHATSAPP_ACCESS_TOKEN" };
+  try {
+    const dbgRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(accessToken)}`,
+      { cache: "no-store" },
+    );
+    const dbg = (await dbgRes.json().catch(() => ({}))) as {
+      data?: {
+        app_id?: string;
+        granular_scopes?: Array<{ scope?: string; target_ids?: string[] }>;
+      };
+      error?: { message?: string };
+    };
+    const appId = dbg.data?.app_id;
+    const scopes = dbg.data?.granular_scopes ?? [];
+    const wabaScope = scopes.find(
+      (s) =>
+        (s.scope === "whatsapp_business_messaging" ||
+          s.scope === "whatsapp_business_management") &&
+        Array.isArray(s.target_ids) &&
+        s.target_ids.length > 0,
+    );
+    const wabaId = wabaScope?.target_ids?.[0];
+    if (!wabaId) {
+      return {
+        appId,
+        error: dbg.error?.message || "Could not locate WABA ID from token scopes",
+      };
+    }
+
+    const listApps = async () => {
+      const r = await fetch(
+        `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/subscribed_apps`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          cache: "no-store",
+        },
+      );
+      const j = (await r.json().catch(() => ({}))) as {
+        data?: Array<{ whatsapp_business_api_data?: { id?: string; name?: string } }>;
+        error?: { message?: string };
+      };
+      if (!r.ok) return { apps: [] as Array<{ id?: string; name?: string }>, err: j.error?.message };
+      return {
+        apps: (j.data ?? []).map((x) => ({
+          id: x.whatsapp_business_api_data?.id,
+          name: x.whatsapp_business_api_data?.name,
+        })),
+        err: undefined,
+      };
+    };
+
+    let { apps, err } = await listApps();
+    if (err) return { wabaId, appId, error: err };
+
+    let isSubscribed = Boolean(
+      apps.length > 0 && (!appId || apps.some((a) => a.id === appId)),
+    );
+    let autoSubscribed = false;
+
+    if (!isSubscribed && autoSubscribe) {
+      const subRes = await fetch(
+        `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/subscribed_apps`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            override_callback_uri: "https://my-library-gold.vercel.app/api/whatsapp/webhook",
+            verify_token: getWhatsAppConfig().verifyToken || undefined,
+          }),
+        },
+      );
+      const subData = (await subRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: { message?: string };
+      };
+      if (!subRes.ok || !subData.success) {
+        // Fallback: standard subscribe without override_callback_uri
+        const subRes2 = await fetch(
+          `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/subscribed_apps`,
+          {
+            method: "POST",
+            headers: { Authorization: `Bearer ${accessToken}` },
+          },
+        );
+        const subData2 = (await subRes2.json().catch(() => ({}))) as {
+          success?: boolean;
+          error?: { message?: string };
+        };
+        if (!subRes2.ok || !subData2.success) {
+          return {
+            wabaId,
+            appId,
+            subscribedApps: apps,
+            isSubscribed: false,
+            error: subData2.error?.message || subData.error?.message || "Subscribe failed",
+          };
+        }
+      }
+      autoSubscribed = true;
+      const refreshed = await listApps();
+      apps = refreshed.apps;
+      isSubscribed = apps.length > 0;
+    }
+
+    return {
+      wabaId,
+      appId,
+      subscribedApps: apps,
+      isSubscribed,
+      autoSubscribed,
+    };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "WABA inspect failed",
+    };
+  }
+}
+
 /** Register a verified WhatsApp Cloud API phone number into CONNECTED state (requires 6-digit PIN). */
 export async function registerWhatsAppNumber(
   pin = "123456",
