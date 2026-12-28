@@ -60,16 +60,20 @@ export async function probeWhatsAppNumber(): Promise<{
   }
 }
 
-/** Discover the WABA ID from the token's granular scopes and check/fix subscribed_apps! */
-export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
+/** Discover the WABA ID (from token scopes or Business owned WABAs) and check/fix subscribed_apps! */
+export async function inspectWabaSubscription(
+  autoSubscribe = false,
+  businessIdHint?: string,
+): Promise<{
   wabaId?: string;
   appId?: string;
+  scopes?: string[];
   subscribedApps?: Array<{ id?: string; name?: string }>;
   isSubscribed?: boolean;
   autoSubscribed?: boolean;
   error?: string;
 }> {
-  const { accessToken } = getWhatsAppConfig();
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
   if (!accessToken) return { error: "Missing WHATSAPP_ACCESS_TOKEN" };
   try {
     const dbgRes = await fetch(
@@ -79,30 +83,89 @@ export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
     const dbg = (await dbgRes.json().catch(() => ({}))) as {
       data?: {
         app_id?: string;
+        scopes?: string[];
         granular_scopes?: Array<{ scope?: string; target_ids?: string[] }>;
       };
       error?: { message?: string };
     };
     const appId = dbg.data?.app_id;
-    const scopes = dbg.data?.granular_scopes ?? [];
-    const wabaScope = scopes.find(
+    const tokenScopes = dbg.data?.scopes ?? [];
+    const granular = dbg.data?.granular_scopes ?? [];
+    const wabaScope = granular.find(
       (s) =>
         (s.scope === "whatsapp_business_messaging" ||
           s.scope === "whatsapp_business_management") &&
         Array.isArray(s.target_ids) &&
         s.target_ids.length > 0,
     );
-    const wabaId = wabaScope?.target_ids?.[0];
+    let wabaId = wabaScope?.target_ids?.[0];
+
+    // Fallback: discover WABA via business_id or /me/businesses -> owned_whatsapp_business_accounts
+    if (!wabaId) {
+      const bizIds: string[] = [];
+      if (businessIdHint && /^\d+$/.test(businessIdHint.trim())) {
+        bizIds.push(businessIdHint.trim());
+      }
+      const bizScope = granular.find(
+        (s) =>
+          s.scope === "business_management" &&
+          Array.isArray(s.target_ids) &&
+          s.target_ids.length > 0,
+      );
+      for (const bid of bizScope?.target_ids ?? []) {
+        if (!bizIds.includes(bid)) bizIds.push(bid);
+      }
+      try {
+        const meBiz = await fetch(
+          `https://graph.facebook.com/${GRAPH_VERSION}/me/businesses?fields=id`,
+          { headers: { Authorization: `Bearer ${accessToken}` }, cache: "no-store" },
+        );
+        const meData = (await meBiz.json().catch(() => ({}))) as {
+          data?: Array<{ id?: string }>;
+        };
+        for (const b of meData.data ?? []) {
+          if (b.id && !bizIds.includes(b.id)) bizIds.push(b.id);
+        }
+      } catch {}
+
+      for (const bid of bizIds) {
+        try {
+          const wRes = await fetch(
+            `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(bid)}/owned_whatsapp_business_accounts?fields=id,name,phone_numbers{id}`,
+            { headers: { Authorization: `Bearer ${accessToken}` }, cache: "no-store" },
+          );
+          const wData = (await wRes.json().catch(() => ({}))) as {
+            data?: Array<{
+              id?: string;
+              phone_numbers?: { data?: Array<{ id?: string }> };
+            }>;
+          };
+          for (const w of wData.data ?? []) {
+            const pIds = (w.phone_numbers?.data ?? []).map((p) => p.id);
+            if (w.id && (!phoneNumberId || pIds.includes(phoneNumberId))) {
+              wabaId = w.id;
+              break;
+            }
+          }
+          if (!wabaId && wData.data?.[0]?.id) {
+            wabaId = wData.data[0].id;
+          }
+          if (wabaId) break;
+        } catch {}
+      }
+    }
+
     if (!wabaId) {
       return {
         appId,
-        error: dbg.error?.message || "Could not locate WABA ID from token scopes",
+        scopes: tokenScopes,
+        error: dbg.error?.message || "Could not locate WABA ID (pass businessId)",
       };
     }
 
     const listApps = async () => {
       const r = await fetch(
-        `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/subscribed_apps`,
+        `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId!)}/subscribed_apps`,
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           cache: "no-store",
@@ -123,7 +186,7 @@ export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
     };
 
     let { apps, err } = await listApps();
-    if (err) return { wabaId, appId, error: err };
+    if (err) return { wabaId, appId, scopes: tokenScopes, error: err };
 
     let isSubscribed = Boolean(
       apps.length > 0 && (!appId || apps.some((a) => a.id === appId)),
@@ -150,7 +213,6 @@ export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
         error?: { message?: string };
       };
       if (!subRes.ok || !subData.success) {
-        // Fallback: standard subscribe without override_callback_uri
         const subRes2 = await fetch(
           `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/subscribed_apps`,
           {
@@ -166,6 +228,7 @@ export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
           return {
             wabaId,
             appId,
+            scopes: tokenScopes,
             subscribedApps: apps,
             isSubscribed: false,
             error: subData2.error?.message || subData.error?.message || "Subscribe failed",
@@ -181,6 +244,7 @@ export async function inspectWabaSubscription(autoSubscribe = false): Promise<{
     return {
       wabaId,
       appId,
+      scopes: tokenScopes,
       subscribedApps: apps,
       isSubscribed,
       autoSubscribed,

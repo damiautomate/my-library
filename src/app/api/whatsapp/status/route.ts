@@ -103,6 +103,7 @@ export async function POST(req: NextRequest) {
   let body: {
     action?: string;
     pin?: string;
+    businessId?: string;
     whatsappPhone?: string;
     coachVoice?: string;
     whatsappVoiceMode?: string;
@@ -118,7 +119,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(reg, { status: reg.ok ? 200 : 502 });
   }
   if (body.action === "subscribe_waba") {
-    const sub = await inspectWabaSubscription(true);
+    const sub = await inspectWabaSubscription(true, body.businessId);
     return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
   }
 
