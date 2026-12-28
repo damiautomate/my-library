@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
+  applyCoachActionsAndPersist,
   generateCapableCoachReply,
   loadFullCoachContext,
 } from "@/lib/ai/coach-brain";
-import { adminDb } from "@/lib/firebase/admin";
+import type { AiImageInput } from "@/lib/ai/provider";
 import { verifyRequestUser } from "@/lib/server-auth";
-import { FieldValue } from "firebase-admin/firestore";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -18,6 +18,7 @@ export async function POST(req: NextRequest) {
   let body: {
     messages?: Array<{ role: "user" | "coach"; content: string }>;
     voiceMode?: boolean;
+    images?: Array<{ mimeType?: string; base64?: string }>;
     context?: {
       displayName?: string;
       activeCommitment?: string;
@@ -38,40 +39,33 @@ export async function POST(req: NextRequest) {
   }
 
   const messages = Array.isArray(body.messages) ? body.messages : [];
-  if (messages.length === 0) {
+  const images: AiImageInput[] = (Array.isArray(body.images) ? body.images : [])
+    .slice(0, 3)
+    .map((img) => ({
+      mimeType: String(img?.mimeType || "image/jpeg").split(";")[0].trim(),
+      base64: String(img?.base64 || "").replace(/^data:[^;]+;base64,/, "").trim(),
+    }))
+    .filter((img) => img.mimeType.startsWith("image/") && img.base64.length > 32 && img.base64.length < 9_000_000);
+
+  if (messages.length === 0 && images.length === 0) {
     return NextResponse.json(
-      { error: "At least one message is required" },
+      { error: "At least one message or image is required" },
       { status: 400 },
     );
   }
 
   const lastUserMsg =
     [...messages].reverse().find((m) => m.role === "user")?.content?.trim() ||
-    messages[messages.length - 1]?.content?.trim() ||
-    "";
+    (images.length > 0 ? "[Attached an image for you to look at]" : "");
 
   try {
-    // Load rich live Firestore context (recent highlights, books, open actions, schedule)
     const serverCtx = await loadFullCoachContext(caller.uid);
     const clientCtx = body.context ?? {};
 
     const mergedCtx = {
       ...serverCtx,
-      displayName: clientCtx.displayName || serverCtx.displayName,
       activeCommitment: clientCtx.activeCommitment || serverCtx.activeCommitment,
       checkInTime: clientCtx.checkInTime || serverCtx.checkInTime,
-      todaySlots: clientCtx.todaySlots?.length ? clientCtx.todaySlots : serverCtx.todaySlots,
-      activeSprints: clientCtx.activeSprints?.length ? clientCtx.activeSprints : serverCtx.activeSprints,
-      recentCheckouts: clientCtx.recentCheckouts?.length ? clientCtx.recentCheckouts : serverCtx.recentCheckouts,
-      currentlyReading: clientCtx.currentlyReading?.length ? clientCtx.currentlyReading : serverCtx.currentlyReading,
-      currentStreak:
-        typeof clientCtx.currentStreak === "number"
-          ? clientCtx.currentStreak
-          : serverCtx.currentStreak,
-      openActionsCount:
-        typeof clientCtx.openActionsCount === "number"
-          ? clientCtx.openActionsCount
-          : serverCtx.openActionsCount,
       messages: messages.slice(0, -1).map((m, idx) => ({
         role: m.role,
         content: m.content,
@@ -79,39 +73,27 @@ export async function POST(req: NextRequest) {
       })),
     };
 
-    const { reply, newActionItem } = await generateCapableCoachReply({
+    const structured = await generateCapableCoachReply({
       ctx: mergedCtx,
       incomingText: lastUserMsg,
       channel: body.voiceMode ? "whatsapp_voice" : "web",
-      tier: "smart",
+      images: images.length > 0 ? images : undefined,
     });
 
-    // If user asked Coach to capture an Action Item, save it directly to their Action Board!
-    if (newActionItem) {
-      try {
-        await adminDb.collection("book_notes").add({
-          user_id: caller.uid,
-          book_id: "general",
-          user_book: `${caller.uid}_general`,
-          type: "action",
-          body: newActionItem,
-          done: false,
-          starred: false,
-          order: Date.now(),
-          anchor: { source: "coach", page: null, chapter_title: null },
-          created_at: FieldValue.serverTimestamp(),
-          updated_at: FieldValue.serverTimestamp(),
-        });
-      } catch {}
-    }
-
-    const finalReply = newActionItem
-      ? `${reply}\n\n✅ Added to your Action Board: "${newActionItem}"`
-      : reply;
+    // Execute autonomous Coach actions (add/check-off Action Board, log reading session, save quote)
+    // Client saves thread messages right after, so persistThread=false avoids double-writing thread.
+    const { finalReplyText, confirmations } = await applyCoachActionsAndPersist({
+      ctx: mergedCtx,
+      userText: lastUserMsg,
+      structured,
+      sourceChannel: "web",
+      persistThread: false,
+    });
 
     return NextResponse.json({
-      reply: finalReply,
-      newActionItem,
+      reply: finalReplyText,
+      newActionItem: structured.newActionItem?.body ?? null,
+      confirmations,
       coachVoice: mergedCtx.coachVoice || "Andrew",
     });
   } catch (err) {

@@ -1,13 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/admin";
 import {
+  applyCoachActionsAndPersist,
   cleanCoachForSpeech,
   findUserByWhatsAppPhone,
   generateCapableCoachReply,
   loadFullCoachContext,
-  persistCoachExchange,
   transcribeIncomingAudio,
 } from "@/lib/ai/coach-brain";
+import type { AiImageInput } from "@/lib/ai/provider";
 import { synthesizeWithFallback } from "@/lib/studio-tts-server";
 import {
   downloadWhatsAppMedia,
@@ -72,6 +73,9 @@ interface MetaIncomingMessage {
   type?: string;
   text?: { body?: string };
   audio?: { id?: string; mime_type?: string; voice?: boolean };
+  image?: { id?: string; mime_type?: string; caption?: string };
+  sticker?: { id?: string; mime_type?: string };
+  document?: { id?: string; mime_type?: string; filename?: string; caption?: string };
   button?: { text?: string };
   interactive?: {
     button_reply?: { title?: string };
@@ -79,7 +83,7 @@ interface MetaIncomingMessage {
   };
 }
 
-/** Incoming WhatsApp Messages & Voice Notes (POST). */
+/** Incoming WhatsApp Messages, Photos & Voice Notes (POST). */
 export async function POST(req: NextRequest) {
   const rawBody = await req.text();
   const sig = req.headers.get("x-hub-signature-256");
@@ -130,7 +134,6 @@ export async function POST(req: NextRequest) {
     const sender = String(msg.from || "").trim();
     if (!sender || (msgId && !markSeen(msgId))) continue;
 
-    // Fire read receipt immediately so user sees blue ticks
     if (msgId) void markWhatsAppMessageRead(msgId);
 
     const uid = await findUserByWhatsAppPhone(sender);
@@ -155,6 +158,8 @@ export async function POST(req: NextRequest) {
 
     let incomingText = "";
     let isVoiceInput = false;
+    let isImageInput = false;
+    const images: AiImageInput[] = [];
 
     if (msg.type === "text" && msg.text?.body) {
       incomingText = msg.text.body.trim();
@@ -177,6 +182,53 @@ export async function POST(req: NextRequest) {
         );
         continue;
       }
+    } else if (msg.type === "image" && msg.image?.id) {
+      isImageInput = true;
+      const media = await downloadWhatsAppMedia(msg.image.id);
+      if (!media || media.buffer.length === 0) {
+        await sendWhatsAppText(
+          sender,
+          "I saw you sent a picture, but Meta didn't let me download the image just now — try sending it again!",
+        );
+        continue;
+      }
+      if (media.buffer.length > 8 * 1024 * 1024) {
+        await sendWhatsAppText(
+          sender,
+          "That image is a bit large (>8 MB) — try sending it as a regular WhatsApp photo instead of HD/file and I'll read it right away!",
+        );
+        continue;
+      }
+      const cleanMime = (media.mimeType || msg.image.mime_type || "image/jpeg").split(";")[0].trim();
+      images.push({
+        mimeType: cleanMime.startsWith("image/") ? cleanMime : "image/jpeg",
+        base64: media.buffer.toString("base64"),
+      });
+      const caption = (msg.image.caption || "").trim();
+      incomingText = caption
+        ? `[Sent a photo with caption]: ${caption}`
+        : "[Sent a photo/screenshot with no caption — look closely at every detail and text in the image and respond thoughtfully as their Coach!]";
+    } else if (
+      msg.type === "document" &&
+      msg.document?.id &&
+      String(msg.document.mime_type || "").startsWith("image/")
+    ) {
+      isImageInput = true;
+      const media = await downloadWhatsAppMedia(msg.document.id);
+      if (media && media.buffer.length > 0 && media.buffer.length <= 8 * 1024 * 1024) {
+        const cleanMime = (media.mimeType || msg.document.mime_type || "image/jpeg").split(";")[0].trim();
+        images.push({ mimeType: cleanMime, base64: media.buffer.toString("base64") });
+        const caption = (msg.document.caption || msg.document.filename || "").trim();
+        incomingText = caption
+          ? `[Sent an image file "${caption}"]`
+          : "[Sent an image file — examine everything in it and respond thoughtfully!]";
+      } else {
+        await sendWhatsAppText(
+          sender,
+          "I couldn't open that image file — try sending it as a standard WhatsApp photo!",
+        );
+        continue;
+      }
     } else if (msg.type === "button" && msg.button?.text) {
       incomingText = msg.button.text.trim();
     } else if (msg.type === "interactive") {
@@ -188,7 +240,7 @@ export async function POST(req: NextRequest) {
     } else {
       await sendWhatsAppText(
         sender,
-        "I can chat with you via text or listen to your WhatsApp voice notes! Tell me what you're reading or how today's rhythm went.",
+        "I can read your text messages, look at photos/screenshots/book pages, and listen to your WhatsApp voice notes! Send me anything you want us to work through.",
       );
       continue;
     }
@@ -197,28 +249,40 @@ export async function POST(req: NextRequest) {
 
     try {
       const ctx = await loadFullCoachContext(uid);
-      const { reply, newActionItem, wantsVoiceReply } =
-        await generateCapableCoachReply({
-          ctx,
-          incomingText,
-          channel: isVoiceInput ? "whatsapp_voice" : "whatsapp",
-          tier: "smart",
-        });
+      const structured = await generateCapableCoachReply({
+        ctx,
+        incomingText,
+        channel: isVoiceInput
+          ? "whatsapp_voice"
+          : isImageInput
+            ? "whatsapp_image"
+            : "whatsapp",
+        images: images.length > 0 ? images : undefined,
+      });
 
-      const finalText = newActionItem
-        ? `${reply}\n\n✅ Added to your Action Board: "${newActionItem}"`
-        : reply;
+      const userLogLabel = isVoiceInput
+        ? `🎤 [WhatsApp Voice] ${incomingText}`
+        : isImageInput
+          ? `🖼️ [WhatsApp Photo] ${msg.image?.caption?.trim() || msg.document?.caption?.trim() || "(photo)"}`
+          : `📱 [WhatsApp] ${incomingText}`;
+
+      const { finalReplyText } = await applyCoachActionsAndPersist({
+        ctx,
+        userText: userLogLabel,
+        structured,
+        sourceChannel: "whatsapp",
+        persistThread: true,
+      });
 
       const shouldSendVoice =
         ctx.whatsappVoiceMode !== "text_only" &&
-        (ctx.whatsappVoiceMode === "always" || isVoiceInput || wantsVoiceReply);
+        (ctx.whatsappVoiceMode === "always" || isVoiceInput || structured.wantsVoiceReply);
 
-      // Send voice note reply + crisp text copy (so user can both listen AND scan!)
       let voiceOk: boolean | null = null;
       let voiceError: string | null = null;
       if (shouldSendVoice) {
         try {
-          const spoken = cleanCoachForSpeech(reply);
+          const spoken = cleanCoachForSpeech(structured.reply);
           const synth = await synthesizeWithFallback({
             text: spoken,
             voice: ctx.coachVoice || "Andrew",
@@ -233,41 +297,29 @@ export async function POST(req: NextRequest) {
         } catch (ttsErr) {
           voiceOk = false;
           voiceError = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
-          console.warn(
-            "[whatsapp/webhook] voice note synth/send failed, sending text:",
-            voiceError,
-          );
+          console.warn("[whatsapp/webhook] voice note synth/send failed:", voiceError);
         }
       }
 
-      const sendRes = await sendWhatsAppText(sender, finalText);
+      const sendRes = await sendWhatsAppText(sender, finalReplyText);
       if (!sendRes.ok) {
         console.error("[whatsapp/webhook] sendWhatsAppText failed:", sendRes.error);
       }
       await recordWebhookDebug({
         lastReplyAtIso: new Date().toISOString(),
-        lastIncomingPreview: incomingText.slice(0, 80),
+        lastIncomingPreview: userLogLabel.slice(0, 100),
         lastSendOk: sendRes.ok,
         lastSendError: sendRes.error ?? null,
         lastVoiceOk: voiceOk,
         lastVoiceError: voiceError,
         lastAiError: null,
       });
-
-      // Sync live into Firestore so /library/coach Web shows the exact same conversation!
-      await persistCoachExchange({
-        uid,
-        prevMessages: ctx.messages,
-        userText: isVoiceInput ? `🎤 [WhatsApp Voice] ${incomingText}` : `📱 [WhatsApp] ${incomingText}`,
-        coachReply: finalText,
-        newActionItem,
-      });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       console.error("[whatsapp/webhook] failed:", errMsg);
       const fbRes = await sendWhatsAppText(
         sender,
-        "I hit a brief studio hiccup reaching my AI brain — give me a second and try sending that again!",
+        "I hit a brief hiccup reaching my AI brain — give me a second and try sending that again!",
       );
       await recordWebhookDebug({
         lastReplyAtIso: new Date().toISOString(),

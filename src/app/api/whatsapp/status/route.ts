@@ -36,6 +36,8 @@ export async function GET(req: NextRequest) {
 
   let savedPhone = "";
   let coachVoice = "Andrew";
+  let coachNickname = "";
+  let coachTier: "flagship" | "smart" = "flagship";
   let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
   let lastWebhook: Record<string, unknown> | null = null;
 
@@ -53,6 +55,8 @@ export async function GET(req: NextRequest) {
     }
     savedPhone = String(lp.whatsapp_phone || "");
     coachVoice = String(th.coach_voice || lp.preferred_voice || "Andrew");
+    coachNickname = String(th.coach_nickname || "");
+    coachTier = th.coach_tier === "smart" ? "smart" : "flagship";
     if (
       th.whatsapp_voice_mode === "always" ||
       th.whatsapp_voice_mode === "text_only"
@@ -89,6 +93,8 @@ export async function GET(req: NextRequest) {
       webhookUrl: `${origin}/api/whatsapp/webhook`,
       savedPhone,
       coachVoice,
+      coachNickname,
+      coachTier,
       whatsappVoiceMode,
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } },
@@ -106,6 +112,8 @@ export async function POST(req: NextRequest) {
     businessId?: string;
     whatsappPhone?: string;
     coachVoice?: string;
+    coachNickname?: string;
+    coachTier?: string;
     whatsappVoiceMode?: string;
   };
   try {
@@ -125,6 +133,8 @@ export async function POST(req: NextRequest) {
 
   const phone = String(body.whatsappPhone ?? "").trim().slice(0, 32);
   const voice = String(body.coachVoice ?? "Andrew").trim().slice(0, 40) || "Andrew";
+  const nickname = String(body.coachNickname ?? "").trim().slice(0, 40);
+  const tier = body.coachTier === "smart" ? "smart" : "flagship";
   const rawMode = String(body.whatsappVoiceMode ?? "on_voice");
   const mode: WhatsAppVoiceMode =
     rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
@@ -144,6 +154,8 @@ export async function POST(req: NextRequest) {
       {
         user_id: uid,
         coach_voice: voice,
+        coach_nickname: nickname,
+        coach_tier: tier,
         whatsapp_voice_mode: mode,
         updated_at: FieldValue.serverTimestamp(),
       },
@@ -155,6 +167,8 @@ export async function POST(req: NextRequest) {
     ok: true,
     savedPhone: phone,
     coachVoice: voice,
+    coachNickname: nickname,
+    coachTier: tier,
     whatsappVoiceMode: mode,
   });
 }

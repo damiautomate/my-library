@@ -78,7 +78,6 @@ export async function POST(req: NextRequest) {
     ctx,
     incomingText: prompt,
     channel: body.sendVoice ? "whatsapp_voice" : "whatsapp",
-    tier: "smart",
   });
 
   let voiceSent = false;

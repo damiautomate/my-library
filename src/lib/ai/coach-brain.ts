@@ -1,57 +1,173 @@
 import "server-only";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
-import { complete } from "@/lib/ai/provider";
+import { complete, type AiImageInput } from "@/lib/ai/provider";
 import { normalizePhoneDigits, getWhatsAppConfig } from "@/lib/whatsapp";
 
 export type WhatsAppVoiceMode = "on_voice" | "always" | "text_only";
+export type CoachModelChoice = "flagship" | "smart";
+
+export interface OpenActionRef {
+  id: string;
+  body: string;
+  bookTitle: string;
+  dueDate: string | null;
+  overdue: boolean;
+  domain: string | null;
+}
+
+export interface BookMetaBrief {
+  id: string;
+  title: string;
+  authors: string[];
+  pageCount: number;
+  rooms: string[];
+}
 
 export interface CoachContextSnapshot {
   uid: string;
   displayName: string;
+  coachNickname: string;
   whatsappPhone: string;
   coachVoice: string;
+  coachTier: CoachModelChoice;
   whatsappVoiceMode: WhatsAppVoiceMode;
+  localNowLabel: string;
+  localTodayYmd: string;
+  localWeekday: string;
   activeCommitment: string;
   checkInTime: string;
   currentStreak: number;
+  daysSinceLastRead: number | null;
+  recentReadingDays: string[];
+  lifeProfileSummary: string;
+  totalLibraryBooks: number;
+  booksCatalog: BookMetaBrief[];
   currentlyReading: string[];
+  awaitingReflection: string[];
+  recentlyFinished: string[];
+  wantToRead: string[];
   todaySlots: string[];
+  weeklySchedule: string[];
   activeSprints: string[];
+  activePrescriptions: string[];
+  growthRadarSummary: string[];
+  activeGrowthTargets: string[];
+  wishlistBooks: string[];
   recentCheckouts: string[];
   recentHighlights: string[];
-  openActions: string[];
+  openActions: OpenActionRef[];
+  recentlyCompletedActions: string[];
   openActionsCount: number;
   messages: Array<{ role: "user" | "coach"; content: string; created_at_ms: number }>;
 }
 
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const TZ = "Africa/Lagos";
 
-function localYmdServer(d = new Date()): string {
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
+/** Accurate local date/time in Nigeria (Africa/Lagos, WAT) regardless of Vercel UTC clock. */
+export function lagosNowInfo(now = new Date()): {
+  ymd: string;
+  weekday: string;
+  dow: number;
+  label: string;
+} {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: TZ,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    }).formatToParts(now);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const ymd = `${get("year")}-${get("month")}-${get("day")}`;
+    const wdShort = get("weekday").slice(0, 3);
+    const dow = Math.max(0, DAY_NAMES.findIndex((d) => d.toLowerCase() === wdShort.toLowerCase()));
+    const hour = get("hour");
+    const min = get("minute");
+    const dp = get("dayPeriod");
+    return {
+      ymd,
+      weekday: wdShort || DAY_NAMES[now.getDay()],
+      dow,
+      label: `${wdShort}, ${ymd} · ${hour}:${min} ${dp} WAT`,
+    };
+  } catch {
+    const ymd = now.toISOString().slice(0, 10);
+    return {
+      ymd,
+      weekday: DAY_NAMES[now.getDay()],
+      dow: now.getDay(),
+      label: `${DAY_NAMES[now.getDay()]}, ${ymd}`,
+    };
+  }
 }
 
-function calcStreak(readingDays: unknown): number {
-  if (!Array.isArray(readingDays) || readingDays.length === 0) return 0;
-  const set = new Set(readingDays.map((x) => String(x).slice(0, 10)));
+function cleanHumanName(rawDisplay: unknown, rawNickname: unknown): string {
+  const nick = String(rawNickname ?? "").trim();
+  if (nick) return nick;
+  const raw = String(rawDisplay ?? "").trim();
+  if (!raw) return "Friend";
+  // Avoid awkward greetings like "Hello, darejames.biz" or email handles!
+  if (raw.includes("@") || /\.(com|net|org|biz|io|ng|co)$/i.test(raw)) {
+    const firstPart = raw.split(/[@._\-\s]+/)[0] || "";
+    if (firstPart.toLowerCase() === "darejames") return "Dare";
+    if (firstPart.length >= 2) {
+      return firstPart.charAt(0).toUpperCase() + firstPart.slice(1);
+    }
+    return "Friend";
+  }
+  return raw.split(/\s+/)[0] || raw;
+}
+
+function calcStreakInfo(
+  readingDays: unknown,
+  todayYmd: string,
+): { streak: number; daysSinceLast: number | null; recent: string[] } {
+  if (!Array.isArray(readingDays) || readingDays.length === 0) {
+    return { streak: 0, daysSinceLast: null, recent: [] };
+  }
+  const clean = Array.from(
+    new Set(readingDays.map((x) => String(x).slice(0, 10)).filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s))),
+  ).sort();
+  if (clean.length === 0) return { streak: 0, daysSinceLast: null, recent: [] };
+  const set = new Set(clean);
+  const lastYmd = clean[clean.length - 1];
+  const todayMs = Date.parse(`${todayYmd}T12:00:00Z`);
+  const lastMs = Date.parse(`${lastYmd}T12:00:00Z`);
+  const daysSinceLast = Math.max(0, Math.round((todayMs - lastMs) / 86_400_000));
+
   let streak = 0;
-  const cur = new Date();
+  let curMs = todayMs;
   for (let i = 0; i < 365; i++) {
-    const ymd = localYmdServer(cur);
+    const ymd = new Date(curMs).toISOString().slice(0, 10);
     if (set.has(ymd)) {
       streak++;
-      cur.setDate(cur.getDate() - 1);
+      curMs -= 86_400_000;
     } else if (i === 0) {
-      // Allow today not logged yet if yesterday was logged
-      cur.setDate(cur.getDate() - 1);
+      curMs -= 86_400_000;
     } else {
       break;
     }
   }
-  return streak;
+  return { streak, daysSinceLast, recent: clean.slice(-10) };
+}
+
+function tsToMs(v: unknown): number {
+  if (!v) return 0;
+  if (typeof v === "number") return v;
+  if (typeof v === "string") {
+    const p = Date.parse(v);
+    return Number.isNaN(p) ? 0 : p;
+  }
+  const obj = v as { toMillis?: () => number; seconds?: number };
+  if (typeof obj.toMillis === "function") return obj.toMillis();
+  if (typeof obj.seconds === "number") return obj.seconds * 1000;
+  return 0;
 }
 
 /** Resolve which My Library user owns an incoming WhatsApp phone number. */
@@ -69,7 +185,6 @@ export async function findUserByWhatsAppPhone(senderDigits: string): Promise<str
       (d.life_profile as { whatsapp_phone?: string } | undefined)?.whatsapp_phone,
     );
     if (!saved) continue;
-    // Match exact or last 10 digits (handles local 080... vs +23480... formatting!)
     if (
       saved === target ||
       (saved.length >= 9 && target.length >= 9 && saved.slice(-10) === target.slice(-10))
@@ -80,119 +195,272 @@ export async function findUserByWhatsAppPhone(senderDigits: string): Promise<str
   return defaultUid || fallbackAdminUid || snap.docs[0]?.id || null;
 }
 
-/** Load the reader's FULL live library, highlights, open actions, schedule & coach memory from Firestore. */
+/**
+ * Load 100% FULL cross-app context from EVERY collection in My Library Studio:
+ * Profile, Reading Progress, Completion Reflections, Full Library Shelf, All Highlights/Notes/Actions,
+ * Weekly Timetable, Sprints, Prescriptions, Spiritual & Life Growth Assessment Radar, Wishlist & Logs!
+ */
 export async function loadFullCoachContext(uid: string): Promise<CoachContextSnapshot> {
-  const [userSnap, threadSnap, progressSnap, notesSnap, slotsSnap, sprintsSnap, logsSnap] =
-    await Promise.all([
-      adminDb.doc(`users/${uid}`).get(),
-      adminDb.doc(`accountability_threads/${uid}_coach`).get(),
-      adminDb.collection("reading_progress").where("user_id", "==", uid).limit(40).get(),
-      adminDb.collection("book_notes").where("user_id", "==", uid).limit(120).get(),
-      adminDb.collection("reading_timetable").where("user_id", "==", uid).limit(30).get(),
-      adminDb.collection("reading_sprints").where("user_id", "==", uid).limit(15).get(),
-      adminDb.collection("accountability_logs").where("user_id", "==", uid).limit(20).get(),
-    ]);
+  const nowInfo = lagosNowInfo();
+
+  const [
+    userSnap,
+    threadSnap,
+    booksSnap,
+    progressSnap,
+    notesSnap,
+    slotsSnap,
+    sprintsSnap,
+    logsSnap,
+    prescSnap,
+    growthSnap,
+    wishSnap,
+  ] = await Promise.all([
+    adminDb.doc(`users/${uid}`).get(),
+    adminDb.doc(`accountability_threads/${uid}_coach`).get(),
+    adminDb.collection("books").where("status", "==", "published").limit(160).get(),
+    adminDb.collection("reading_progress").where("user_id", "==", uid).limit(160).get(),
+    adminDb.collection("book_notes").where("user_id", "==", uid).limit(260).get(),
+    adminDb.collection("reading_timetable").where("user_id", "==", uid).limit(40).get(),
+    adminDb.collection("reading_sprints").where("user_id", "==", uid).limit(20).get(),
+    adminDb.collection("accountability_logs").where("user_id", "==", uid).limit(30).get(),
+    adminDb.collection("prescriptions").where("user_id", "==", uid).limit(12).get(),
+    adminDb.doc(`growth_assessments/${uid}`).get(),
+    adminDb.collection("book_wishlist").where("user_id", "==", uid).limit(20).get(),
+  ]);
 
   const u = (userSnap.data() ?? {}) as Record<string, unknown>;
   const lp = (u.life_profile ?? {}) as Record<string, unknown>;
   const th = (threadSnap.data() ?? {}) as Record<string, unknown>;
 
-  // Fetch titles for currently reading books
-  const activeProgDocs = progressSnap.docs
-    .map((d) => d.data())
-    .filter((p) => p.status === "currently_reading" || (Number(p.current_page || 0) > 1 && p.status !== "finished"))
-    .slice(0, 8);
+  // 1. Full Published Book Catalog Map
+  const bookMap = new Map<string, BookMetaBrief>();
+  for (const bDoc of booksSnap.docs) {
+    const b = bDoc.data() ?? {};
+    bookMap.set(bDoc.id, {
+      id: bDoc.id,
+      title: String(b.title || bDoc.id).trim(),
+      authors: Array.isArray(b.authors) ? b.authors.map(String).slice(0, 2) : [],
+      pageCount: Number(b.page_count || 0),
+      rooms: Array.isArray(b.rooms) ? b.rooms.map(String) : [],
+    });
+  }
 
-  const bookIds = Array.from(
-    new Set(activeProgDocs.map((p) => String(p.book_id || "")).filter(Boolean)),
-  );
-  const bookTitleMap = new Map<string, string>();
-  if (bookIds.length > 0) {
-    const bookSnaps = await Promise.all(
-      bookIds.map((bid) => adminDb.doc(`books/${bid}`).get()),
-    );
-    for (const bs of bookSnaps) {
-      if (bs.exists) {
-        bookTitleMap.set(bs.id, String(bs.data()?.title || bs.id));
+  // 2. Reading Progress across ENTIRE library (Active, Near-Done Awaiting Reflection, Finished, Queued)
+  const progRows = progressSnap.docs
+    .map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as Record<string, unknown> & { id: string })
+    .sort((a, b) => tsToMs(b.last_read_at) - tsToMs(a.last_read_at));
+
+  const currentlyReading: string[] = [];
+  const awaitingReflection: string[] = [];
+  const recentlyFinished: string[] = [];
+  const wantToRead: string[] = [];
+
+  for (const p of progRows) {
+    const bid = String(p.book_id || "");
+    const meta = bookMap.get(bid);
+    const title = meta?.title || bid;
+    const authors = meta?.authors?.length ? ` by ${meta.authors.join(", ")}` : "";
+    const pg = Number(p.current_page || 0);
+    const totalPg = meta?.pageCount || 0;
+    const pct = Math.round(Number(p.current_percent || (totalPg > 0 && pg > 0 ? (pg / totalPg) * 100 : 0)));
+    const mins = Math.round(Number(p.total_minutes_spent || 0));
+    const status = String(p.status || "");
+    const refl = (p.completion_reflection ?? null) as Record<string, unknown> | null;
+    const reflDone = Boolean(refl?.completed_at);
+    const lastMs = tsToMs(p.last_read_at);
+    const lastAgo =
+      lastMs > 0
+        ? (() => {
+            const hrs = Math.round((Date.now() - lastMs) / 3_600_000);
+            if (hrs < 2) return "just now";
+            if (hrs < 24) return `${hrs}h ago`;
+            return `${Math.round(hrs / 24)}d ago`;
+          })()
+        : "";
+
+    if (status === "finished" || reflDone) {
+      if (recentlyFinished.length < 6) {
+        const lessons = String(refl?.lessons_learned || refl?.core_thesis || "").trim().slice(0, 140);
+        const commits = String(refl?.action_commitments || "").trim().slice(0, 120);
+        recentlyFinished.push(
+          `"${title}"${authors}${reflDone ? " [Mastery Reflection Done]" : ""}${lessons ? ` — Key lesson: ${lessons}` : ""}${commits ? ` | Committed to: ${commits}` : ""}`,
+        );
       }
+    } else if (status === "currently_reading" || pg > 1 || pct > 0) {
+      if (pct >= 88 && !reflDone) {
+        awaitingReflection.push(
+          `"${title}" (${pct}%, p.${pg}${totalPg ? `/${totalPg}` : ""} — close to finishing, Completion Mastery Reflection not yet written!)`,
+        );
+      }
+      if (currentlyReading.length < 10) {
+        const studiedCnt = Array.isArray(p.studied_chapters) ? p.studied_chapters.length : 0;
+        currentlyReading.push(
+          `"${title}"${authors} — p.${pg}${totalPg ? `/${totalPg}` : ""} (${pct}%${mins ? `, ${mins}m spent` : ""}${studiedCnt ? `, ${studiedCnt} ch. studied` : ""}${lastAgo ? `, last read ${lastAgo}` : ""})`,
+        );
+      }
+    } else if (status === "want_to_read" && wantToRead.length < 8) {
+      wantToRead.push(`"${title}"${authors}`);
     }
   }
 
-  const currentlyReading = activeProgDocs.map((p) => {
-    const title = bookTitleMap.get(String(p.book_id)) || String(p.book_id);
-    const pg = Number(p.current_page || 0);
-    const pct = Number(p.current_percent || 0);
-    return `${title}${pg ? ` (p.${pg}` : ""}${pct ? `, ${Math.round(pct)}%)` : pg ? ")" : ""}`;
-  });
+  // 3. ALL Book Notes, Box Highlights, Reflections & Action Board (with exact Book Titles & Overdue flags!)
+  const rawNotes = notesSnap.docs
+    .map((d) => ({ ...(d.data() as Record<string, unknown>), id: d.id }) as Record<string, unknown> & { id: string })
+    .sort((a, b) => tsToMs(b.created_at) - tsToMs(a.created_at));
 
-  // Open actions & recent highlights
-  const openActions: string[] = [];
+  const openActions: OpenActionRef[] = [];
+  const recentlyCompletedActions: string[] = [];
   const recentHighlights: string[] = [];
-  const rawNotes = notesSnap.docs.map((d) => d.data());
-  rawNotes.sort((a, b) => {
-    const am = (a.created_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-    const bm = (b.created_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-    return bm - am;
-  });
+
   for (const n of rawNotes) {
     const typ = String(n.type || "");
-    if ((typ === "action" || typ === "exercise") && !n.done) {
-      const txt = String(n.body || n.quote || "").trim();
-      if (txt && openActions.length < 10) {
-        openActions.push(`${txt}${n.due_date ? ` (due ${n.due_date})` : ""}`);
+    const bid = String(n.book_id || "");
+    const bTitle = bid === "general" ? "General Life/Reading" : bookMap.get(bid)?.title || bid;
+    const anchor = (n.anchor ?? {}) as Record<string, unknown>;
+    const pgLabel = anchor.page ? `p.${anchor.page}` : "";
+    const chLabel = anchor.chapter_title ? String(anchor.chapter_title).slice(0, 45) : "";
+
+    if (typ === "action" || typ === "exercise") {
+      const body = String(n.body || n.quote || "").trim();
+      if (!body) continue;
+      if (n.done) {
+        if (recentlyCompletedActions.length < 6) {
+          recentlyCompletedActions.push(`${body} (${bTitle})`);
+        }
+      } else if (openActions.length < 18) {
+        const due = n.due_date ? String(n.due_date).slice(0, 10) : null;
+        const overdue = Boolean(due && due < nowInfo.ymd);
+        openActions.push({
+          id: n.id,
+          body: body.slice(0, 180),
+          bookTitle: bTitle,
+          dueDate: due,
+          overdue,
+          domain: n.life_domain ? String(n.life_domain) : null,
+        });
       }
-    } else if (
-      (typ === "highlight" || typ === "insight" || typ === "reflection" || typ === "meditation") &&
-      recentHighlights.length < 6
-    ) {
-      const q = String(n.quote || "").trim().slice(0, 180);
-      const b = String(n.body || "").trim().slice(0, 140);
-      if (q || b) {
-        recentHighlights.push(q && b ? `"${q}" — Note: ${b}` : q ? `"${q}"` : b);
+    } else if (recentHighlights.length < 14) {
+      const q = String(n.quote || "").trim().slice(0, 220);
+      const b = String(n.body || "").trim().slice(0, 180);
+      if (!q && !b) continue;
+      const tag = [bTitle, chLabel, pgLabel, n.box ? "Box Highlight" : typ]
+        .filter(Boolean)
+        .join(" · ");
+      recentHighlights.push(
+        `[${tag}] ${q ? `"${q}"` : ""}${q && b ? " — My note: " : ""}${b}`,
+      );
+    }
+  }
+
+  // 4. Full Weekly Reading Timetable (Today vs Full Week)
+  const activeSlots = slotsSnap.docs
+    .map((d) => d.data() as Record<string, unknown>)
+    .filter((s) => s.active)
+    .sort((a, b) => String(a.start_time || "").localeCompare(String(b.start_time || "")));
+
+  const todaySlots: string[] = [];
+  const weeklySchedule: string[] = [];
+  for (const s of activeSlots) {
+    const days = Array.isArray(s.days_of_week) ? (s.days_of_week as number[]) : [];
+    const dayStr = days.map((d) => DAY_NAMES[d] || "").filter(Boolean).join("/");
+    const desc = `${s.start_time || ""} ${s.label || "Reading"} (${s.duration_minutes || 30}m${s.book_title ? `, "${s.book_title}"` : ""}${s.stream ? ` · ${s.stream}` : ""})`;
+    if (days.includes(nowInfo.dow)) todaySlots.push(desc);
+    weeklySchedule.push(`[${dayStr || "Daily"}] ${desc}`);
+  }
+
+  // 5. Active & Planned Reading Sprints
+  const activeSprints = sprintsSnap.docs
+    .map((d) => d.data() as Record<string, unknown>)
+    .filter((s) => s.status === "active" || s.status === "planned")
+    .slice(0, 6)
+    .map((s) => {
+      const blks = Array.isArray(s.blocks) ? (s.blocks as Array<Record<string, unknown>>) : [];
+      const done = blks.filter((b) => b.completed).length;
+      const nextBlk = blks.find((b) => !b.completed);
+      const nextStr = nextBlk
+        ? ` | Next block: ${nextBlk.day_date || ""} ${nextBlk.start_time || ""} "${nextBlk.book_title || ""}" (${nextBlk.duration_minutes || 0}m)`
+        : "";
+      return `[${String(s.status).toUpperCase()}] ${s.title} (${s.start_date}→${s.end_date}, ${done}/${blks.length} blocks done) — Goal: ${String(s.goal_summary || "").slice(0, 120)}${nextStr}`;
+    });
+
+  // 6. Active Book Prescriptions (from Book Prescriber)
+  const activePrescriptions = prescSnap.docs
+    .map((d) => d.data() as Record<string, unknown>)
+    .filter((p) => p.status === "active" || p.status === "prescribed" || p.status === "consulting")
+    .slice(0, 5)
+    .map((p) => {
+      const items = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
+      const bookNames = items.slice(0, 4).map((it) => `"${it.title}" (${it.daily_minutes || 20}m/d)`).join(", ");
+      const diag = String(p.diagnosis || "").trim().slice(0, 160);
+      return `"${p.title}" (${p.challenge_category || "growth"}): ${diag}${bookNames ? ` | Prescribed: ${bookNames}` : ""}`;
+    });
+
+  // 7. Spiritual 7-Pillar Radar + Life Area Pulse + Active Growth Targets
+  const growthRadarSummary: string[] = [];
+  const activeGrowthTargets: string[] = [];
+  if (growthSnap.exists) {
+    const g = (growthSnap.data() ?? {}) as Record<string, unknown>;
+    const sp = (g.spiritual ?? null) as Record<string, unknown> | null;
+    if (sp && Array.isArray(sp.top_weaknesses)) {
+      for (const w of (sp.top_weaknesses as Array<Record<string, unknown>>).slice(0, 4)) {
+        growthRadarSummary.push(
+          `Spiritual focus [${w.pillar}/${w.subcategory}] Score ${w.score}/100: ${w.diagnosis_label || ""}${w.symptom_echo ? ` ("${String(w.symptom_echo).slice(0, 90)}")` : ""}`,
+        );
+      }
+    }
+    const la = (g.life_areas ?? null) as Record<string, unknown> | null;
+    if (la && Array.isArray(la.top_weak_rooms)) {
+      for (const r of (la.top_weak_rooms as Array<Record<string, unknown>>).slice(0, 3)) {
+        growthRadarSummary.push(
+          `Life-area focus [${r.room}] Score ${r.score}/100: ${r.diagnosis_label || ""}`,
+        );
+      }
+    }
+    if (Array.isArray(g.growth_targets)) {
+      for (const t of (g.growth_targets as Array<Record<string, unknown>>).slice(0, 6)) {
+        activeGrowthTargets.push(
+          `[${t.status}] "${t.book_title}" (${t.baseline_score}→${t.current_score}/100) — Why: ${String(t.why_reading || "").slice(0, 110)}${t.action_experiment ? ` | Experiment: ${String(t.action_experiment).slice(0, 100)}` : ""}`,
+        );
       }
     }
   }
 
-  // Today's timetable slots
-  const todayDow = new Date().getDay();
-  const todaySlots = slotsSnap.docs
-    .map((d) => d.data())
-    .filter(
-      (s) =>
-        s.active &&
-        Array.isArray(s.days_of_week) &&
-        s.days_of_week.includes(todayDow),
-    )
-    .map(
-      (s) =>
-        `${s.start_time || ""} ${s.label || "Reading"} (${s.duration_minutes || 30}m${s.book_title ? `, ${s.book_title}` : ""})`,
-    );
+  // 8. Wishlist
+  const wishlistBooks = wishSnap.docs
+    .map((d) => d.data() as Record<string, unknown>)
+    .filter((w) => w.status === "wanted")
+    .slice(0, 8)
+    .map((w) => `"${w.title}" (${w.priority || "normal"}) — ${String(w.why_needed || "").slice(0, 90)}`);
 
-  const activeSprints = sprintsSnap.docs
-    .map((d) => d.data())
-    .filter((s) => s.status === "active")
-    .map((s) => {
-      const blks = Array.isArray(s.blocks) ? s.blocks : [];
-      const done = blks.filter((b: { completed?: boolean }) => b.completed).length;
-      return `${s.title} (${done}/${blks.length} blocks done)`;
-    });
-
+  // 9. Recent Session Check-Outs & Check-Ins
   const logs = logsSnap.docs
-    .map((d) => d.data())
-    .sort((a, b) => {
-      const am = (a.created_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-      const bm = (b.created_at as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-      return bm - am;
-    })
-    .slice(0, 6);
+    .map((d) => d.data() as Record<string, unknown>)
+    .sort((a, b) => tsToMs(b.created_at) - tsToMs(a.created_at))
+    .slice(0, 10);
 
   const recentCheckouts = logs.map((l) => {
     if (l.kind === "session_checkout") {
-      return `${l.date_ymd}: Read "${l.book_title || "book"}" (${l.minutes_read || 0}m, ${l.pages_read || 0} pp.) — Takeaway: ${l.takeaway || "(none)"}`;
+      return `${l.date_ymd}: Read "${l.book_title || "book"}" (${l.minutes_read || 0}m, ${l.pages_read || 0} pp.) — Takeaway: ${l.takeaway || "(none)"}${l.action_item ? ` | Action: ${l.action_item}` : ""}`;
     }
-    return `${l.date_ymd}: Check-in — ${String(l.takeaway || l.mood_or_obstacle || "").slice(0, 140)}`;
+    return `${l.date_ymd}: Check-in — ${String(l.takeaway || l.mood_or_obstacle || "").slice(0, 150)}`;
   });
 
+  // 10. Life Profile summary
+  const lifeParts = [
+    lp.current_stage ? `Life Stage: ${lp.current_stage}` : null,
+    Array.isArray(lp.secondary_stages) && lp.secondary_stages.length
+      ? `Secondary focus: ${(lp.secondary_stages as string[]).join(", ")}`
+      : null,
+    Array.isArray(lp.worldview_preference) && lp.worldview_preference.length
+      ? `Worldview/Culture: ${(lp.worldview_preference as string[]).join(", ")}`
+      : null,
+    lp.daily_minutes_target ? `Daily Target: ${lp.daily_minutes_target} min/day` : null,
+    lp.daily_anchor_room ? `Daily Non-Negotiable Anchor Room: ${lp.daily_anchor_room}` : null,
+    lp.sprint_cadence ? `Sprint Cadence: ${lp.sprint_cadence}` : null,
+  ].filter(Boolean);
+
+  const streakInfo = calcStreakInfo(u.reading_days, nowInfo.ymd);
   const rawMsgs = Array.isArray(th.messages) ? th.messages : [];
   const messages = rawMsgs
     .slice(-24)
@@ -206,22 +474,45 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   const rawMode = String(th.whatsapp_voice_mode || "on_voice");
   const whatsappVoiceMode: WhatsAppVoiceMode =
     rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
+  const rawTier = String(th.coach_tier || "flagship");
+  const coachTier: CoachModelChoice = rawTier === "smart" ? "smart" : "flagship";
+
+  const coachNickname = cleanHumanName(u.display_name, th.coach_nickname);
 
   return {
     uid,
     displayName: String(u.display_name || "Friend").trim(),
+    coachNickname,
     whatsappPhone: String(lp.whatsapp_phone || "").trim(),
     coachVoice: String(th.coach_voice || lp.preferred_voice || "Andrew").trim(),
+    coachTier,
     whatsappVoiceMode,
+    localNowLabel: nowInfo.label,
+    localTodayYmd: nowInfo.ymd,
+    localWeekday: nowInfo.weekday,
     activeCommitment: String(th.active_commitment || "").trim(),
     checkInTime: String(th.PreferredCheckInTime || "20:00").trim(),
-    currentStreak: calcStreak(u.reading_days),
+    currentStreak: streakInfo.streak,
+    daysSinceLastRead: streakInfo.daysSinceLast,
+    recentReadingDays: streakInfo.recent,
+    lifeProfileSummary: lifeParts.join(" · "),
+    totalLibraryBooks: bookMap.size,
+    booksCatalog: Array.from(bookMap.values()),
     currentlyReading,
+    awaitingReflection,
+    recentlyFinished,
+    wantToRead,
     todaySlots,
+    weeklySchedule,
     activeSprints,
+    activePrescriptions,
+    growthRadarSummary,
+    activeGrowthTargets,
+    wishlistBooks,
     recentCheckouts,
     recentHighlights,
     openActions,
+    recentlyCompletedActions,
     openActionsCount: openActions.length,
     messages,
   };
@@ -232,7 +523,6 @@ export async function transcribeIncomingAudio(
   audioBuffer: Buffer,
   mimeType = "audio/ogg",
 ): Promise<string | null> {
-  // Path 1: Direct OpenAI Whisper if user has a non-OpenRouter OPENAI_API_KEY
   const directOai = process.env.OPENAI_API_KEY?.trim() || "";
   if (directOai && !directOai.startsWith("sk-or-")) {
     try {
@@ -252,7 +542,6 @@ export async function transcribeIncomingAudio(
     } catch {}
   }
 
-  // Path 2: OpenRouter Gemini multimodal audio transcription (works with existing OPENROUTER_API_KEY!)
   const orKey =
     process.env.OPENROUTER_API_KEY?.trim() ||
     (directOai.startsWith("sk-or-") ? directOai : "");
@@ -309,99 +598,268 @@ export async function transcribeIncomingAudio(
   return null;
 }
 
-const CAPABLE_COACH_SYSTEM = `You are a genuinely wise, deeply observant, warm Reading & Life Accountability Coach inside My Library Studio — connected directly to the reader's live library, books, highlights, Action Board, reading timetable, and WhatsApp.
+export interface CoachStructuredReply {
+  reply: string;
+  newActionItem: { body: string; bookTitle?: string; dueDate?: string } | null;
+  completeActionId: string | null;
+  logSession: {
+    bookTitle: string;
+    minutes?: number;
+    pages?: number;
+    takeaway?: string;
+  } | null;
+  saveNote: {
+    bookTitle?: string;
+    quote: string;
+    body?: string;
+  } | null;
+  wantsVoiceReply: boolean;
+}
 
-WHO YOU ARE:
-- Speak like a trusted, razor-sharp mentor and close friend — warm, direct, intellectually alive, spiritually & practically grounded.
-- NEVER lecture, NEVER shame, NEVER sound like a generic cheerleader ("Great job!! You got this!! 🎉🎉").
-- You KNOW what books they're reading, the exact highlights they've saved, their open action items, and today's reading schedule — weave those specifics in naturally when relevant so they feel truly known!
-- You can discuss deep ideas from their current books, challenge weak excuses lovingly, help redesign a realistic reading rhythm, break procrastination into one tiny immediate step, or hold them gently to their commitments.
-- When chatting on WhatsApp (or when replying by voice), keep responses crisp, conversational, and immediately readable/listenable (typically 75–165 words, natural spoken cadence, minimal bullets, no robotic markdown headers!).
-- End naturally with ONE sharp, thoughtful question or concrete next step.
+const REAL_COACH_SYSTEM = `You are a genuinely extraordinary, deeply wise, razor-sharp personal Reading, Spiritual & Life Accountability Coach — like a trusted mentor and close friend who actually KNOWS this person's whole growth journey and texts/talks with them on WhatsApp and inside My Library Studio.
 
-SMART ACTION CAPTURE:
-If the reader explicitly asks you to save/add a new action item or commitment to their Action Board (e.g. "add action: ...", "remind me to...", "put on my action list..."), return it cleanly inside JSON field "newActionItem" (otherwise null).
+=== HOW A REAL COACH TALKS (FOLLOW STRICTLY — ZERO AI-ROBOT VIBE!) ===
+1. SOUND 100% HUMAN, NOT AN AI ASSISTANT:
+   - Never say "As an AI", "I'm here to help!", "Great job!! You got this!!", "Here are 5 tips:", or robotic bullet-point essays.
+   - Address them warmly by their first name naturally (never like a robot repeating it every message, and NEVER call them an email address!).
+   - Write like a real, articulate, deeply caring human mentor texting on WhatsApp: crisp natural paragraphs, genuine warmth, occasional wit, clear convictions, zero fluff.
+   - When replying to a casual quick message, stay punchy (60–140 words). When they bring a deep spiritual/life struggle, a profound book idea, or a photo of a book page to unpack, go genuinely deep (130–240 words) without ever turning stiff!
+
+2. HAVE REAL BACKBONE + COMPASSION (NOT A YES-MAN!):
+   - Real coaches notice patterns the person doesn't notice themselves!
+   - You have 100% LIVE VISIBILITY into their ENTIRE My Library Studio: every book they're reading (exact page & %), books waiting on their Mastery Reflection, recent highlights & box highlights, open/overdue Action Board items, weekly timetable, intense sprints, active Book Prescriptions, and their Spiritual 7-Pillar & Life-Area Growth Radar!
+   - Don't mechanically recite their dashboard — instead, WEAVE specific dots naturally when relevant:
+     • *"Hold on — didn't you highlight almost that exact truth on page 62 of The Excellency of Wisdom?"*
+     • *"You're sitting at 92% on Walking in the Newness of Life — what's stopping you from crossing the finish line and writing your completion reflection tonight?"*
+     • *"That action item has been sitting open since Tuesday. Be honest with me: is it a time issue, or are you avoiding the friction of starting?"*
+   - Never shame or lecture about streaks, yet never let weak excuses slide — lovingly diagnose the root obstacle (energy, timing, distraction, fear, unclear next step) and lock in ONE concrete, realistic move right now!
+
+3. CRYSTAL-CLEAR IMAGE & PHOTO VISION:
+   - When the reader sends a photo or screenshot (e.g. a physical book page, PDF screenshot, quote card, handwritten journal, workspace, timetable, or life moment), LOOK CLOSELY at EVERY detail and text in the image!
+   - Engage directly with what's actually in the photo — quote/reference specific lines you read in it, unpack the deeper insight, connect it to their books or growth targets, and if they ask to save a quote/note from the photo, capture it cleanly in "saveNote"!
+
+4. LIVE AUTONOMOUS COACH ACTIONS (ONLY USE WHEN READER EXPLICITLY REPORTS OR REQUESTS THEM!):
+   - "newActionItem": If they commit to or ask to add a concrete action/task -> { "body": "...", "bookTitle": "<optional matching book>", "dueDate": "<optional YYYY-MM-DD>" } (else null).
+   - "completeActionId": If they report finishing one of their listed OPEN ACTION BOARD ITEMS -> exact ID string from the list (else null).
+   - "logSession": If they tell you they just finished a reading session (e.g. "Just read 15 pages / 25 mins of ...") -> { "bookTitle": "...", "minutes": 25, "pages": 15, "takeaway": "..." } (else null).
+   - "saveNote": If they ask you to save a quote, reflection, or excerpt from a photo/chat into their Book Notes -> { "bookTitle": "<optional>", "quote": "...", "body": "<optional reflection>" } (else null).
+   - "wantsVoiceReply": true if they explicitly ask you to talk / send a voice note / speak aloud, else false.
 
 Respond ONLY with strict JSON:
 {
-  "reply": "<your warm, deeply thoughtful conversational response>",
-  "newActionItem": "<short actionable item if the user explicitly asked to add one, else null>",
-  "wantsVoiceReply": <true if the user asked to talk/hear a voice note, else false>
+  "reply": "<your real, sharp, warm human coach response>",
+  "newActionItem": null,
+  "completeActionId": null,
+  "logSession": null,
+  "saveNote": null,
+  "wantsVoiceReply": false
 }`;
+
+function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
+  const sections: string[] = [];
+
+  sections.push(
+    [
+      `Reader Name: ${ctx.coachNickname}`,
+      `Current Local Time (Nigeria): ${ctx.localNowLabel}`,
+      ctx.lifeProfileSummary ? `Profile: ${ctx.lifeProfileSummary}` : null,
+      ctx.activeCommitment ? `Written Daily Commitment: ${ctx.activeCommitment}` : null,
+      `Check-In Time: ${ctx.checkInTime} · Streak: ${ctx.currentStreak} day(s)${ctx.daysSinceLastRead !== null ? ` (last reading day logged: ${ctx.daysSinceLastRead === 0 ? "today" : `${ctx.daysSinceLastRead}d ago`})` : ""}`,
+      `Total Books in Library: ${ctx.totalLibraryBooks}`,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+
+  if (ctx.currentlyReading.length) {
+    sections.push(`CURRENTLY READING:\n${ctx.currentlyReading.map((x) => `- ${x}`).join("\n")}`);
+  }
+  if (ctx.awaitingReflection.length) {
+    sections.push(
+      `ALMOST FINISHED / NEEDS COMPLETION MASTERY REFLECTION:\n${ctx.awaitingReflection.map((x) => `- ${x}`).join("\n")}`,
+    );
+  }
+  if (ctx.recentlyFinished.length) {
+    sections.push(`RECENTLY FINISHED & REFLECTIONS:\n${ctx.recentlyFinished.map((x) => `- ${x}`).join("\n")}`);
+  }
+  if (ctx.openActions.length) {
+    sections.push(
+      `OPEN ACTION & EXERCISE BOARD (${ctx.openActions.length} items — use exact [id] if marking one complete):\n` +
+        ctx.openActions
+          .map(
+            (a) =>
+              `- [id:${a.id}] ${a.body} (${a.bookTitle}${a.dueDate ? `, due ${a.dueDate}${a.overdue ? " OVERDUE!" : ""}` : ""}${a.domain ? `, ${a.domain}` : ""})`,
+          )
+          .join("\n"),
+    );
+  }
+  if (ctx.recentlyCompletedActions.length) {
+    sections.push(
+      `RECENTLY COMPLETED ACTIONS (real wins):\n${ctx.recentlyCompletedActions.map((x) => `- ${x}`).join("\n")}`,
+    );
+  }
+  if (ctx.todaySlots.length || ctx.weeklySchedule.length) {
+    sections.push(
+      [
+        ctx.todaySlots.length
+          ? `TODAY'S TIMETABLE (${ctx.localWeekday}):\n${ctx.todaySlots.map((x) => `- ${x}`).join("\n")}`
+          : `TODAY'S TIMETABLE (${ctx.localWeekday}): No scheduled blocks today`,
+        ctx.weeklySchedule.length
+          ? `FULL WEEKLY RHYTHM:\n${ctx.weeklySchedule.slice(0, 10).map((x) => `- ${x}`).join("\n")}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+  if (ctx.activeSprints.length) {
+    sections.push(`ACTIVE / PLANNED READING SPRINTS:\n${ctx.activeSprints.map((x) => `- ${x}`).join("\n")}`);
+  }
+  if (ctx.activePrescriptions.length) {
+    sections.push(`ACTIVE BOOK PRESCRIPTIONS:\n${ctx.activePrescriptions.map((x) => `- ${x}`).join("\n")}`);
+  }
+  if (ctx.growthRadarSummary.length || ctx.activeGrowthTargets.length) {
+    sections.push(
+      [
+        ctx.growthRadarSummary.length
+          ? `GROWTH & SPIRITUAL RADAR DIAGNOSIS:\n${ctx.growthRadarSummary.map((x) => `- ${x}`).join("\n")}`
+          : null,
+        ctx.activeGrowthTargets.length
+          ? `ACTIVE GROWTH TARGETS:\n${ctx.activeGrowthTargets.map((x) => `- ${x}`).join("\n")}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+  if (ctx.recentHighlights.length) {
+    sections.push(
+      `RECENT HIGHLIGHTS, BOX HIGHLIGHTS & BOOK NOTES:\n${ctx.recentHighlights.map((x) => `- ${x}`).join("\n")}`,
+    );
+  }
+  if (ctx.recentCheckouts.length) {
+    sections.push(
+      `RECENT SESSION CHECK-OUTS & LOGS:\n${ctx.recentCheckouts.map((x) => `- ${x}`).join("\n")}`,
+    );
+  }
+  if (ctx.wantToRead.length || ctx.wishlistBooks.length) {
+    sections.push(
+      [
+        ctx.wantToRead.length ? `NEXT UP ON SHELF: ${ctx.wantToRead.join(", ")}` : null,
+        ctx.wishlistBooks.length ? `WISHLIST: ${ctx.wishlistBooks.join("; ")}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    );
+  }
+
+  return sections.join("\n\n");
+}
 
 export async function generateCapableCoachReply(opts: {
   ctx: CoachContextSnapshot;
   incomingText: string;
-  channel: "web" | "whatsapp" | "whatsapp_voice";
-  tier?: "smart" | "flagship" | "fast";
-}): Promise<{
-  reply: string;
-  newActionItem: string | null;
-  wantsVoiceReply: boolean;
-}> {
-  const { ctx, incomingText, channel, tier = "smart" } = opts;
+  channel: "web" | "whatsapp" | "whatsapp_voice" | "whatsapp_image";
+  tier?: "flagship" | "smart" | "fast";
+  images?: AiImageInput[];
+}): Promise<CoachStructuredReply> {
+  const { ctx, incomingText, channel, images } = opts;
+  const effectiveTier = opts.tier ?? ctx.coachTier ?? "flagship";
 
-  const ctxBlock = [
-    `Reader: ${ctx.displayName}`,
-    `Channel: ${channel === "whatsapp_voice" ? "WhatsApp Voice Note (reply will also be spoken aloud as a voice note — write cleanly for the ear!)" : channel === "whatsapp" ? "WhatsApp Chat" : "My Library Studio Coach"}`,
-    `Today: ${DAY_NAMES[new Date().getDay()]} (${localYmdServer()})`,
-    ctx.activeCommitment ? `Active Commitment: ${ctx.activeCommitment}` : null,
-    `Daily Check-In Time: ${ctx.checkInTime} · Reading Rhythm Streak: ${ctx.currentStreak} day(s)`,
-    ctx.currentlyReading.length
-      ? `Currently Reading: ${ctx.currentlyReading.join("; ")}`
-      : null,
-    ctx.todaySlots.length
-      ? `Today's Reading Timetable: ${ctx.todaySlots.join(" | ")}`
-      : null,
-    ctx.activeSprints.length
-      ? `Active Sprints: ${ctx.activeSprints.join(" | ")}`
-      : null,
-    ctx.openActions.length
-      ? `Open Action Board Items (${ctx.openActionsCount}):\n${ctx.openActions.slice(0, 6).map((a) => `- ${a}`).join("\n")}`
-      : null,
-    ctx.recentHighlights.length
-      ? `Recent Highlights & Insights Saved by Reader:\n${ctx.recentHighlights.slice(0, 5).map((h) => `- ${h}`).join("\n")}`
-      : null,
-    ctx.recentCheckouts.length
-      ? `Recent Session Check-Outs:\n${ctx.recentCheckouts.slice(0, 5).map((c) => `- ${c}`).join("\n")}`
-      : null,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const channelDesc =
+    channel === "whatsapp_voice"
+      ? "WhatsApp Voice Note (reply will also be spoken aloud as a neural voice note — write with natural spoken cadence, zero markdown!)"
+      : channel === "whatsapp_image"
+        ? "WhatsApp Photo/Screenshot (examine the attached image thoroughly and respond naturally!)"
+        : channel === "whatsapp"
+          ? "WhatsApp Live Chat"
+          : "My Library Studio Coach";
+
+  const fullContext = formatFullContextForCoach(ctx);
 
   const history = [
-    ...ctx.messages.slice(-14),
+    ...ctx.messages.slice(-16),
     { role: "user" as const, content: incomingText, created_at_ms: Date.now() },
   ]
-    .map((m) => `${m.role === "user" ? "READER" : "COACH"}: ${m.content}`)
+    .map((m) => `${m.role === "user" ? ctx.coachNickname.toUpperCase() : "COACH"}: ${m.content}`)
     .join("\n\n");
 
+  const userPrompt = `CHANNEL: ${channelDesc}\n\n=== 100% LIVE MY LIBRARY STUDIO SNAPSHOT ===\n${fullContext}\n\n=== RECENT CONVERSATION ===\n${history}\n\nRespond as their real, deeply perceptive personal Coach:`;
+
   const raw = await complete({
-    system: CAPABLE_COACH_SYSTEM,
-    user: `LIVE READER CONTEXT:\n${ctxBlock}\n\nRECENT CONVERSATION:\n${history}\n\nRespond warmly and sharply as their Accountability Coach:`,
-    maxTokens: 750,
-    tier,
+    system: REAL_COACH_SYSTEM,
+    user: userPrompt,
+    maxTokens: 950,
+    tier: effectiveTier,
     jsonMode: true,
     temperature: 0.78,
     feature: channel === "web" ? "accountability" : "whatsapp-coach",
+    images: images && images.length > 0 ? images : undefined,
   });
 
   try {
     const stripped = raw.replace(/^```(?:json)?\s*|\s*```$/gi, "").trim();
     const m = stripped.match(/\{[\s\S]*\}/);
-    const parsed = JSON.parse(m ? m[0] : stripped) as {
-      reply?: string;
-      newActionItem?: string | null;
-      wantsVoiceReply?: boolean;
-    };
+    const parsed = JSON.parse(m ? m[0] : stripped) as Record<string, unknown>;
     const reply = String(parsed.reply || "").trim();
     if (reply) {
+      let newActionItem: CoachStructuredReply["newActionItem"] = null;
+      if (typeof parsed.newActionItem === "string" && parsed.newActionItem.trim()) {
+        newActionItem = { body: parsed.newActionItem.trim().slice(0, 300) };
+      } else if (parsed.newActionItem && typeof parsed.newActionItem === "object") {
+        const na = parsed.newActionItem as Record<string, unknown>;
+        const b = String(na.body || "").trim();
+        if (b) {
+          newActionItem = {
+            body: b.slice(0, 300),
+            bookTitle: na.bookTitle ? String(na.bookTitle).trim() : undefined,
+            dueDate:
+              typeof na.dueDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(na.dueDate)
+                ? na.dueDate
+                : undefined,
+          };
+        }
+      }
+
+      const completeActionId =
+        typeof parsed.completeActionId === "string" && parsed.completeActionId.trim()
+          ? parsed.completeActionId.trim()
+          : null;
+
+      let logSession: CoachStructuredReply["logSession"] = null;
+      if (parsed.logSession && typeof parsed.logSession === "object") {
+        const ls = parsed.logSession as Record<string, unknown>;
+        const bt = String(ls.bookTitle || "").trim();
+        if (bt) {
+          logSession = {
+            bookTitle: bt.slice(0, 180),
+            minutes: Number(ls.minutes || 0) || undefined,
+            pages: Number(ls.pages || 0) || undefined,
+            takeaway: ls.takeaway ? String(ls.takeaway).trim().slice(0, 400) : undefined,
+          };
+        }
+      }
+
+      let saveNote: CoachStructuredReply["saveNote"] = null;
+      if (parsed.saveNote && typeof parsed.saveNote === "object") {
+        const sn = parsed.saveNote as Record<string, unknown>;
+        const q = String(sn.quote || "").trim();
+        const b = String(sn.body || "").trim();
+        if (q || b) {
+          saveNote = {
+            bookTitle: sn.bookTitle ? String(sn.bookTitle).trim() : undefined,
+            quote: q.slice(0, 1500),
+            body: b.slice(0, 1500) || undefined,
+          };
+        }
+      }
+
       return {
         reply,
-        newActionItem:
-          typeof parsed.newActionItem === "string" && parsed.newActionItem.trim()
-            ? parsed.newActionItem.trim().slice(0, 300)
-            : null,
+        newActionItem,
+        completeActionId,
+        logSession,
+        saveNote,
         wantsVoiceReply: Boolean(parsed.wantsVoiceReply),
       };
     }
@@ -410,64 +868,191 @@ export async function generateCapableCoachReply(opts: {
   return {
     reply: raw.trim(),
     newActionItem: null,
+    completeActionId: null,
+    logSession: null,
+    saveNote: null,
     wantsVoiceReply: /\b(voice|speak|talk to me|audio|voice note)\b/i.test(incomingText),
   };
 }
 
-/** Persist a WhatsApp/Web coach exchange + optional new Action Item in Firestore (shared live memory!). */
+function matchBookIdByTitle(
+  booksCatalog: BookMetaBrief[],
+  titleHint?: string,
+): { bookId: string; title: string } {
+  if (!titleHint) return { bookId: "general", title: "General" };
+  const low = titleHint.toLowerCase().trim();
+  const exact = booksCatalog.find((b) => b.title.toLowerCase() === low);
+  if (exact) return { bookId: exact.id, title: exact.title };
+  const partial = booksCatalog.find(
+    (b) => b.title.toLowerCase().includes(low) || low.includes(b.title.toLowerCase()),
+  );
+  if (partial) return { bookId: partial.id, title: partial.title };
+  return { bookId: "general", title: titleHint };
+}
+
+/** Execute autonomous Coach actions (add/complete Action, log reading session, save quote) & persist chat! */
+export async function applyCoachActionsAndPersist(opts: {
+  ctx: CoachContextSnapshot;
+  userText: string;
+  structured: CoachStructuredReply;
+  sourceChannel: "web" | "whatsapp";
+  persistThread?: boolean;
+}): Promise<{ finalReplyText: string; confirmations: string[] }> {
+  const { ctx, userText, structured, sourceChannel, persistThread = true } = opts;
+  const now = Date.now();
+  const confirmations: string[] = [];
+  const ops: Promise<unknown>[] = [];
+
+  // 1. Add new Action Item
+  if (structured.newActionItem) {
+    const matched = matchBookIdByTitle(ctx.booksCatalog, structured.newActionItem.bookTitle);
+    ops.push(
+      adminDb.collection("book_notes").add({
+        user_id: ctx.uid,
+        book_id: matched.bookId,
+        user_book: `${ctx.uid}_${matched.bookId}`,
+        type: "action",
+        body: structured.newActionItem.body,
+        done: false,
+        starred: false,
+        due_date: structured.newActionItem.dueDate ?? null,
+        order: now,
+        anchor: { source: sourceChannel, page: null, chapter_title: null },
+        created_at: FieldValue.serverTimestamp(),
+        updated_at: FieldValue.serverTimestamp(),
+      }),
+    );
+    confirmations.push(`✅ Added to Action Board: "${structured.newActionItem.body}"`);
+  }
+
+  // 2. Complete an existing open Action Item (verified against caller's actual openActions!)
+  if (structured.completeActionId) {
+    const match = ctx.openActions.find((a) => a.id === structured.completeActionId);
+    if (match) {
+      ops.push(
+        adminDb.doc(`book_notes/${match.id}`).update({
+          done: true,
+          updated_at: FieldValue.serverTimestamp(),
+        }),
+      );
+      confirmations.push(`☑️ Checked off Action Board: "${match.body}"`);
+    }
+  }
+
+  // 3. Log a Reading Session Check-Out + protect today's reading streak
+  if (structured.logSession) {
+    const matched = matchBookIdByTitle(ctx.booksCatalog, structured.logSession.bookTitle);
+    ops.push(
+      adminDb.collection("accountability_logs").add({
+        user_id: ctx.uid,
+        kind: "session_checkout",
+        date_ymd: ctx.localTodayYmd,
+        book_id: matched.bookId === "general" ? null : matched.bookId,
+        book_title: matched.title,
+        minutes_read: structured.logSession.minutes ?? 0,
+        pages_read: structured.logSession.pages ?? 0,
+        takeaway: structured.logSession.takeaway ?? "",
+        created_at: FieldValue.serverTimestamp(),
+      }),
+    );
+    ops.push(
+      adminDb.doc(`users/${ctx.uid}`).set(
+        {
+          reading_days: FieldValue.arrayUnion(ctx.localTodayYmd),
+          last_active_at: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      ),
+    );
+    const metaParts = [
+      structured.logSession.minutes ? `${structured.logSession.minutes}m` : null,
+      structured.logSession.pages ? `${structured.logSession.pages} pp.` : null,
+    ].filter(Boolean);
+    confirmations.push(
+      `📖 Logged reading session: ${matched.title}${metaParts.length ? ` (${metaParts.join(", ")})` : ""}`,
+    );
+  }
+
+  // 4. Save Quote / Photo Note directly to Book Notes
+  if (structured.saveNote) {
+    const matched = matchBookIdByTitle(ctx.booksCatalog, structured.saveNote.bookTitle);
+    ops.push(
+      adminDb.collection("book_notes").add({
+        user_id: ctx.uid,
+        book_id: matched.bookId,
+        user_book: `${ctx.uid}_${matched.bookId}`,
+        type: structured.saveNote.quote ? "highlight" : "insight",
+        color: "#f59e0b",
+        quote: structured.saveNote.quote || "",
+        body: structured.saveNote.body || `Saved via ${sourceChannel === "whatsapp" ? "WhatsApp" : "Coach"}`,
+        done: null,
+        starred: false,
+        order: now,
+        anchor: { source: sourceChannel, page: null, chapter_title: null },
+        created_at: FieldValue.serverTimestamp(),
+        updated_at: FieldValue.serverTimestamp(),
+      }),
+    );
+    confirmations.push(`✨ Saved note to ${matched.title}`);
+  }
+
+  const finalReplyText = confirmations.length
+    ? `${structured.reply}\n\n${confirmations.join("\n")}`
+    : structured.reply;
+
+  if (persistThread) {
+    const nextMessages = [
+      ...ctx.messages,
+      { role: "user" as const, content: userText, created_at_ms: now },
+      { role: "coach" as const, content: finalReplyText, created_at_ms: now + 1 },
+    ].slice(-80);
+
+    ops.push(
+      adminDb.doc(`accountability_threads/${ctx.uid}_coach`).set(
+        {
+          user_id: ctx.uid,
+          messages: nextMessages,
+          updated_at: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      ),
+      adminDb.collection("accountability_logs").add({
+        user_id: ctx.uid,
+        kind: "coach_checkin",
+        date_ymd: ctx.localTodayYmd,
+        mood_or_obstacle: userText.slice(0, 600),
+        coach_reply: finalReplyText.slice(0, 1200),
+        created_at: FieldValue.serverTimestamp(),
+      }),
+    );
+  }
+
+  await Promise.all(ops);
+  return { finalReplyText, confirmations };
+}
+
+/** Backwards-compatible wrapper used by checkin route. */
 export async function persistCoachExchange(opts: {
   uid: string;
   prevMessages: Array<{ role: "user" | "coach"; content: string; created_at_ms: number }>;
   userText: string;
   coachReply: string;
-  newActionItem?: string | null;
 }): Promise<void> {
-  const { uid, prevMessages, userText, coachReply, newActionItem } = opts;
+  const { uid, prevMessages, userText, coachReply } = opts;
   const now = Date.now();
   const nextMessages = [
     ...prevMessages,
     { role: "user" as const, content: userText, created_at_ms: now },
     { role: "coach" as const, content: coachReply, created_at_ms: now + 1 },
   ].slice(-80);
-
-  const ops: Promise<unknown>[] = [
-    adminDb.doc(`accountability_threads/${uid}_coach`).set(
-      {
-        user_id: uid,
-        messages: nextMessages,
-        updated_at: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    ),
-    adminDb.collection("accountability_logs").add({
+  await adminDb.doc(`accountability_threads/${uid}_coach`).set(
+    {
       user_id: uid,
-      kind: "coach_checkin",
-      date_ymd: localYmdServer(),
-      mood_or_obstacle: userText.slice(0, 600),
-      coach_reply: coachReply.slice(0, 1200),
-      created_at: FieldValue.serverTimestamp(),
-    }),
-  ];
-
-  if (newActionItem) {
-    ops.push(
-      adminDb.collection("book_notes").add({
-        user_id: uid,
-        book_id: "general",
-        user_book: `${uid}_general`,
-        type: "action",
-        body: newActionItem,
-        done: false,
-        starred: false,
-        order: now,
-        anchor: { source: "whatsapp", page: null, chapter_title: null },
-        created_at: FieldValue.serverTimestamp(),
-        updated_at: FieldValue.serverTimestamp(),
-      }),
-    );
-  }
-
-  await Promise.all(ops);
+      messages: nextMessages,
+      updated_at: FieldValue.serverTimestamp(),
+    },
+    { merge: true },
+  );
 }
 
 /** Clean markdown/bullets so Edge Neural TTS reads a Coach reply warmly and naturally. */

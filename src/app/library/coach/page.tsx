@@ -14,6 +14,7 @@ import {
   EyeOff,
   Flame,
   HeartHandshake,
+  ImagePlus,
   MessageCircle,
   Mic,
   MicOff,
@@ -30,6 +31,7 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
@@ -197,9 +199,17 @@ function CoachHubWorkspace() {
   } | null>(null);
   const [waStatusErr, setWaStatusErr] = useState<string | null>(null);
   const [waPhoneDraft, setWaPhoneDraft] = useState("");
+  const [waNicknameDraft, setWaNicknameDraft] = useState("");
+  const [waTierDraft, setWaTierDraft] = useState<"flagship" | "smart">("flagship");
   const [waVoiceDraft, setWaVoiceDraft] = useState("Andrew");
   const [waVoiceModeDraft, setWaVoiceModeDraft] = useState<"on_voice" | "always" | "text_only">("on_voice");
   const [waTestMsg, setWaTestMsg] = useState<string | null>(null);
+
+  // Web Coach photo/screenshot attachment (click or Ctrl+V paste!)
+  const [pendingImages, setPendingImages] = useState<
+    Array<{ mimeType: string; base64: string; previewUrl: string }>
+  >([]);
+  const coachImgInputRef = useRef<HTMLInputElement | null>(null);
 
   // Recall rotation, hidden items, and editable Turn-Into-Action modal
   const [recallShuffleSeed, setRecallShuffleSeed] = useState<number>(() => {
@@ -416,6 +426,8 @@ function CoachHubWorkspace() {
         lastWebhook: data.lastWebhook ?? null,
       });
       setWaPhoneDraft(String(data.savedPhone || localSaved || ""));
+      setWaNicknameDraft(String(data.coachNickname || ""));
+      setWaTierDraft(data.coachTier === "smart" ? "smart" : "flagship");
       setWaVoiceDraft(String(data.coachVoice || "Andrew"));
       setWaVoiceModeDraft(
         data.whatsappVoiceMode === "always" || data.whatsappVoiceMode === "text_only"
@@ -446,6 +458,8 @@ function CoachHubWorkspace() {
         },
         body: JSON.stringify({
           whatsappPhone: waPhoneDraft.trim(),
+          coachNickname: waNicknameDraft.trim(),
+          coachTier: waTierDraft,
           coachVoice: waVoiceDraft,
           whatsappVoiceMode: waVoiceModeDraft,
         }),
@@ -577,19 +591,47 @@ function CoachHubWorkspace() {
     flash("Saved your reading commitment & daily check-in time.");
   }
 
+  function attachCoachImageFiles(files: FileList | File[]) {
+    const arr = Array.from(files).filter((f) => f.type.startsWith("image/")).slice(0, 2);
+    for (const f of arr) {
+      if (f.size > 6 * 1024 * 1024) {
+        flash("Image must be under 6 MB");
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const b64 = dataUrl.replace(/^data:[^;]+;base64,/, "");
+        if (b64) {
+          setPendingImages((prev) =>
+            [...prev, { mimeType: f.type || "image/jpeg", base64: b64, previewUrl: dataUrl }].slice(0, 3),
+          );
+        }
+      };
+      reader.readAsDataURL(f);
+    }
+  }
+
   async function handleSendCoach(textOverride?: string) {
     if (!firebaseUser || sending) return;
     const text = (textOverride ?? input).trim();
-    if (!text) return;
+    const attached = pendingImages;
+    if (!text && attached.length === 0) return;
+
+    const displayUserText =
+      attached.length > 0
+        ? `🖼️ [${attached.length} photo${attached.length > 1 ? "s" : ""}] ${text || "Look at this image"}`
+        : text;
 
     setCoachError(null);
-    setLastCoachPrompt(text);
+    setLastCoachPrompt(text || "Look at this image");
     setSending(true);
     setInput("");
+    setPendingImages([]);
 
     const nextMessages: CoachMessage[] = [
       ...messages,
-      { role: "user", content: text, created_at_ms: Date.now() },
+      { role: "user", content: displayUserText, created_at_ms: Date.now() },
     ];
 
     try {
@@ -637,6 +679,7 @@ function CoachHubWorkspace() {
         },
         body: JSON.stringify({
           voiceMode: voiceRepliesOn,
+          images: attached.map((img) => ({ mimeType: img.mimeType, base64: img.base64 })),
           messages: nextMessages.map((m) => ({
             role: m.role,
             content: m.content,
@@ -667,10 +710,12 @@ function CoachHubWorkspace() {
 
       await saveCoachThread(firebaseUser.uid, { messages: finalMessages });
       await logCoachCheckIn(firebaseUser.uid, {
-        mood_or_obstacle: text.slice(0, 600),
+        mood_or_obstacle: displayUserText.slice(0, 600),
         coach_reply: replyText.slice(0, 1200),
       });
-      if (data.newActionItem) {
+      if (Array.isArray(data.confirmations) && data.confirmations.length > 0) {
+        flash(String(data.confirmations[0]));
+      } else if (data.newActionItem) {
         flash(`✅ Added action to your Action Board: "${data.newActionItem}"`);
       }
       if (voiceRepliesOn && replyText) {
@@ -1053,21 +1098,79 @@ function CoachHubWorkspace() {
             className="sticky bottom-20 z-20 mx-auto max-w-3xl lg:bottom-5"
           >
             <div className="rounded-3xl border ml-hairline bg-surface/95 px-4 py-2.5 shadow-paper-lg backdrop-blur-md focus-within:border-oxblood-600/45">
+              <input
+                ref={coachImgInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files?.length) attachCoachImageFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+              {pendingImages.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-2">
+                  {pendingImages.map((img, idx) => (
+                    <div
+                      key={idx}
+                      className="relative h-16 w-16 overflow-hidden rounded-xl border ml-hairline"
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img
+                        src={img.previewUrl}
+                        alt="Attached preview"
+                        className="h-full w-full object-cover"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingImages((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="absolute right-0.5 top-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/75 text-white hover:bg-black"
+                        aria-label="Remove image"
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               <textarea
                 rows={2}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
+                onPaste={(e) => {
+                  const items = Array.from(e.clipboardData?.items ?? []);
+                  const imgFiles = items
+                    .filter((it) => it.type.startsWith("image/"))
+                    .map((it) => it.getAsFile())
+                    .filter((f): f is File => Boolean(f));
+                  if (imgFiles.length > 0) {
+                    attachCoachImageFiles(imgFiles);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     void handleSendCoach();
                   }
                 }}
-                placeholder="Check in with your coach — a win, a lesson, or where you got stuck…"
+                placeholder="Check in, paste/attach a photo or book page, or talk with your coach…"
                 className="w-full resize-none bg-transparent py-1 text-[0.9375rem] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:outline-none"
               />
               <div className="mt-1 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => coachImgInputRef.current?.click()}
+                    disabled={sending}
+                    title="Attach photo or screenshot (or Ctrl+V paste)"
+                    className="inline-flex items-center gap-1 rounded-full border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                  >
+                    <ImagePlus size={12} />
+                    Photo
+                  </button>
                   <button
                     type="button"
                     onClick={toggleCoachMic}
@@ -1109,12 +1212,12 @@ function CoachHubWorkspace() {
                     {voiceRepliesOn ? "Voice ON" : "Voice Off"}
                   </button>
                   <span className="hidden text-[11px] text-ink-400 sm:inline">
-                    · GPT-6.1 Terra · Reads your books &amp; highlights
+                    · Full Library + Growth Radar + Vision
                   </span>
                 </div>
                 <button
                   type="submit"
-                  disabled={sending || !input.trim()}
+                  disabled={sending || (!input.trim() && pendingImages.length === 0)}
                   aria-label="Send check-in"
                   className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white shadow-sm transition-colors hover:bg-oxblood-700 disabled:opacity-35"
                 >
@@ -1841,17 +1944,47 @@ function CoachHubWorkspace() {
           </div>
 
           <form onSubmit={handleSaveWhatsAppPrefs} className="space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-ink-800">
+                  Your WhatsApp Number
+                </label>
+                <input
+                  type="tel"
+                  value={waPhoneDraft}
+                  onChange={(e) => setWaPhoneDraft(e.target.value)}
+                  placeholder="e.g. +2348031234567"
+                  className="ml-input mt-1"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-ink-800">
+                  How Coach Calls You
+                </label>
+                <input
+                  type="text"
+                  value={waNicknameDraft}
+                  onChange={(e) => setWaNicknameDraft(e.target.value)}
+                  placeholder="e.g. Damilare"
+                  className="ml-input mt-1"
+                />
+              </div>
+            </div>
+
             <div>
               <label className="block text-xs font-semibold text-ink-800">
-                Your WhatsApp Number (with country code)
+                Coach AI Brain (Sees Photos + 100% of Your Library)
               </label>
-              <input
-                type="tel"
-                value={waPhoneDraft}
-                onChange={(e) => setWaPhoneDraft(e.target.value)}
-                placeholder="e.g. +2348031234567"
+              <select
+                value={waTierDraft}
+                onChange={(e) =>
+                  setWaTierDraft(e.target.value === "smart" ? "smart" : "flagship")
+                }
                 className="ml-input mt-1"
-              />
+              >
+                <option value="flagship">💎 Claude Sonnet 5.6 (Smartest Real-Coach EQ + Vision)</option>
+                <option value="smart">🧭 GPT-6.1 Terra (Smart, Fast &amp; 2× Lower Cost + Vision)</option>
+              </select>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

@@ -18,6 +18,11 @@ export type AiProvider = "openrouter" | "anthropic" | "openai";
  */
 export type ModelTier = "flagship" | "synthesis" | "smart" | "fast" | "ultra";
 
+export interface AiImageInput {
+  mimeType: string;
+  base64: string;
+}
+
 export interface AiSettings {
   provider: AiProvider;
   openrouterFlagshipModel: string;
@@ -359,15 +364,26 @@ async function callOpenRouter(
   maxTokens: number,
   jsonMode = true,
   temperature?: number,
+  images?: AiImageInput[],
 ): Promise<string> {
   const headers = {
     Authorization: `Bearer ${keyFor("openrouter")}`,
     "HTTP-Referer": "https://my-library-gold.vercel.app",
     "X-Title": "My Library Studio",
   };
+  const userContent =
+    images && images.length > 0
+      ? [
+          { type: "text", text: user },
+          ...images.map((img) => ({
+            type: "image_url",
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          })),
+        ]
+      : user;
   const messages = [
     { role: "system", content: system },
-    { role: "user", content: user },
+    { role: "user", content: userContent },
   ];
 
   const low = model.toLowerCase();
@@ -442,7 +458,22 @@ async function callAnthropic(
   user: string,
   maxTokens: number,
   temperature?: number,
+  images?: AiImageInput[],
 ): Promise<string> {
+  const userContent =
+    images && images.length > 0
+      ? [
+          ...images.map((img) => ({
+            type: "image",
+            source: {
+              type: "base64",
+              media_type: img.mimeType,
+              data: img.base64,
+            },
+          })),
+          { type: "text", text: user },
+        ]
+      : user;
   const res = await postWithRetry(
     ANTHROPIC_URL,
     {
@@ -454,7 +485,7 @@ async function callAnthropic(
       max_tokens: maxTokens,
       ...(typeof temperature === "number" ? { temperature } : {}),
       system,
-      messages: [{ role: "user", content: user }],
+      messages: [{ role: "user", content: userContent }],
     },
     "anthropic",
   );
@@ -485,6 +516,7 @@ async function callOpenAi(
   maxTokens: number,
   jsonMode = true,
   temperature?: number,
+  images?: AiImageInput[],
 ): Promise<string> {
   const key = keyFor("openai");
   if (key.startsWith("sk-or-")) {
@@ -495,13 +527,24 @@ async function callOpenAi(
       maxTokens,
       jsonMode,
       temperature,
+      images,
     );
   }
 
   const headers = { Authorization: `Bearer ${key}` };
+  const userContent =
+    images && images.length > 0
+      ? [
+          { type: "text", text: user },
+          ...images.map((img) => ({
+            type: "image_url",
+            image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+          })),
+        ]
+      : user;
   const messages = [
     { role: "system", content: system },
-    { role: "user", content: user },
+    { role: "user", content: userContent },
   ];
 
   let body: Record<string, unknown> = {
@@ -605,6 +648,7 @@ async function runOnProvider(
     jsonMode?: boolean;
     temperature?: number;
     feature?: string;
+    images?: AiImageInput[];
   },
 ): Promise<string> {
   const jsonMode = opts.jsonMode ?? true;
@@ -620,6 +664,7 @@ async function runOnProvider(
           opts.maxTokens,
           jsonMode,
           opts.temperature,
+          opts.images,
         );
         recordAiCall(
           provider,
@@ -649,6 +694,7 @@ async function runOnProvider(
       opts.maxTokens,
       jsonMode,
       opts.temperature,
+      opts.images,
     );
     recordAiCall(
       provider,
@@ -668,6 +714,7 @@ async function runOnProvider(
     opts.user,
     opts.maxTokens,
     opts.temperature,
+    opts.images,
   );
   recordAiCall(
     provider,
@@ -693,6 +740,7 @@ export async function complete(opts: {
   jsonMode?: boolean;
   temperature?: number;
   feature?: string;
+  images?: AiImageInput[];
 }): Promise<string> {
   const settings = opts.settings ?? (await getAiSettings());
   const configured = configuredProviders();
