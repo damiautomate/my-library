@@ -183,7 +183,16 @@ function CoachHubWorkspace() {
       ok: boolean;
       displayPhone?: string;
       verifiedName?: string;
+      status?: string;
+      accountMode?: string;
       error?: string;
+    } | null;
+    lastWebhook?: {
+      lastEventAtIso?: string;
+      lastEventKind?: string;
+      lastSendOk?: boolean;
+      lastSendError?: string | null;
+      lastAiError?: string | null;
     } | null;
   } | null>(null);
   const [waStatusErr, setWaStatusErr] = useState<string | null>(null);
@@ -404,6 +413,7 @@ function CoachHubWorkspace() {
           data.webhookUrl || "https://my-library-gold.vercel.app/api/whatsapp/webhook",
         ),
         metaProbe: data.metaProbe ?? null,
+        lastWebhook: data.lastWebhook ?? null,
       });
       setWaPhoneDraft(String(data.savedPhone || localSaved || ""));
       setWaVoiceDraft(String(data.coachVoice || "Andrew"));
@@ -1805,10 +1815,27 @@ function CoachHubWorkspace() {
               </button>
             </div>
             {waStatus && !waLoading && (
-              <div className="flex flex-wrap gap-2 text-[10.5px] opacity-85">
-                <span>{waStatus.hasAccessToken ? "✅" : "❌"} Access Token</span>
-                <span>{waStatus.hasPhoneNumberId ? "✅" : "❌"} Phone ID</span>
-                <span>{waStatus.hasVerifyToken ? "✅" : "❌"} Verify Token</span>
+              <div className="space-y-1 text-[10.5px] opacity-90">
+                <div className="flex flex-wrap gap-2">
+                  <span>{waStatus.hasAccessToken ? "✅" : "❌"} Access Token</span>
+                  <span>{waStatus.hasPhoneNumberId ? "✅" : "❌"} Phone ID</span>
+                  <span>{waStatus.hasVerifyToken ? "✅" : "❌"} Verify Token</span>
+                  {waStatus.metaProbe?.status && (
+                    <span>· Meta: <strong>{waStatus.metaProbe.status}</strong></span>
+                  )}
+                </div>
+                {waStatus.lastWebhook?.lastEventKind && (
+                  <div className="truncate opacity-80">
+                    Last webhook: <strong>{waStatus.lastWebhook.lastEventKind}</strong>
+                    {waStatus.lastWebhook.lastSendError
+                      ? ` · Send error: ${waStatus.lastWebhook.lastSendError}`
+                      : waStatus.lastWebhook.lastAiError
+                        ? ` · AI error: ${waStatus.lastWebhook.lastAiError}`
+                        : waStatus.lastWebhook.lastSendOk === true
+                          ? " · Replied ✅"
+                          : ""}
+                  </div>
+                )}
               </div>
             )}
           </div>

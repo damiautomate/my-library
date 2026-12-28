@@ -7,6 +7,7 @@ import {
   getWhatsAppConfig,
   isWhatsAppConfigured,
   probeWhatsAppNumber,
+  registerWhatsAppNumber,
 } from "@/lib/whatsapp";
 import type { WhatsAppVoiceMode } from "@/lib/ai/coach-brain";
 
@@ -35,15 +36,20 @@ export async function GET(req: NextRequest) {
   let savedPhone = "";
   let coachVoice = "Andrew";
   let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
+  let lastWebhook: Record<string, unknown> | null = null;
 
   try {
-    const [userSnap, threadSnap] = await Promise.all([
+    const [userSnap, threadSnap, debugSnap] = await Promise.all([
       adminDb.doc(`users/${uid}`).get(),
       adminDb.doc(`accountability_threads/${uid}_coach`).get(),
+      adminDb.doc("settings/whatsapp_debug").get(),
     ]);
     const u = (userSnap.data() ?? {}) as Record<string, unknown>;
     const lp = (u.life_profile ?? {}) as Record<string, unknown>;
     const th = (threadSnap.data() ?? {}) as Record<string, unknown>;
+    if (debugSnap.exists) {
+      lastWebhook = (debugSnap.data() ?? null) as Record<string, unknown> | null;
+    }
     savedPhone = String(lp.whatsapp_phone || "");
     coachVoice = String(th.coach_voice || lp.preferred_voice || "Andrew");
     if (
@@ -72,6 +78,7 @@ export async function GET(req: NextRequest) {
       hasVerifyToken: Boolean(cfg.verifyToken),
       hasAppSecret: Boolean(cfg.appSecret),
       metaProbe: probe,
+      lastWebhook,
       webhookUrl: `${origin}/api/whatsapp/webhook`,
       savedPhone,
       coachVoice,
@@ -87,6 +94,8 @@ export async function POST(req: NextRequest) {
   const uid = uidOrErr;
 
   let body: {
+    action?: string;
+    pin?: string;
     whatsappPhone?: string;
     coachVoice?: string;
     whatsappVoiceMode?: string;
@@ -95,6 +104,11 @@ export async function POST(req: NextRequest) {
     body = (await req.json()) as typeof body;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  if (body.action === "register_phone") {
+    const reg = await registerWhatsAppNumber(body.pin || "123456");
+    return NextResponse.json(reg, { status: reg.ok ? 200 : 502 });
   }
 
   const phone = String(body.whatsappPhone ?? "").trim().slice(0, 32);

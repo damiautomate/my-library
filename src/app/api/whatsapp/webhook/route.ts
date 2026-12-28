@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { adminDb } from "@/lib/firebase/admin";
 import {
   cleanCoachForSpeech,
   findUserByWhatsAppPhone,
@@ -32,6 +33,18 @@ function markSeen(id: string): boolean {
   if (SEEN_MSG_IDS.has(id)) return false;
   SEEN_MSG_IDS.set(id, now);
   return true;
+}
+
+async function recordWebhookDebug(patch: Record<string, unknown>): Promise<void> {
+  try {
+    await adminDb.doc("settings/whatsapp_debug").set(
+      {
+        ...patch,
+        updatedAtIso: new Date().toISOString(),
+      },
+      { merge: true },
+    );
+  } catch {}
 }
 
 /** Meta WhatsApp Cloud API Webhook Verification (GET). */
@@ -100,6 +113,15 @@ export async function POST(req: NextRequest) {
 
   // Acknowledge status updates (read/delivered receipts) immediately with 200 OK
   if (messages.length === 0) {
+    const firstField = payload.entry?.[0]?.changes?.[0] as
+      | { field?: string; value?: { statuses?: Array<{ status?: string; errors?: unknown[] }> } }
+      | undefined;
+    const st = firstField?.value?.statuses?.[0];
+    await recordWebhookDebug({
+      lastEventAtIso: new Date().toISOString(),
+      lastEventKind: st ? `status:${st.status || "unknown"}` : `field:${firstField?.field || "empty"}`,
+      ...(st?.errors ? { lastStatusError: JSON.stringify(st.errors).slice(0, 300) } : {}),
+    });
     return NextResponse.json({ ok: true, ignored: true });
   }
 
@@ -116,6 +138,12 @@ export async function POST(req: NextRequest) {
       fromLast4: sender.slice(-4),
       type: msg.type,
       uidFound: Boolean(uid),
+    });
+    await recordWebhookDebug({
+      lastEventAtIso: new Date().toISOString(),
+      lastEventKind: `message:${msg.type || "unknown"}`,
+      lastFromLast4: sender.slice(-4),
+      lastUidFound: Boolean(uid),
     });
     if (!uid) {
       await sendWhatsAppText(
@@ -186,6 +214,8 @@ export async function POST(req: NextRequest) {
         (ctx.whatsappVoiceMode === "always" || isVoiceInput || wantsVoiceReply);
 
       // Send voice note reply + crisp text copy (so user can both listen AND scan!)
+      let voiceOk: boolean | null = null;
+      let voiceError: string | null = null;
       if (shouldSendVoice) {
         try {
           const spoken = cleanCoachForSpeech(reply);
@@ -194,16 +224,35 @@ export async function POST(req: NextRequest) {
             voice: ctx.coachVoice || "Andrew",
             speed: 1.0,
           });
-          await sendWhatsAppAudio(sender, synth.mp3, "coach-reply.mp3");
+          const aRes = await sendWhatsAppAudio(sender, synth.mp3, "coach-reply.mp3");
+          voiceOk = aRes.ok;
+          voiceError = aRes.error ?? null;
+          if (!aRes.ok) {
+            console.error("[whatsapp/webhook] sendWhatsAppAudio failed:", aRes.error);
+          }
         } catch (ttsErr) {
+          voiceOk = false;
+          voiceError = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
           console.warn(
             "[whatsapp/webhook] voice note synth/send failed, sending text:",
-            ttsErr instanceof Error ? ttsErr.message : ttsErr,
+            voiceError,
           );
         }
       }
 
-      await sendWhatsAppText(sender, finalText);
+      const sendRes = await sendWhatsAppText(sender, finalText);
+      if (!sendRes.ok) {
+        console.error("[whatsapp/webhook] sendWhatsAppText failed:", sendRes.error);
+      }
+      await recordWebhookDebug({
+        lastReplyAtIso: new Date().toISOString(),
+        lastIncomingPreview: incomingText.slice(0, 80),
+        lastSendOk: sendRes.ok,
+        lastSendError: sendRes.error ?? null,
+        lastVoiceOk: voiceOk,
+        lastVoiceError: voiceError,
+        lastAiError: null,
+      });
 
       // Sync live into Firestore so /library/coach Web shows the exact same conversation!
       await persistCoachExchange({
@@ -214,14 +263,18 @@ export async function POST(req: NextRequest) {
         newActionItem,
       });
     } catch (err) {
-      console.error(
-        "[whatsapp/webhook] failed:",
-        err instanceof Error ? err.message : err,
-      );
-      await sendWhatsAppText(
+      const errMsg = err instanceof Error ? err.message : String(err);
+      console.error("[whatsapp/webhook] failed:", errMsg);
+      const fbRes = await sendWhatsAppText(
         sender,
         "I hit a brief studio hiccup reaching my AI brain — give me a second and try sending that again!",
       );
+      await recordWebhookDebug({
+        lastReplyAtIso: new Date().toISOString(),
+        lastAiError: errMsg.slice(0, 300),
+        lastSendOk: fbRes.ok,
+        lastSendError: fbRes.error ?? null,
+      });
     }
   }
 

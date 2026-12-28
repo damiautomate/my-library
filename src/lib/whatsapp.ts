@@ -3,11 +3,15 @@ import * as crypto from "node:crypto";
 
 const GRAPH_VERSION = "v22.0";
 
-/** Verify live Meta Graph API connectivity using configured token & phone number ID (never returns secrets). */
+/** Verify live Meta Graph API connectivity & phone registration state (never returns secrets). */
 export async function probeWhatsAppNumber(): Promise<{
   ok: boolean;
   displayPhone?: string;
   verifiedName?: string;
+  status?: string;
+  accountMode?: string;
+  codeVerification?: string;
+  webhookConfig?: Record<string, unknown> | null;
   error?: string;
 }> {
   const { accessToken, phoneNumberId } = getWhatsAppConfig();
@@ -15,8 +19,10 @@ export async function probeWhatsAppNumber(): Promise<{
     return { ok: false, error: "Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID" };
   }
   try {
+    const fields =
+      "display_phone_number,verified_name,status,account_mode,code_verification_status,webhook_configuration";
     const res = await fetch(
-      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}?fields=display_phone_number,verified_name`,
+      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}?fields=${fields}`,
       {
         headers: { Authorization: `Bearer ${accessToken}` },
         cache: "no-store",
@@ -25,7 +31,11 @@ export async function probeWhatsAppNumber(): Promise<{
     const data = (await res.json().catch(() => ({}))) as {
       display_phone_number?: string;
       verified_name?: string;
-      error?: { message?: string };
+      status?: string;
+      account_mode?: string;
+      code_verification_status?: string;
+      webhook_configuration?: Record<string, unknown>;
+      error?: { message?: string; code?: number };
     };
     if (!res.ok) {
       return {
@@ -37,6 +47,10 @@ export async function probeWhatsAppNumber(): Promise<{
       ok: true,
       displayPhone: data.display_phone_number,
       verifiedName: data.verified_name,
+      status: data.status,
+      accountMode: data.account_mode,
+      codeVerification: data.code_verification_status,
+      webhookConfig: data.webhook_configuration ?? null,
     };
   } catch (err) {
     return {
@@ -44,6 +58,39 @@ export async function probeWhatsAppNumber(): Promise<{
       error: err instanceof Error ? err.message : "Could not reach Meta Graph API",
     };
   }
+}
+
+/** Register a verified WhatsApp Cloud API phone number into CONNECTED state (requires 6-digit PIN). */
+export async function registerWhatsAppNumber(
+  pin = "123456",
+): Promise<{ ok: boolean; error?: string }> {
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
+  if (!accessToken || !phoneNumberId) {
+    return { ok: false, error: "Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID" };
+  }
+  const cleanPin = String(pin).replace(/[^\d]/g, "").slice(0, 6) || "123456";
+  const res = await fetch(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}/register`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        pin: cleanPin,
+      }),
+    },
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    success?: boolean;
+    error?: { message?: string };
+  };
+  if (!res.ok || !data.success) {
+    return { ok: false, error: data.error?.message || `Register HTTP ${res.status}` };
+  }
+  return { ok: true };
 }
 
 export interface WhatsAppEnvConfig {
