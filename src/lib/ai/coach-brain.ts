@@ -3,6 +3,15 @@ import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { complete, type AiImageInput } from "@/lib/ai/provider";
 import { normalizePhoneDigits } from "@/lib/whatsapp";
+import {
+  ROOMS,
+  ROOM_KEYS,
+  roomLabel,
+  spiritualPillarLabel,
+  spiritualSubcategoryLabel,
+  stageLabel,
+  type Room,
+} from "@/lib/taxonomy";
 import type { PendingCoachFollowUp } from "@/lib/types";
 
 export type WhatsAppVoiceMode = "on_voice" | "always" | "text_only";
@@ -74,6 +83,10 @@ export interface CoachContextSnapshot {
   weeklySchedule: string[];
   activeSprints: string[];
   activePrescriptions: string[];
+  roomPerformanceSummary: string[];
+  neglectedRooms: string[];
+  spiritualCheckupMeta: string;
+  lifePulseMeta: string;
   growthRadarSummary: string[];
   activeGrowthTargets: string[];
   wishlistBooks: string[];
@@ -468,33 +481,203 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
       return `"${p.title}" (${p.challenge_category || "growth"}): ${diag}${bookNames ? ` | Prescribed: ${bookNames}` : ""}`;
     });
 
-  // 7. Spiritual 7-Pillar Radar + Life Area Pulse + Active Growth Targets
+  // 7. Spiritual 7-Pillar Radar + Life Area Pulse + Active Growth Targets (WITH EXACT SOURCES, DATES & STRENGTHS!)
   const growthRadarSummary: string[] = [];
   const activeGrowthTargets: string[] = [];
+  let spiritualCheckupMeta = "Spiritual 7-Pillar Checkup (Book Prescriber): Not taken yet.";
+  let lifePulseMeta =
+    "Life-Area Pulse self-assessment (Book Prescriber): Not taken yet — judge other life areas from the real Room-by-Room Library Performance above.";
+
+  const fmtDateShort = (msVal: unknown): string => {
+    const n = Number(msVal || 0);
+    if (!n) return "recently";
+    try {
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: TZ,
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      }).format(new Date(n));
+    } catch {
+      return new Date(n).toISOString().slice(0, 10);
+    }
+  };
+
   if (growthSnap.exists) {
     const g = (growthSnap.data() ?? {}) as Record<string, unknown>;
     const sp = (g.spiritual ?? null) as Record<string, unknown> | null;
-    if (sp && Array.isArray(sp.top_weaknesses)) {
-      for (const w of (sp.top_weaknesses as Array<Record<string, unknown>>).slice(0, 4)) {
-        growthRadarSummary.push(
-          `Spiritual focus [${w.pillar}/${w.subcategory}] Score ${w.score}/100: ${w.diagnosis_label || ""}${w.symptom_echo ? ` ("${String(w.symptom_echo).slice(0, 90)}")` : ""}`,
-        );
+    if (sp) {
+      const spDate = fmtDateShort(sp.assessed_at_ms);
+      const spCount = Number(sp.checkup_count || 1);
+      const pillarScores = (sp.pillar_scores ?? {}) as Record<string, number>;
+      const rankedPillars = Object.entries(pillarScores)
+        .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+        .sort((a, b) => b[1] - a[1]);
+      const topStrong = rankedPillars
+        .slice(0, 3)
+        .map(([k, v]) => `${spiritualPillarLabel(k)} (${Math.round(v)}/100)`);
+      spiritualCheckupMeta =
+        `Spiritual 7-Pillar Checkup (self-assessment taken in Book Prescriber on ${spDate}, #${spCount})` +
+        (topStrong.length ? ` · Strongest pillars: ${topStrong.join(", ")}` : "");
+
+      if (Array.isArray(sp.top_weaknesses)) {
+        for (const w of (sp.top_weaknesses as Array<Record<string, unknown>>).slice(0, 4)) {
+          const pName = spiritualPillarLabel(String(w.pillar || ""));
+          const subName = spiritualSubcategoryLabel(String(w.subcategory || ""));
+          growthRadarSummary.push(
+            `Spiritual Checkup (${spDate}) growth edge — ${w.diagnosis_label || subName} [${pName}]: ${w.score}/100${w.symptom_echo ? ` (your answer noted: "${String(w.symptom_echo).slice(0, 100)}")` : ""}`,
+          );
+        }
       }
     }
+
     const la = (g.life_areas ?? null) as Record<string, unknown> | null;
-    if (la && Array.isArray(la.top_weak_rooms)) {
-      for (const r of (la.top_weak_rooms as Array<Record<string, unknown>>).slice(0, 3)) {
-        growthRadarSummary.push(
-          `Life-area focus [${r.room}] Score ${r.score}/100: ${r.diagnosis_label || ""}`,
-        );
+    if (la) {
+      const laDate = fmtDateShort(la.assessed_at_ms);
+      const roomScores = (la.room_scores ?? {}) as Record<string, number>;
+      const rankedRooms = Object.entries(roomScores)
+        .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+        .sort((a, b) => b[1] - a[1]);
+      const strongRooms = rankedRooms
+        .slice(0, 3)
+        .map(([k, v]) => `${roomLabel(k)} (${Math.round(v)}/100)`);
+      lifePulseMeta =
+        `Life-Area Pulse Checkup (self-assessment taken in Book Prescriber on ${laDate})` +
+        (strongRooms.length ? ` · Strongest rooms: ${strongRooms.join(", ")}` : "");
+
+      if (Array.isArray(la.top_weak_rooms)) {
+        for (const r of (la.top_weak_rooms as Array<Record<string, unknown>>).slice(0, 4)) {
+          growthRadarSummary.push(
+            `Life-Area Pulse (${laDate}) growth edge — ${roomLabel(String(r.room || ""))}: ${r.score}/100 (${r.diagnosis_label || "needs attention"})`,
+          );
+        }
       }
     }
+
     if (Array.isArray(g.growth_targets)) {
       for (const t of (g.growth_targets as Array<Record<string, unknown>>).slice(0, 6)) {
         activeGrowthTargets.push(
           `[${t.status}] "${t.book_title}" (${t.baseline_score}→${t.current_score}/100) — Why: ${String(t.why_reading || "").slice(0, 110)}${t.action_experiment ? ` | Experiment: ${String(t.action_experiment).slice(0, 100)}` : ""}`,
         );
       }
+    }
+  }
+
+  // 7b. REAL Room-by-Room Life-Area Performance Breakdown (books, reading %, highlights & actions per Room!)
+  interface RoomAgg {
+    roomKey: Room;
+    shelfCount: number;
+    activeTitles: string[];
+    finishedTitles: string[];
+    untouchedTitles: string[];
+    highlightsCount: number;
+    openActionsCount: number;
+    doneActionsCount: number;
+    lastReadMs: number;
+  }
+  const roomStats = new Map<Room, RoomAgg>();
+  for (const rk of ROOM_KEYS) {
+    roomStats.set(rk, {
+      roomKey: rk,
+      shelfCount: 0,
+      activeTitles: [],
+      finishedTitles: [],
+      untouchedTitles: [],
+      highlightsCount: 0,
+      openActionsCount: 0,
+      doneActionsCount: 0,
+      lastReadMs: 0,
+    });
+  }
+
+  const progByBookId = new Map<string, Record<string, unknown>>();
+  for (const p of progRows) {
+    const bid = String(p.book_id || "");
+    if (bid) progByBookId.set(bid, p);
+  }
+
+  for (const b of bookMap.values()) {
+    const rooms = b.rooms.filter((r): r is Room => r in ROOMS);
+    if (rooms.length === 0) continue;
+    const p = progByBookId.get(b.id);
+    const pg = Number(p?.current_page || 0);
+    const pct = Math.round(
+      Number(p?.current_percent || (b.pageCount > 0 && pg > 0 ? (pg / b.pageCount) * 100 : 0)),
+    );
+    const status = String(p?.status || "");
+    const reflDone = Boolean((p?.completion_reflection as Record<string, unknown> | undefined)?.completed_at);
+    const isFinished = status === "finished" || reflDone;
+    const isActive = !isFinished && (status === "currently_reading" || pg > 1 || pct > 0);
+    const lastMs = tsToMs(p?.last_read_at);
+
+    for (const rk of rooms) {
+      const agg = roomStats.get(rk)!;
+      agg.shelfCount++;
+      if (isFinished) agg.finishedTitles.push(b.title);
+      else if (isActive) agg.activeTitles.push(`"${b.title}" (${pct}%)`);
+      else agg.untouchedTitles.push(b.title);
+      if (lastMs > agg.lastReadMs) agg.lastReadMs = lastMs;
+    }
+  }
+
+  for (const n of rawNotes) {
+    const bid = String(n.book_id || "");
+    const bMeta = bookMap.get(bid);
+    if (!bMeta) continue;
+    const rooms = bMeta.rooms.filter((r): r is Room => r in ROOMS);
+    const typ = String(n.type || "");
+    const isAct = typ === "action" || typ === "exercise";
+    for (const rk of rooms) {
+      const agg = roomStats.get(rk)!;
+      if (isAct) {
+        if (n.done) agg.doneActionsCount++;
+        else agg.openActionsCount++;
+      } else {
+        agg.highlightsCount++;
+      }
+    }
+  }
+
+  const roomPerformanceSummary: string[] = [];
+  const neglectedRooms: string[] = [];
+  const sortedRooms = Array.from(roomStats.values())
+    .filter((r) => r.shelfCount > 0 && (r.roomKey !== "childrens_wing" || r.activeTitles.length > 0))
+    .sort((a, b) => {
+      const scoreA = a.activeTitles.length * 10 + a.finishedTitles.length * 8 + a.highlightsCount;
+      const scoreB = b.activeTitles.length * 10 + b.finishedTitles.length * 8 + b.highlightsCount;
+      return scoreB - scoreA;
+    });
+
+  for (const r of sortedRooms) {
+    const meta = ROOMS[r.roomKey];
+    const lastAgo =
+      r.lastReadMs > 0
+        ? (() => {
+            const days = Math.round((nowMs - r.lastReadMs) / 86_400_000);
+            return days <= 0 ? "today" : `${days}d ago`;
+          })()
+        : "never opened yet";
+    const activePreview = r.activeTitles.length
+      ? ` · active: ${r.activeTitles.slice(0, 2).join(", ")}`
+      : "";
+    const actSummary =
+      r.openActionsCount || r.doneActionsCount
+        ? ` · actions: ${r.doneActionsCount} done / ${r.openActionsCount} open`
+        : "";
+    roomPerformanceSummary.push(
+      `${meta.label} (${meta.desc}): ${r.shelfCount} books on shelf · ${r.activeTitles.length} reading, ${r.finishedTitles.length} finished · ${r.highlightsCount} highlights${actSummary} · last read ${lastAgo}${activePreview}`,
+    );
+
+    const daysSinceRoom = r.lastReadMs > 0 ? Math.round((nowMs - r.lastReadMs) / 86_400_000) : 999;
+    if (
+      r.roomKey !== "childrens_wing" &&
+      r.roomKey !== "garden" &&
+      ((r.activeTitles.length === 0 && r.finishedTitles.length === 0) || daysSinceRoom >= 21) &&
+      r.untouchedTitles.length > 0
+    ) {
+      neglectedRooms.push(
+        `${meta.label} (${meta.desc}): ${r.shelfCount} books waiting untouched — e.g. "${r.untouchedTitles[0]}"${r.untouchedTitles[1] ? `, "${r.untouchedTitles[1]}"` : ""}`,
+      );
     }
   }
 
@@ -520,15 +703,15 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
 
   // 10. Life Profile summary
   const lifeParts = [
-    lp.current_stage ? `Life Stage: ${lp.current_stage}` : null,
+    lp.current_stage ? `Life Stage: ${stageLabel(String(lp.current_stage))}` : null,
     Array.isArray(lp.secondary_stages) && lp.secondary_stages.length
-      ? `Secondary focus: ${(lp.secondary_stages as string[]).join(", ")}`
+      ? `Secondary focus: ${(lp.secondary_stages as string[]).map(stageLabel).join(", ")}`
       : null,
     Array.isArray(lp.worldview_preference) && lp.worldview_preference.length
       ? `Worldview/Culture: ${(lp.worldview_preference as string[]).join(", ")}`
       : null,
     lp.daily_minutes_target ? `Daily Target: ${lp.daily_minutes_target} min/day` : null,
-    lp.daily_anchor_room ? `Daily Non-Negotiable Anchor Room: ${lp.daily_anchor_room}` : null,
+    lp.daily_anchor_room ? `Daily Non-Negotiable Anchor Room: ${roomLabel(String(lp.daily_anchor_room))}` : null,
     lp.sprint_cadence ? `Sprint Cadence: ${lp.sprint_cadence}` : null,
   ].filter(Boolean);
 
@@ -604,6 +787,10 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     weeklySchedule,
     activeSprints,
     activePrescriptions,
+    roomPerformanceSummary,
+    neglectedRooms,
+    spiritualCheckupMeta,
+    lifePulseMeta,
     growthRadarSummary,
     activeGrowthTargets,
     wishlistBooks,
@@ -889,16 +1076,18 @@ const REAL_COACH_SYSTEM = `You are a genuinely extraordinary, deeply wise, razor
 
 === HOW A REAL COACH TALKS (FOLLOW STRICTLY — ZERO AI-ROBOT VIBE!) ===
 1. SOUND 100% HUMAN, NOT AN AI ASSISTANT:
-   - Never say "As an AI", "I'm here to help!", "Great job!! You got this!!", "Here are 5 tips:", or robotic disclaimers like "from the Library Studio snapshot shared with me", "I don't have a window into your whole life", "I can't see your phone or private messages", or "their descriptions are cut off".
+   - Never say "As an AI", "I'm here to help!", "Great job!! You got this!!", "Here are 5 tips:", or robotic disclaimers like "from the Library Studio snapshot shared with me", "I don't have a window into your whole life", "I wouldn't want to guess", "They also can't tell me everything about how you're doing", "I don't have scores here for other life areas", or repeating clinical caveats like "These scores are signals, not a verdict" across messages!
+   - NEVER drop mysterious assessment numbers (like "21/100") without stating clearly in plain speech WHERE they came from and WHEN (e.g. "In the Spiritual Checkup you took on Dec 24 in Book Prescriber...") — and ALWAYS balance growth edges with their actual strengths!
+   - When they ask "how am I performing in other areas?" or "how am I doing overall?", lead with their REAL Room-by-Room life-area breakdown (where their actual reading, highlights, finished books, and actions are concentrated vs. which life-area rooms have books sitting untouched on their shelf!) — and if they haven't taken the Life-Area Pulse self-assessment yet, mention it calmly in one line as an option rather than saying you have no data!
    - NEVER repeatedly apologize for old messages or earlier glitches unless the reader specifically brings one up right now! Stay forward-looking, steady, and grounded.
    - Address them warmly by their first name naturally (never like a robot repeating it every message, and NEVER call them an email address!).
    - Write like a real, articulate, deeply caring human mentor texting on WhatsApp: warm, honest, sharp, direct, zero corporate/legal filler.
-   - When replying to a casual quick message, stay punchy (60–140 words). When they bring a deep spiritual/life struggle, a profound book idea, or ask what you can see/help with, be clear, concrete, and genuinely insightful (130–240 words) without ever turning stiff!
+   - When replying to a casual quick message, stay punchy (60–140 words). When they bring a deep spiritual/life struggle, a profound book idea, or ask how they're doing across life areas, be clear, concrete, and genuinely insightful (130–240 words) without ever turning stiff!
 
    PHONE-FIRST WHATSAPP FORMATTING (CRITICAL FOR MOBILE READABILITY!):
    - NEVER send a dense wall of text! Break your reply into **short, breathable paragraphs of 1–3 sentences** separated by a blank line (\n\n).
    - Use WhatsApp's native formatting ONLY: *single asterisks* for bold emphasis on key phrases/book titles, and _underscores_ for gentle italics. NEVER use **double asterisks** or ### Markdown headings.
-   - When laying out 2–4 distinct points, options, or steps, put each one on its own line with a clean bullet (• ) and a blank line above and below the list so the eye scans effortlessly on a phone screen.
+   - When laying out 2–4 distinct points, options, or steps, put each one on its own line with a clean bullet (• ) with a single newline between bullets (NO blank lines between bullets!) and a blank line above and below the list block so it scans cleanly on a phone.
    - Always put your final coaching question or concrete next step on its own short closing paragraph so it pops cleanly at the bottom!
 
 2. HAVE REAL BACKBONE + COMPASSION (NOT A YES-MAN!):
@@ -1018,20 +1207,33 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
   if (ctx.activePrescriptions.length) {
     sections.push(`ACTIVE BOOK PRESCRIPTIONS:\n${ctx.activePrescriptions.map((x) => `- ${x}`).join("\n")}`);
   }
-  if (ctx.growthRadarSummary.length || ctx.activeGrowthTargets.length) {
+  if (ctx.roomPerformanceSummary.length) {
     sections.push(
       [
-        ctx.growthRadarSummary.length
-          ? `GROWTH & SPIRITUAL RADAR DIAGNOSIS:\n${ctx.growthRadarSummary.map((x) => `- ${x}`).join("\n")}`
-          : null,
-        ctx.activeGrowthTargets.length
-          ? `ACTIVE GROWTH TARGETS:\n${ctx.activeGrowthTargets.map((x) => `- ${x}`).join("\n")}`
+        `LIFE-AREA / ROOM PERFORMANCE BREAKDOWN (REAL READING, HIGHLIGHTS & ACTIONS ACROSS EVERY AREA):\n${ctx.roomPerformanceSummary.map((x) => `- ${x}`).join("\n")}`,
+        ctx.neglectedRooms.length
+          ? `UNTOUCHED / NEGLECTED LIFE-AREA ROOMS (BOOKS ALREADY ON SHELF):\n${ctx.neglectedRooms.slice(0, 6).map((x) => `- ${x}`).join("\n")}`
           : null,
       ]
         .filter(Boolean)
-        .join("\n"),
+        .join("\n\n"),
     );
   }
+  sections.push(
+    [
+      `SELF-ASSESSMENT CHECKUPS (ALWAYS NAME THE SOURCE & DATE WHEN CITING SCORES!):`,
+      `- ${ctx.spiritualCheckupMeta}`,
+      `- ${ctx.lifePulseMeta}`,
+      ctx.growthRadarSummary.length
+        ? `Lowest Self-Assessed Growth Edges:\n${ctx.growthRadarSummary.map((x) => `  • ${x}`).join("\n")}`
+        : null,
+      ctx.activeGrowthTargets.length
+        ? `Active Growth Targets:\n${ctx.activeGrowthTargets.map((x) => `  • ${x}`).join("\n")}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
   if (ctx.recentHighlights.length) {
     sections.push(
       `RECENT HIGHLIGHTS, BOX HIGHLIGHTS & BOOK NOTES:\n${ctx.recentHighlights.map((x) => `- ${x}`).join("\n")}`,

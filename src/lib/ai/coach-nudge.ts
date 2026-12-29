@@ -33,6 +33,7 @@ export type NudgeSignalKind =
   | "missed_schedule"
   | "vault_encouragement_quote"
   | "cross_book_synthesis"
+  | "life_balance_blindspot"
   | "open_action_nudge"
   | "quiet_drift"
   | "rhythm_anchor";
@@ -590,6 +591,22 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
+  // 9b. LIFE-AREA BALANCE BLINDSPOT (73 — heavy depth in 1 room while books sit untouched in another key room!)
+  if (ctx.neglectedRooms.length > 0 && ctx.currentlyReadingCount >= 3) {
+    const pickRoom = ctx.neglectedRooms[daySeed % ctx.neglectedRooms.length];
+    const roomName = pickRoom.split(":")[0]?.trim() || "another life area";
+    candidates.push({
+      kind: "life_balance_blindspot",
+      score: 73,
+      headline: `Life-Area Balance Blindspot: ${roomName}`,
+      detail: `They've been pouring strong reading energy into their main area while leaving ${pickRoom}. Gently point out this balance opportunity (without guilt!) and suggest spending just 15 minutes this week opening one of those books already on their shelf.`,
+      templateSnippet: sanitizeSnippet(
+        `quick balance check: you have great books waiting untouched in ${roomName}`,
+        "quick life-area balance check across your library rooms",
+      ),
+    });
+  }
+
   // 10. OPEN ACTION ITEM CHECK-IN (70)
   if (overdueActions.length === 0 && ctx.openActions.length > 0) {
     const act = ctx.openActions[0];
@@ -654,6 +671,7 @@ export async function evaluateUserNudgeSignals(
         c.kind === "near_finish_reflection" ||
         c.kind === "vault_encouragement_quote" ||
         c.kind === "cross_book_synthesis" ||
+        c.kind === "life_balance_blindspot" ||
         c.kind === "milestone_celebration" ||
         c.kind === "sunday_weekly_debrief" ||
         c.kind === "rhythm_anchor"
@@ -698,6 +716,14 @@ export async function evaluateUserNudgeSignals(
         now - lastNudgeAtMs < 36 * 3_600_000
       ) {
         score -= 18;
+      }
+      if (
+        c.kind === "life_balance_blindspot" &&
+        recentCoachText.includes("untouched") &&
+        lastNudgeAtMs > 0 &&
+        now - lastNudgeAtMs < 48 * 3_600_000
+      ) {
+        score -= 22;
       }
       if (
         c.kind === "milestone_celebration" &&
@@ -831,8 +857,14 @@ export async function composeProactiveNudge(opts: {
     ctx.recentlyCompletedActions.length
       ? `RECENTLY COMPLETED ACTIONS:\n- ${ctx.recentlyCompletedActions.slice(0, 3).join("\n- ")}`
       : null,
+    ctx.roomPerformanceSummary.length
+      ? `LIFE-AREA / ROOM BREAKDOWN:\n- ${ctx.roomPerformanceSummary.slice(0, 6).join("\n- ")}`
+      : null,
+    ctx.neglectedRooms.length
+      ? `UNTOUCHED ROOMS (BOOKS ALREADY OWNED):\n- ${ctx.neglectedRooms.slice(0, 4).join("\n- ")}`
+      : null,
     ctx.growthRadarSummary.length
-      ? `GROWTH & SPIRITUAL RADAR FOCUS:\n- ${ctx.growthRadarSummary.slice(0, 3).join("\n- ")}`
+      ? `SELF-ASSESSMENT GROWTH EDGES (${ctx.spiritualCheckupMeta}):\n- ${ctx.growthRadarSummary.slice(0, 3).join("\n- ")}`
       : null,
     ctx.activePrescriptions.length
       ? `ACTIVE PRESCRIPTIONS:\n- ${ctx.activePrescriptions.slice(0, 2).join("\n- ")}`

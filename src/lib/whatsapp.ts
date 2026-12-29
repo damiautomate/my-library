@@ -387,8 +387,10 @@ export function formatForWhatsApp(raw: string): string {
   // Ensure a clean blank line before a list block if directly glued to a text line
   out = out.replace(/([^\n])\n(• |\d+\.\s)/g, "$1\n\n$2");
 
-  // Keep consecutive list bullets tight together (no awkward double-spaced bullets)
-  out = out.replace(/(• [^\n]+)\n\n(• )/g, "$1\n$2");
+  // Keep ALL consecutive list bullets tight together (loop so 3+ bullets don't keep double-spaced gaps!)
+  while (/(^• [^\n]+)\n{2,}(• )/m.test(out)) {
+    out = out.replace(/(^• [^\n]+)\n{2,}(• )/gm, "$1\n$2");
+  }
 
   // Collapse 3+ newlines into clean double-newline paragraph breaks
   out = out.replace(/\n{3,}/g, "\n\n");
