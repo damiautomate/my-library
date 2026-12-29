@@ -2,7 +2,8 @@ import "server-only";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { complete, type AiImageInput } from "@/lib/ai/provider";
-import { normalizePhoneDigits, getWhatsAppConfig } from "@/lib/whatsapp";
+import { normalizePhoneDigits } from "@/lib/whatsapp";
+import type { PendingCoachFollowUp } from "@/lib/types";
 
 export type WhatsAppVoiceMode = "on_voice" | "always" | "text_only";
 export type CoachModelChoice = "flagship" | "smart" | "fast";
@@ -24,6 +25,13 @@ export interface BookMetaBrief {
   rooms: string[];
 }
 
+export interface TodaySlotRef {
+  startTime: string;
+  label: string;
+  bookTitle?: string;
+  durationMinutes: number;
+}
+
 export interface CoachContextSnapshot {
   uid: string;
   displayName: string;
@@ -39,6 +47,7 @@ export interface CoachContextSnapshot {
   checkInTime: string;
   currentStreak: number;
   daysSinceLastRead: number | null;
+  hasReadToday: boolean;
   recentReadingDays: string[];
   lifeProfileSummary: string;
   totalLibraryBooks: number;
@@ -50,6 +59,7 @@ export interface CoachContextSnapshot {
   recentlyFinished: string[];
   wantToRead: string[];
   todaySlots: string[];
+  todaySlotRefs: TodaySlotRef[];
   weeklySchedule: string[];
   activeSprints: string[];
   activePrescriptions: string[];
@@ -61,6 +71,7 @@ export interface CoachContextSnapshot {
   openActions: OpenActionRef[];
   recentlyCompletedActions: string[];
   openActionsCount: number;
+  pendingFollowUps: PendingCoachFollowUp[];
   messages: Array<{ role: "user" | "coach"; content: string; created_at_ms: number }>;
 }
 
@@ -377,12 +388,21 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     .sort((a, b) => String(a.start_time || "").localeCompare(String(b.start_time || "")));
 
   const todaySlots: string[] = [];
+  const todaySlotRefs: TodaySlotRef[] = [];
   const weeklySchedule: string[] = [];
   for (const s of activeSlots) {
     const days = Array.isArray(s.days_of_week) ? (s.days_of_week as number[]) : [];
     const dayStr = days.map((d) => DAY_NAMES[d] || "").filter(Boolean).join("/");
     const desc = `${s.start_time || ""} ${s.label || "Reading"} (${s.duration_minutes || 30}m${s.book_title ? `, "${s.book_title}"` : ""}${s.stream ? ` · ${s.stream}` : ""})`;
-    if (days.includes(nowInfo.dow)) todaySlots.push(desc);
+    if (days.includes(nowInfo.dow)) {
+      todaySlots.push(desc);
+      todaySlotRefs.push({
+        startTime: String(s.start_time || "").trim(),
+        label: String(s.label || "Reading").trim(),
+        bookTitle: s.book_title ? String(s.book_title).trim() : undefined,
+        durationMinutes: Number(s.duration_minutes || 30),
+      });
+    }
     weeklySchedule.push(`[${dayStr || "Daily"}] ${desc}`);
   }
 
@@ -503,6 +523,23 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
       : defaultTier;
 
   const coachNickname = cleanHumanName(u.display_name, th.coach_nickname);
+  const rawFollowUps = Array.isArray(th.pending_followups)
+    ? (th.pending_followups as Array<Record<string, unknown>>)
+    : [];
+  const pendingFollowUps: PendingCoachFollowUp[] = rawFollowUps
+    .filter((f) => f && typeof f.topic === "string" && f.topic.trim())
+    .map((f) => ({
+      id: String(f.id || `fup_${f.created_at_ms || Date.now()}`),
+      topic: String(f.topic || "").trim().slice(0, 120),
+      context: String(f.context || "").trim().slice(0, 260),
+      due_at_ms: Number(f.due_at_ms || Date.now()),
+      created_at_ms: Number(f.created_at_ms || Date.now()),
+      status:
+        f.status === "sent" || f.status === "dismissed" ? f.status : "pending",
+    }));
+  const hasReadToday =
+    streakInfo.daysSinceLast === 0 ||
+    logs.some((l) => l.kind === "session_checkout" && l.date_ymd === nowInfo.ymd);
 
   return {
     uid,
@@ -519,6 +556,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     checkInTime: String(th.PreferredCheckInTime || "20:00").trim(),
     currentStreak: streakInfo.streak,
     daysSinceLastRead: streakInfo.daysSinceLast,
+    hasReadToday,
     recentReadingDays: streakInfo.recent,
     lifeProfileSummary: lifeParts.join(" · "),
     totalLibraryBooks: bookMap.size,
@@ -530,6 +568,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     recentlyFinished,
     wantToRead,
     todaySlots,
+    todaySlotRefs,
     weeklySchedule,
     activeSprints,
     activePrescriptions,
@@ -541,6 +580,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     openActions,
     recentlyCompletedActions,
     openActionsCount: openActions.length,
+    pendingFollowUps,
     messages,
   };
 }
@@ -752,6 +792,12 @@ export interface CoachStructuredReply {
     quote: string;
     body?: string;
   } | null;
+  scheduleFollowUp: {
+    topic: string;
+    context: string;
+    hoursFromNow: number;
+  } | null;
+  muteNudgesHours: number | null;
   wantsVoiceReply: boolean;
 }
 
@@ -789,6 +835,8 @@ const REAL_COACH_SYSTEM = `You are a genuinely extraordinary, deeply wise, razor
    - "completeActionId": If they report finishing one of their listed OPEN ACTION BOARD ITEMS -> exact ID string from the list (else null).
    - "logSession": If they tell you they just finished a reading session (e.g. "Just read 15 pages / 25 mins of ...") -> { "bookTitle": "...", "minutes": 25, "pages": 15, "takeaway": "..." } (else null).
    - "saveNote": If they ask you to save a quote, reflection, or excerpt from a photo/chat into their Book Notes -> { "bookTitle": "<optional>", "quote": "...", "body": "<optional reflection>" } (else null).
+   - "scheduleFollowUp": DOT-STYLE IMPLICIT MEMORY! ONLY if the reader mentions a concrete upcoming intention, plan, reading goal, or life event worth checking back on naturally later (e.g. "I'll finish Chapter 12 tonight", "I have a presentation tomorrow afternoon", "I'll try waking up at 6am tomorrow", "I'll finish that action item by Friday") -> { "topic": "<short 3-8 word hook>", "context": "<1 sentence of what they said so future-you follows up naturally>", "hoursFromNow": <number between 6 and 96, e.g. 14 for tomorrow morning> } (else null — NEVER schedule for trivial small talk!).
+   - "muteNudgesHours": ONLY if they explicitly ask you to pause/mute proactive nudges (e.g. "pause nudges", "don't nudge me for 3 days") -> number of hours (e.g. 24, 72, or 168 for a week; else null).
    - "wantsVoiceReply": true if they explicitly ask you to talk / send a voice note / speak aloud, else false.
 
 Respond ONLY with strict JSON:
@@ -798,6 +846,8 @@ Respond ONLY with strict JSON:
   "completeActionId": null,
   "logSession": null,
   "saveNote": null,
+  "scheduleFollowUp": null,
+  "muteNudgesHours": null,
   "wantsVoiceReply": false
 }`;
 
@@ -909,6 +959,16 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
     );
   }
 
+  const activeFollowUps = ctx.pendingFollowUps.filter((f) => f.status === "pending");
+  if (activeFollowUps.length) {
+    sections.push(
+      `TRACKED UPCOMING FOLLOW-UPS (already on your radar — don't duplicate):\n${activeFollowUps
+        .slice(0, 6)
+        .map((f) => `- ${f.topic}: ${f.context}`)
+        .join("\n")}`,
+    );
+  }
+
   return sections.join("\n\n");
 }
 
@@ -1010,12 +1070,37 @@ export async function generateCapableCoachReply(opts: {
         }
       }
 
+      let scheduleFollowUp: CoachStructuredReply["scheduleFollowUp"] = null;
+      if (parsed.scheduleFollowUp && typeof parsed.scheduleFollowUp === "object") {
+        const sf = parsed.scheduleFollowUp as Record<string, unknown>;
+        const topic = String(sf.topic || "").trim();
+        const context = String(sf.context || "").trim();
+        const rawHours = Number(sf.hoursFromNow);
+        if (topic && Number.isFinite(rawHours) && rawHours > 0) {
+          scheduleFollowUp = {
+            topic: topic.slice(0, 100),
+            context: (context || topic).slice(0, 240),
+            hoursFromNow: Math.min(168, Math.max(4, Math.round(rawHours))),
+          };
+        }
+      }
+
+      let muteNudgesHours: number | null = null;
+      if (parsed.muteNudgesHours !== null && parsed.muteNudgesHours !== undefined) {
+        const hrs = Number(parsed.muteNudgesHours);
+        if (Number.isFinite(hrs) && hrs > 0) {
+          muteNudgesHours = Math.min(336, Math.max(1, Math.round(hrs)));
+        }
+      }
+
       return {
         reply,
         newActionItem,
         completeActionId,
         logSession,
         saveNote,
+        scheduleFollowUp,
+        muteNudgesHours,
         wantsVoiceReply: Boolean(parsed.wantsVoiceReply),
       };
     }
@@ -1038,6 +1123,8 @@ export async function generateCapableCoachReply(opts: {
     completeActionId: null,
     logSession: null,
     saveNote: null,
+    scheduleFollowUp: null,
+    muteNudgesHours: null,
     wantsVoiceReply: /\b(voice|speak|talk to me|audio|voice note)\b/i.test(incomingText),
   };
 }
@@ -1163,6 +1250,39 @@ export async function applyCoachActionsAndPersist(opts: {
     confirmations.push(`✨ Saved note to ${matched.title}`);
   }
 
+  // 5. Silent Dot-style Implicit Follow-Up Memory & WhatsApp Mute Commands
+  const threadExtra: Record<string, unknown> = {};
+  if (structured.scheduleFollowUp) {
+    const sf = structured.scheduleFollowUp;
+    const normTopic = sf.topic.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const fourteenDaysAgo = now - 14 * 86_400_000;
+    const kept = ctx.pendingFollowUps.filter((f) => {
+      if (f.status !== "pending" && f.created_at_ms < fourteenDaysAgo) return false;
+      const existingNorm = f.topic.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      if (f.status === "pending" && existingNorm === normTopic) return false;
+      return true;
+    });
+    const nextItem: PendingCoachFollowUp = {
+      id: `fup_${now}_${Math.random().toString(36).slice(2, 6)}`,
+      topic: sf.topic,
+      context: sf.context,
+      due_at_ms: now + sf.hoursFromNow * 3_600_000,
+      created_at_ms: now,
+      status: "pending",
+    };
+    threadExtra.pending_followups = [...kept, nextItem].slice(-12);
+  }
+
+  if (structured.muteNudgesHours && structured.muteNudgesHours > 0) {
+    const muteMs = structured.muteNudgesHours * 3_600_000;
+    threadExtra.nudge_muted_until_ms = now + muteMs;
+    const label =
+      structured.muteNudgesHours >= 24 && structured.muteNudgesHours % 24 === 0
+        ? `${structured.muteNudgesHours / 24} day${structured.muteNudgesHours === 24 ? "" : "s"}`
+        : `${structured.muteNudgesHours} hour${structured.muteNudgesHours === 1 ? "" : "s"}`;
+    confirmations.push(`🔕 Proactive Coach nudges paused for ${label}`);
+  }
+
   const finalReplyText = confirmations.length
     ? `${structured.reply}\n\n${confirmations.join("\n")}`
     : structured.reply;
@@ -1179,6 +1299,7 @@ export async function applyCoachActionsAndPersist(opts: {
         {
           user_id: ctx.uid,
           messages: nextMessages,
+          ...threadExtra,
           updated_at: FieldValue.serverTimestamp(),
         },
         { merge: true },
@@ -1191,6 +1312,17 @@ export async function applyCoachActionsAndPersist(opts: {
         coach_reply: finalReplyText.slice(0, 1200),
         created_at: FieldValue.serverTimestamp(),
       }),
+    );
+  } else if (Object.keys(threadExtra).length > 0) {
+    ops.push(
+      adminDb.doc(`accountability_threads/${ctx.uid}_coach`).set(
+        {
+          user_id: ctx.uid,
+          ...threadExtra,
+          updated_at: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      ),
     );
   }
 

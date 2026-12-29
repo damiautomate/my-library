@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import {
   applyCoachActionsAndPersist,
@@ -8,6 +9,7 @@ import {
   loadFullCoachContext,
   transcribeIncomingAudio,
 } from "@/lib/ai/coach-brain";
+import type { PendingCoachFollowUp } from "@/lib/types";
 import type { AiImageInput } from "@/lib/ai/provider";
 import { synthesizeWithFallback } from "@/lib/studio-tts-server";
 import {
@@ -156,9 +158,25 @@ export async function POST(req: NextRequest) {
       continue;
     }
 
+    // Track Meta's 24-hour customer-service window & immediately clear unanswered nudge backoff!
+    const inboundNowMs = Date.now();
+    await adminDb
+      .doc(`accountability_threads/${uid}_coach`)
+      .set(
+        {
+          user_id: uid,
+          last_user_whatsapp_at_ms: inboundNowMs,
+          unanswered_nudges: 0,
+          updated_at: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      )
+      .catch(() => {});
+
     let incomingText = "";
     let isVoiceInput = false;
     let isImageInput = false;
+    let isQuickReplyButton = false;
     const images: AiImageInput[] = [];
 
     if (msg.type === "text" && msg.text?.body) {
@@ -242,8 +260,10 @@ export async function POST(req: NextRequest) {
         continue;
       }
     } else if (msg.type === "button" && msg.button?.text) {
+      isQuickReplyButton = true;
       incomingText = msg.button.text.trim();
     } else if (msg.type === "interactive") {
+      isQuickReplyButton = true;
       incomingText = (
         msg.interactive?.button_reply?.title ||
         msg.interactive?.list_reply?.title ||
@@ -258,6 +278,111 @@ export async function POST(req: NextRequest) {
     }
 
     if (!incomingText) continue;
+
+    // Handle Quick-Reply buttons from our Utility Template ("Yes, let's talk" / "Later today")
+    if (isQuickReplyButton) {
+      const btnLow = incomingText.toLowerCase();
+      if (btnLow.includes("later today") || btnLow.includes("later")) {
+        await adminDb
+          .doc(`accountability_threads/${uid}_coach`)
+          .set(
+            {
+              user_id: uid,
+              nudge_muted_until_ms: Date.now() + 6 * 3_600_000,
+              pending_nudge_draft: null,
+              updated_at: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          )
+          .catch(() => {});
+        const laterRes = await sendWhatsAppText(
+          sender,
+          "No rush at all — I'll check back in with you later. Stay focused on what's in front of you!",
+        );
+        await recordWebhookDebug({
+          lastReplyAtIso: new Date().toISOString(),
+          lastIncomingPreview: `🔘 [Quick Reply] ${incomingText}`,
+          lastSendOk: laterRes.ok,
+          lastSendError: laterRes.error ?? null,
+        });
+        continue;
+      }
+
+      if (btnLow.includes("yes") || btnLow.includes("talk") || btnLow.includes("check in")) {
+        const threadRef = adminDb.doc(`accountability_threads/${uid}_coach`);
+        const thSnap = await threadRef.get().catch(() => null);
+        const thData = (thSnap?.data() ?? {}) as Record<string, unknown>;
+        const draft = (thData.pending_nudge_draft ?? null) as {
+          message?: string;
+          signal_kind?: string;
+          signal_summary?: string;
+          followup_id?: string | null;
+          created_at_ms?: number;
+        } | null;
+
+        if (
+          draft?.message &&
+          Date.now() - Number(draft.created_at_ms || 0) < 48 * 3_600_000
+        ) {
+          const sendRes = await sendWhatsAppText(sender, draft.message);
+          const existingMsgs = Array.isArray(thData.messages)
+            ? (thData.messages as Array<{ role: "user" | "coach"; content: string; created_at_ms: number }>)
+            : [];
+          const rawFups = Array.isArray(thData.pending_followups)
+            ? (thData.pending_followups as PendingCoachFollowUp[])
+            : [];
+          const nextFups = draft.followup_id
+            ? rawFups.map((f) =>
+                f.id === draft.followup_id ? { ...f, status: "sent" as const } : f,
+              )
+            : rawFups;
+
+          await threadRef.set(
+            {
+              user_id: uid,
+              messages: [
+                ...existingMsgs,
+                { role: "coach" as const, content: draft.message, created_at_ms: Date.now() },
+              ].slice(-80),
+              pending_followups: nextFups,
+              pending_nudge_draft: null,
+              updated_at: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+
+          if (thData.nudge_voice || thData.whatsapp_voice_mode === "always") {
+            try {
+              const spoken = cleanCoachForSpeech(draft.message);
+              const synth = await Promise.race([
+                synthesizeWithFallback({
+                  text: spoken,
+                  voice: String(thData.coach_voice || "Andrew"),
+                  speed: 1.0,
+                  fastFailover: true,
+                }),
+                new Promise<never>((_, reject) =>
+                  setTimeout(() => reject(new Error("Voice synth timeout")), 18_000),
+                ),
+              ]);
+              await sendWhatsAppAudio(sender, synth.mp3, "coach-nudge.mp3");
+            } catch {}
+          }
+
+          await recordWebhookDebug({
+            lastReplyAtIso: new Date().toISOString(),
+            lastIncomingPreview: `🔘 [Quick Reply] ${incomingText} -> delivered prepared nudge`,
+            lastSendOk: sendRes.ok,
+            lastSendError: sendRes.error ?? null,
+          });
+          continue;
+        }
+
+        // No fresh prepared draft -> let Coach give a fresh, sharp live check-in!
+        incomingText =
+          "I'm ready to talk — give me a sharp, concrete check-in on what matters most in my reading and Action Board right now.";
+      }
+    }
 
     try {
       const ctx = await loadFullCoachContext(uid);

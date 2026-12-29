@@ -1,0 +1,165 @@
+import * as crypto from "node:crypto";
+import { NextRequest, NextResponse } from "next/server";
+import { adminDb } from "@/lib/firebase/admin";
+import { executeUserNudge, type NudgeRunResult } from "@/lib/ai/coach-nudge";
+import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
+import { verifyRequestUser } from "@/lib/server-auth";
+import { getWhatsAppConfig, isWhatsAppConfigured } from "@/lib/whatsapp";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
+function safeEqual(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+function hasValidCronSecret(req: NextRequest): boolean {
+  const provided = (
+    req.headers.get("x-cron-secret") ||
+    req.nextUrl.searchParams.get("secret") ||
+    ""
+  ).trim();
+  if (!provided) return false;
+  const cronSecret = (process.env.CRON_SECRET || "").trim();
+  const verifyToken = getWhatsAppConfig().verifyToken;
+  return safeEqual(provided, cronSecret) || safeEqual(provided, verifyToken);
+}
+
+async function runSweep(opts: { dryRun?: boolean }): Promise<NextResponse> {
+  const snap = await adminDb
+    .collection("accountability_threads")
+    .where("nudge_mode", "in", ["gentle", "active"])
+    .limit(100)
+    .get();
+
+  const results: NudgeRunResult[] = [];
+  let sentCount = 0;
+  let skippedCount = 0;
+
+  for (const docSnap of snap.docs) {
+    const data = docSnap.data() ?? {};
+    const uid = String(data.user_id || docSnap.id.replace(/_coach$/, "")).trim();
+    if (!uid) continue;
+    try {
+      const r = await executeUserNudge(uid, { dryRun: opts.dryRun });
+      results.push(r);
+      if (r.sent) sentCount++;
+      else skippedCount++;
+    } catch (err) {
+      skippedCount++;
+      results.push({
+        ok: false,
+        uid,
+        sent: false,
+        deliveryMode: "none",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      mode: "sweep",
+      dryRun: Boolean(opts.dryRun),
+      scanned: snap.docs.length,
+      sent: sentCount,
+      skipped: skippedCount,
+      results: results.map((r) => ({
+        uidLast4: r.uid.slice(-4),
+        sent: r.sent,
+        deliveryMode: r.deliveryMode,
+        skippedReason: r.skippedReason,
+        signalKind: r.signal?.kind ?? null,
+        signalScore: r.signal?.score ?? null,
+        within24hWindow: r.within24hWindow,
+        templateStatus: r.templateStatus,
+        error: r.error,
+      })),
+    },
+    { headers: { "Cache-Control": "no-store, max-age=0" } },
+  );
+}
+
+/**
+ * Automated Heartbeat & On-Demand Proactive Nudge Trigger.
+ * - Cron / GitHub Actions: `x-cron-secret` (CRON_SECRET or WHATSAPP_VERIFY_TOKEN) -> sweeps all opted-in members
+ * - Render US Backup Relay: `X-Sync-Token` -> sweeps opted-in members (or single-user test with { singleUser/forceNow })
+ * - Authenticated Member: `Authorization: Bearer <token>` -> runs for caller only (used by "Smart Nudge Now" button)
+ */
+export async function POST(req: NextRequest) {
+  if (!isWhatsAppConfigured()) {
+    return NextResponse.json(
+      { ok: false, error: "WhatsApp Cloud API is not configured." },
+      { status: 503 },
+    );
+  }
+
+  let body: {
+    forceNow?: boolean;
+    dryRun?: boolean;
+    singleUser?: boolean;
+    sweep?: boolean;
+  } = {};
+  try {
+    const txt = await req.text();
+    if (txt.trim()) body = JSON.parse(txt) as typeof body;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  // Path 1: Automated Cron Secret (GitHub Actions / External Scheduler)
+  if (hasValidCronSecret(req)) {
+    return runSweep({ dryRun: Boolean(body.dryRun) });
+  }
+
+  // Path 2: Desktop / Render Sync Token (hourly Render backup OR admin verification)
+  if (req.headers.get("x-sync-token")) {
+    const syncAuth = await verifyDesktopSyncRequest(req);
+    if (syncAuth instanceof NextResponse) return syncAuth;
+    if (body.singleUser || body.forceNow) {
+      const result = await executeUserNudge(syncAuth.ownerUid, {
+        forceNow: Boolean(body.forceNow),
+        dryRun: Boolean(body.dryRun),
+      });
+      return NextResponse.json(
+        { ok: result.ok, mode: "single", result },
+        { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    return runSweep({ dryRun: Boolean(body.dryRun) });
+  }
+
+  // Path 3: Authenticated Member (Web UI "Smart Nudge Now" / Preview)
+  const caller = await verifyRequestUser(req);
+  if (caller instanceof NextResponse) return caller;
+
+  const result = await executeUserNudge(caller.uid, {
+    forceNow: Boolean(body.forceNow),
+    dryRun: Boolean(body.dryRun),
+  });
+  return NextResponse.json(
+    { ok: result.ok, mode: "single", result },
+    { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+/** Optional GET trigger for cron runners that send GET with `x-cron-secret`. */
+export async function GET(req: NextRequest) {
+  if (!isWhatsAppConfigured()) {
+    return NextResponse.json(
+      { ok: false, error: "WhatsApp Cloud API is not configured." },
+      { status: 503 },
+    );
+  }
+  if (!hasValidCronSecret(req)) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const dryRun = req.nextUrl.searchParams.get("dryRun") === "1";
+  return runSweep({ dryRun });
+}

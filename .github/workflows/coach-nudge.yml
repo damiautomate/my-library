@@ -1,0 +1,41 @@
+name: Proactive WhatsApp Coach Nudge Heartbeat
+
+on:
+  schedule:
+    # Runs hourly during waking hours (05:15–21:15 UTC = 06:15–22:15 WAT Nigeria)
+    - cron: "15 5-21 * * *"
+  workflow_dispatch:
+    inputs:
+      dryRun:
+        description: "Dry run only (score signals without sending WhatsApp messages)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  nudge-sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger My Library Proactive Coach Nudge Tick
+        env:
+          APP_URL: ${{ vars.APP_URL || 'https://my-library-gold.vercel.app' }}
+          COACH_CRON_SECRET: ${{ secrets.COACH_CRON_SECRET }}
+          DRY_RUN: ${{ inputs.dryRun || 'false' }}
+        run: |
+          if [ -z "$COACH_CRON_SECRET" ]; then
+            echo "Missing GitHub Secret COACH_CRON_SECRET (set it to your Vercel WHATSAPP_VERIFY_TOKEN or CRON_SECRET)."
+            exit 1
+          fi
+          PAYLOAD='{}'
+          if [ "$DRY_RUN" = "true" ]; then
+            PAYLOAD='{"dryRun":true}'
+          fi
+          curl -fsS --max-time 55 -X POST "${APP_URL%/}/api/whatsapp/nudge-tick" \
+            -H "Content-Type: application/json" \
+            -H "x-cron-secret: ${COACH_CRON_SECRET}" \
+            -d "$PAYLOAD" | tee /tmp/nudge_result.json
+          echo ""

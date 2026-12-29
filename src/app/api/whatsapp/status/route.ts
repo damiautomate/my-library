@@ -4,6 +4,7 @@ import { adminDb } from "@/lib/firebase/admin";
 import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
 import { verifyRequestUser } from "@/lib/server-auth";
 import {
+  ensureCoachUtilityTemplate,
   getWhatsAppConfig,
   inspectWabaSubscription,
   isWhatsAppConfigured,
@@ -11,7 +12,12 @@ import {
   probeWhatsAppNumber,
   registerWhatsAppNumber,
 } from "@/lib/whatsapp";
-import type { WhatsAppVoiceMode } from "@/lib/ai/coach-brain";
+import { lagosNowInfo, type WhatsAppVoiceMode } from "@/lib/ai/coach-brain";
+import type {
+  CoachNudgeMode,
+  CoachNudgeStyle,
+  PendingCoachFollowUp,
+} from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -58,9 +64,21 @@ export async function GET(req: NextRequest) {
   let coachNickname = "";
   let coachTier: "flagship" | "smart" | "fast" = isAdmin ? "flagship" : "fast";
   let whatsappVoiceMode: WhatsAppVoiceMode = "on_voice";
+  let nudgeMode: CoachNudgeMode = "off";
+  let nudgeStyle: CoachNudgeStyle = "smart_mix";
+  let nudgeVoice = false;
+  let nudgeQuietStart = "22:30";
+  let nudgeQuietEnd = "06:30";
+  let nudgeMutedUntilMs = 0;
+  let lastUserWhatsappAtMs = 0;
+  let lastNudgeAtMs = 0;
+  let nudgesTodayCount = 0;
+  let unansweredNudges = 0;
+  let pendingFollowUps: PendingCoachFollowUp[] = [];
   let lastWebhook: Record<string, unknown> | null = null;
   let recentMessages: Array<Record<string, unknown>> | undefined;
   const includeMessages = req.nextUrl.searchParams.get("includeMessages") === "1";
+  const todayYmd = lagosNowInfo().ymd;
 
   try {
     const [userSnap, threadSnap, debugSnap] = await Promise.all([
@@ -90,6 +108,51 @@ export async function GET(req: NextRequest) {
     ) {
       whatsappVoiceMode = th.whatsapp_voice_mode;
     }
+    if (th.nudge_mode === "gentle" || th.nudge_mode === "active") {
+      nudgeMode = th.nudge_mode;
+    }
+    if (
+      th.nudge_style === "followups_actions" ||
+      th.nudge_style === "reflections_gifts"
+    ) {
+      nudgeStyle = th.nudge_style;
+    }
+    nudgeVoice = Boolean(th.nudge_voice);
+    if (typeof th.nudge_quiet_start === "string" && /^\d{1,2}:\d{2}$/.test(th.nudge_quiet_start)) {
+      nudgeQuietStart = th.nudge_quiet_start;
+    }
+    if (typeof th.nudge_quiet_end === "string" && /^\d{1,2}:\d{2}$/.test(th.nudge_quiet_end)) {
+      nudgeQuietEnd = th.nudge_quiet_end;
+    }
+    nudgeMutedUntilMs = Number(th.nudge_muted_until_ms || 0);
+    lastUserWhatsappAtMs = Number(th.last_user_whatsapp_at_ms || 0);
+    if (Array.isArray(th.messages)) {
+      for (let i = th.messages.length - 1; i >= 0; i--) {
+        const m = th.messages[i] as Record<string, unknown>;
+        const c = String(m.content || "");
+        if (
+          m.role === "user" &&
+          (c.startsWith("📱 [WhatsApp]") ||
+            c.startsWith("🎤 [WhatsApp Voice]") ||
+            c.startsWith("🖼️ [WhatsApp Photo]"))
+        ) {
+          const ts = Number(m.created_at_ms || 0);
+          if (ts > lastUserWhatsappAtMs) lastUserWhatsappAtMs = ts;
+          break;
+        }
+      }
+    }
+    lastNudgeAtMs = Number(th.last_nudge_at_ms || 0);
+    nudgesTodayCount =
+      String(th.nudges_today_ymd || "") === todayYmd
+        ? Number(th.nudges_today_count || 0)
+        : 0;
+    unansweredNudges = Number(th.unanswered_nudges || 0);
+    if (Array.isArray(th.pending_followups)) {
+      pendingFollowUps = (th.pending_followups as PendingCoachFollowUp[])
+        .filter((f) => f && f.status === "pending" && typeof f.topic === "string")
+        .sort((a, b) => Number(a.due_at_ms || 0) - Number(b.due_at_ms || 0));
+    }
     if (includeMessages && Array.isArray(th.messages)) {
       recentMessages = (th.messages as Array<Record<string, unknown>>).slice(-6);
     }
@@ -99,17 +162,20 @@ export async function GET(req: NextRequest) {
 
   let probe = null;
   let waba = null;
+  let utilityTemplate = null;
   let coachPhoneDisplay = "";
   let coachWaMeUrl = "";
 
   if (configured) {
     if (isAdmin) {
-      const [p, w] = await Promise.all([
+      const [p, w, tpl] = await Promise.all([
         probeWhatsAppNumber(),
         inspectWabaSubscription(true),
+        ensureCoachUtilityTemplate(false, "4080371052176460"),
       ]);
       probe = p;
       waba = w;
+      utilityTemplate = tpl;
       if (p.ok && p.displayPhone) {
         const digits = normalizePhoneDigits(p.displayPhone);
         coachPhoneDisplay = p.displayPhone;
@@ -146,6 +212,7 @@ export async function GET(req: NextRequest) {
             hasAppSecret: Boolean(cfg.appSecret),
             metaProbe: probe,
             wabaSubscription: waba,
+            utilityTemplate,
             lastWebhook,
             webhookUrl: `${origin}/api/whatsapp/webhook`,
           }
@@ -155,6 +222,17 @@ export async function GET(req: NextRequest) {
       coachNickname,
       coachTier,
       whatsappVoiceMode,
+      nudgeMode,
+      nudgeStyle,
+      nudgeVoice,
+      nudgeQuietStart,
+      nudgeQuietEnd,
+      nudgeMutedUntilMs,
+      lastUserWhatsappAtMs,
+      lastNudgeAtMs,
+      nudgesTodayCount,
+      unansweredNudges,
+      pendingFollowUps,
       ...(recentMessages ? { recentMessages } : {}),
     },
     { headers: { "Cache-Control": "no-store, max-age=0" } },
@@ -175,6 +253,13 @@ export async function POST(req: NextRequest) {
     coachNickname?: string;
     coachTier?: string;
     whatsappVoiceMode?: string;
+    nudgeMode?: string;
+    nudgeStyle?: string;
+    nudgeVoice?: boolean;
+    nudgeQuietStart?: string;
+    nudgeQuietEnd?: string;
+    clearMute?: boolean;
+    dismissFollowUpId?: string;
   };
   try {
     body = (await req.json()) as typeof body;
@@ -191,6 +276,14 @@ export async function POST(req: NextRequest) {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
     const sub = await inspectWabaSubscription(true, body.businessId);
     return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
+  }
+  if (body.action === "setup_template") {
+    if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
+    const tpl = await ensureCoachUtilityTemplate(
+      true,
+      body.businessId || "4080371052176460",
+    );
+    return NextResponse.json(tpl, { status: tpl.ok ? 200 : 502 });
   }
   if (body.action === "dedupe_thread") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
@@ -227,6 +320,9 @@ export async function POST(req: NextRequest) {
   let savedNickname: string | undefined;
   let savedTier: "flagship" | "smart" | "fast" | undefined;
   let savedMode: WhatsAppVoiceMode | undefined;
+  let savedNudgeMode: CoachNudgeMode | undefined;
+  let savedNudgeStyle: CoachNudgeStyle | undefined;
+  let savedNudgeVoice: boolean | undefined;
 
   if (body.coachVoice !== undefined) {
     savedVoice = String(body.coachVoice).trim().slice(0, 40) || "Andrew";
@@ -248,6 +344,53 @@ export async function POST(req: NextRequest) {
     savedMode =
       rawMode === "always" || rawMode === "text_only" ? rawMode : "on_voice";
     threadPatch.whatsapp_voice_mode = savedMode;
+  }
+  if (body.nudgeMode !== undefined) {
+    const m = String(body.nudgeMode);
+    savedNudgeMode = m === "active" || m === "gentle" ? m : "off";
+    threadPatch.nudge_mode = savedNudgeMode;
+    // Turning nudges on clears any stale unanswered backoff so user gets fresh momentum
+    if (savedNudgeMode !== "off") {
+      threadPatch.unanswered_nudges = 0;
+    }
+  }
+  if (body.nudgeStyle !== undefined) {
+    const st = String(body.nudgeStyle);
+    savedNudgeStyle =
+      st === "followups_actions" || st === "reflections_gifts"
+        ? st
+        : "smart_mix";
+    threadPatch.nudge_style = savedNudgeStyle;
+  }
+  if (body.nudgeVoice !== undefined) {
+    savedNudgeVoice = Boolean(body.nudgeVoice);
+    threadPatch.nudge_voice = savedNudgeVoice;
+  }
+  if (
+    typeof body.nudgeQuietStart === "string" &&
+    /^\d{1,2}:\d{2}$/.test(body.nudgeQuietStart.trim())
+  ) {
+    threadPatch.nudge_quiet_start = body.nudgeQuietStart.trim();
+  }
+  if (
+    typeof body.nudgeQuietEnd === "string" &&
+    /^\d{1,2}:\d{2}$/.test(body.nudgeQuietEnd.trim())
+  ) {
+    threadPatch.nudge_quiet_end = body.nudgeQuietEnd.trim();
+  }
+  if (body.clearMute) {
+    threadPatch.nudge_muted_until_ms = 0;
+    threadPatch.unanswered_nudges = 0;
+  }
+  if (typeof body.dismissFollowUpId === "string" && body.dismissFollowUpId.trim()) {
+    const targetId = body.dismissFollowUpId.trim();
+    const snap = await adminDb.doc(`accountability_threads/${uid}_coach`).get();
+    const cur = Array.isArray(snap.data()?.pending_followups)
+      ? (snap.data()?.pending_followups as PendingCoachFollowUp[])
+      : [];
+    threadPatch.pending_followups = cur.map((f) =>
+      f.id === targetId ? { ...f, status: "dismissed" as const } : f,
+    );
   }
 
   const writes: Promise<unknown>[] = [
@@ -302,5 +445,8 @@ export async function POST(req: NextRequest) {
     ...(savedNickname !== undefined ? { coachNickname: savedNickname } : {}),
     ...(savedTier !== undefined ? { coachTier: savedTier } : {}),
     ...(savedMode !== undefined ? { whatsappVoiceMode: savedMode } : {}),
+    ...(savedNudgeMode !== undefined ? { nudgeMode: savedNudgeMode } : {}),
+    ...(savedNudgeStyle !== undefined ? { nudgeStyle: savedNudgeStyle } : {}),
+    ...(savedNudgeVoice !== undefined ? { nudgeVoice: savedNudgeVoice } : {}),
   });
 }

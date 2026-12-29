@@ -687,6 +687,21 @@ export interface CoachMessage {
   created_at_ms: number;
 }
 
+export type CoachNudgeMode = "off" | "gentle" | "active";
+export type CoachNudgeStyle =
+  | "smart_mix"
+  | "followups_actions"
+  | "reflections_gifts";
+
+export interface PendingCoachFollowUp {
+  id: string;
+  topic: string;
+  context: string;
+  due_at_ms: number;
+  created_at_ms: number;
+  status: "pending" | "sent" | "dismissed";
+}
+
 export interface AccountabilityThreadDoc {
   user_id: string;
   active_commitment?: string;
@@ -695,6 +710,25 @@ export interface AccountabilityThreadDoc {
   coach_voice?: string;
   coach_nickname?: string;
   whatsapp_voice_mode?: "on_voice" | "always" | "text_only";
+  nudge_mode?: CoachNudgeMode;
+  nudge_style?: CoachNudgeStyle;
+  nudge_voice?: boolean;
+  nudge_quiet_start?: string;
+  nudge_quiet_end?: string;
+  nudge_muted_until_ms?: number;
+  last_user_whatsapp_at_ms?: number;
+  last_nudge_at_ms?: number;
+  nudges_today_ymd?: string;
+  nudges_today_count?: number;
+  unanswered_nudges?: number;
+  pending_followups?: PendingCoachFollowUp[];
+  pending_nudge_draft?: {
+    message: string;
+    signal_kind: string;
+    signal_summary: string;
+    followup_id?: string | null;
+    created_at_ms: number;
+  } | null;
   messages: CoachMessage[];
   updated_at: Timestamp;
 }

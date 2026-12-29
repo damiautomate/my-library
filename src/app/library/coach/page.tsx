@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowUp,
+  Bell,
   BookOpen,
   Brain,
   Calendar,
@@ -32,6 +33,7 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from "lucide-react";
 import { doc, onSnapshot } from "firebase/firestore";
 import { Header } from "@/components/library/Header";
@@ -79,7 +81,10 @@ import type {
   AccountabilityThreadDoc,
   Book,
   CoachMessage,
+  CoachNudgeMode,
+  CoachNudgeStyle,
   Note,
+  PendingCoachFollowUp,
   ReadingProgressDoc,
   ReadingSprint,
   TimetableSlot,
@@ -173,7 +178,8 @@ function CoachHubWorkspace() {
   const [waModalOpen, setWaModalOpen] = useState(false);
   const [waLoading, setWaLoading] = useState(false);
   const [waSaving, setWaSaving] = useState(false);
-  const [waTesting, setWaTesting] = useState<null | "text" | "voice">(null);
+  const [waTesting, setWaTesting] = useState<null | "text" | "voice" | "nudge">(null);
+  const [waTemplateLoading, setWaTemplateLoading] = useState(false);
   const [waStatus, setWaStatus] = useState<{
     configured: boolean;
     coachPhoneDisplay?: string;
@@ -191,6 +197,14 @@ function CoachHubWorkspace() {
       accountMode?: string;
       error?: string;
     } | null;
+    utilityTemplate?: {
+      ok: boolean;
+      templateName: string;
+      status: "APPROVED" | "PENDING" | "REJECTED" | "MISSING" | "UNKNOWN";
+      id?: string;
+      created?: boolean;
+      error?: string;
+    } | null;
     lastWebhook?: {
       lastEventAtIso?: string;
       lastEventKind?: string;
@@ -206,6 +220,16 @@ function CoachHubWorkspace() {
   const [waTierSaving, setWaTierSaving] = useState(false);
   const [waVoiceDraft, setWaVoiceDraft] = useState("Andrew");
   const [waVoiceModeDraft, setWaVoiceModeDraft] = useState<"on_voice" | "always" | "text_only">("on_voice");
+  const [waNudgeModeDraft, setWaNudgeModeDraft] = useState<CoachNudgeMode>("off");
+  const [waNudgeStyleDraft, setWaNudgeStyleDraft] = useState<CoachNudgeStyle>("smart_mix");
+  const [waNudgeVoiceDraft, setWaNudgeVoiceDraft] = useState(false);
+  const [waQuietStartDraft, setWaQuietStartDraft] = useState("22:30");
+  const [waQuietEndDraft, setWaQuietEndDraft] = useState("06:30");
+  const [waMutedUntilMs, setWaMutedUntilMs] = useState(0);
+  const [waLastUserWaMs, setWaLastUserWaMs] = useState(0);
+  const [waNudgesToday, setWaNudgesToday] = useState(0);
+  const [waUnansweredNudges, setWaUnansweredNudges] = useState(0);
+  const [waPendingFollowUps, setWaPendingFollowUps] = useState<PendingCoachFollowUp[]>([]);
   const [waTestMsg, setWaTestMsg] = useState<string | null>(null);
 
   // Web Coach photo/screenshot attachment (click or Ctrl+V paste!)
@@ -469,6 +493,7 @@ function CoachHubWorkspace() {
           data.webhookUrl || "https://my-library-gold.vercel.app/api/whatsapp/webhook",
         ),
         metaProbe: data.metaProbe ?? null,
+        utilityTemplate: data.utilityTemplate ?? null,
         lastWebhook: data.lastWebhook ?? null,
       });
       setWaPhoneDraft(String(data.savedPhone || localSaved || ""));
@@ -483,6 +508,28 @@ function CoachHubWorkspace() {
         data.whatsappVoiceMode === "always" || data.whatsappVoiceMode === "text_only"
           ? data.whatsappVoiceMode
           : "on_voice",
+      );
+      setWaNudgeModeDraft(
+        data.nudgeMode === "active" || data.nudgeMode === "gentle"
+          ? data.nudgeMode
+          : "off",
+      );
+      setWaNudgeStyleDraft(
+        data.nudgeStyle === "followups_actions" || data.nudgeStyle === "reflections_gifts"
+          ? data.nudgeStyle
+          : "smart_mix",
+      );
+      setWaNudgeVoiceDraft(Boolean(data.nudgeVoice));
+      setWaQuietStartDraft(String(data.nudgeQuietStart || "22:30"));
+      setWaQuietEndDraft(String(data.nudgeQuietEnd || "06:30"));
+      setWaMutedUntilMs(Number(data.nudgeMutedUntilMs || 0));
+      setWaLastUserWaMs(Number(data.lastUserWhatsappAtMs || 0));
+      setWaNudgesToday(Number(data.nudgesTodayCount || 0));
+      setWaUnansweredNudges(Number(data.unansweredNudges || 0));
+      setWaPendingFollowUps(
+        Array.isArray(data.pendingFollowUps)
+          ? (data.pendingFollowUps as PendingCoachFollowUp[])
+          : [],
       );
     } catch (err) {
       setWaStatusErr(
@@ -512,15 +559,137 @@ function CoachHubWorkspace() {
           coachTier: waTierDraft,
           coachVoice: waVoiceDraft,
           whatsappVoiceMode: waVoiceModeDraft,
+          nudgeMode: waNudgeModeDraft,
+          nudgeStyle: waNudgeStyleDraft,
+          nudgeVoice: waNudgeVoiceDraft,
+          nudgeQuietStart: waQuietStartDraft,
+          nudgeQuietEnd: waQuietEndDraft,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Save failed");
-      flash("Saved your WhatsApp AI Coach number & voice preferences!");
+      flash("Saved your WhatsApp AI Coach & Proactive Nudge preferences!");
     } catch (err) {
       setWaTestMsg(err instanceof Error ? err.message : "Could not save settings");
     } finally {
       setWaSaving(false);
+    }
+  }
+
+  async function handleSendSmartNudgeNow() {
+    if (!firebaseUser || waTesting) return;
+    setWaTesting("nudge");
+    setWaTestMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/nudge-tick", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ forceNow: true }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.result?.error || data.error || `HTTP ${res.status}`);
+      }
+      const r = data.result as {
+        sent?: boolean;
+        deliveryMode?: string;
+        skippedReason?: string;
+        signal?: { kind?: string; score?: number; headline?: string } | null;
+        voiceSent?: boolean;
+        templateStatus?: string;
+      };
+      if (r.sent) {
+        const modeLabel =
+          r.deliveryMode === "whatsapp_template"
+            ? "Utility Template (>24h re-engagement — tap 'Yes, let's talk' on WhatsApp!)"
+            : `Live Smart Nudge${r.voiceSent ? " + Voice Note" : ""}`;
+        setWaTestMsg(
+          `⚡ Sent ${modeLabel} · Signal: ${r.signal?.headline || r.signal?.kind || "smart check-in"}`,
+        );
+        setWaNudgesToday((c) => c + 1);
+      } else {
+        const why = r.skippedReason || "no high-value signal";
+        setWaTestMsg(
+          `ℹ️ Nudge stayed silent (${why})${r.templateStatus ? ` · Template: ${r.templateStatus}` : ""}${r.signal?.headline ? ` · Top signal: ${r.signal.headline}` : ""}`,
+        );
+      }
+    } catch (err) {
+      setWaTestMsg(`⚠️ ${err instanceof Error ? err.message : "Smart nudge failed"}`);
+    } finally {
+      setWaTesting(null);
+    }
+  }
+
+  async function handleDismissFollowUp(id: string) {
+    if (!firebaseUser) return;
+    setWaPendingFollowUps((prev) => prev.filter((f) => f.id !== id));
+    try {
+      const token = await firebaseUser.getIdToken();
+      await fetch("/api/whatsapp/status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ dismissFollowUpId: id }),
+      });
+    } catch {}
+  }
+
+  async function handleResumeNudges() {
+    if (!firebaseUser) return;
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ clearMute: true }),
+      });
+      if (res.ok) {
+        setWaMutedUntilMs(0);
+        setWaUnansweredNudges(0);
+        flash("Proactive Coach nudges resumed!");
+      }
+    } catch {}
+  }
+
+  async function handleSetupUtilityTemplate() {
+    if (!firebaseUser || waTemplateLoading) return;
+    setWaTemplateLoading(true);
+    setWaTestMsg(null);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch("/api/whatsapp/status", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action: "setup_template" }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      setWaStatus((prev) => (prev ? { ...prev, utilityTemplate: data } : prev));
+      setWaTestMsg(
+        data.status === "APPROVED"
+          ? `✅ Utility Template "${data.templateName}" is APPROVED & ready for >24h re-engagement!`
+          : data.created
+            ? `📨 Submitted Utility Template "${data.templateName}" to Meta (${data.status}) — Meta usually approves Utility templates in 1–5 minutes!`
+            : `ℹ️ Utility Template "${data.templateName}" status: ${data.status}`,
+      );
+    } catch (err) {
+      setWaTestMsg(`⚠️ ${err instanceof Error ? err.message : "Template setup failed"}`);
+    } finally {
+      setWaTemplateLoading(false);
     }
   }
 
@@ -2091,12 +2260,177 @@ function CoachHubWorkspace() {
               </div>
             </div>
 
+            {/* Proactive Coach Nudges (Dot / Muse Mode) */}
+            <div className="space-y-3 rounded-xl border border-oxblood-600/25 bg-parchment-50/75 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-ink-900">
+                  <Bell size={13} className="text-oxblood-600" />
+                  Proactive Coach Nudges (Dot / Muse Mode)
+                </div>
+                <span
+                  className={
+                    "rounded-full px-2 py-0.5 text-[10px] font-semibold " +
+                    (waLastUserWaMs > 0 && Date.now() - waLastUserWaMs < 23.5 * 3_600_000
+                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                      : "bg-amber-500/15 text-amber-800 dark:text-amber-300")
+                  }
+                >
+                  {waLastUserWaMs > 0 && Date.now() - waLastUserWaMs < 23.5 * 3_600_000
+                    ? "🟢 24h Free Window Open"
+                    : "🟡 >24h · Uses Utility Template"}
+                </span>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-ink-600">
+                Watches your live reading momentum, 95% books, overdue actions, highlights, and promises from chat — stays silent when nothing matters and follows up only when it has real value.
+              </p>
+
+              {/* Mode Selector */}
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: "off", label: "Off", sub: "Reply only" },
+                    { id: "gentle", label: "Gentle", sub: "Max 1 / day" },
+                    { id: "active", label: "Active", sub: "Up to 3 / day" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setWaNudgeModeDraft(opt.id)}
+                    className={
+                      "rounded-lg border px-2 py-1.5 text-left transition-colors " +
+                      (waNudgeModeDraft === opt.id
+                        ? "border-oxblood-600 bg-oxblood-50 text-oxblood-800 dark:bg-oxblood-900/35 dark:text-oxblood-100"
+                        : "ml-hairline bg-surface text-ink-600 hover:bg-parchment-100")
+                    }
+                  >
+                    <div className="text-[11px] font-bold">{opt.label}</div>
+                    <div className="text-[10px] opacity-75">{opt.sub}</div>
+                  </button>
+                ))}
+              </div>
+
+              {waNudgeModeDraft !== "off" && (
+                <div className="space-y-2.5 pt-0.5">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-ink-700">
+                        Nudge Intelligence Focus
+                      </label>
+                      <select
+                        value={waNudgeStyleDraft}
+                        onChange={(e) =>
+                          setWaNudgeStyleDraft(e.target.value as CoachNudgeStyle)
+                        }
+                        className="ml-input mt-1 !py-1.5 !text-xs"
+                      >
+                        <option value="smart_mix">Smart Mix (Recommended)</option>
+                        <option value="followups_actions">Follow-Ups &amp; Actions Only</option>
+                        <option value="reflections_gifts">Reflections &amp; Highlight Gifts</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-ink-700">
+                        Quiet Hours (WAT · Never Disturbs)
+                      </label>
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <input
+                          type="time"
+                          value={waQuietStartDraft}
+                          onChange={(e) => setWaQuietStartDraft(e.target.value)}
+                          className="ml-input !py-1.5 !text-xs"
+                        />
+                        <span className="text-[11px] text-ink-400">to</span>
+                        <input
+                          type="time"
+                          value={waQuietEndDraft}
+                          onChange={(e) => setWaQuietEndDraft(e.target.value)}
+                          className="ml-input !py-1.5 !text-xs"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-ink-700">
+                    <input
+                      type="checkbox"
+                      checked={waNudgeVoiceDraft}
+                      onChange={(e) => setWaNudgeVoiceDraft(e.target.checked)}
+                      className="rounded border-ink-300"
+                    />
+                    Also attach a short Neural Voice Note when Coach nudges inside 24h window
+                  </label>
+
+                  {(waMutedUntilMs > Date.now() || waUnansweredNudges >= 2) && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200">
+                      <span>
+                        {waMutedUntilMs > Date.now()
+                          ? "🔕 Nudges currently muted."
+                          : "⏸️ Auto-paused after 2 unanswered nudges."}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleResumeNudges()}
+                        className="font-bold underline hover:opacity-80"
+                      >
+                        Resume Now
+                      </button>
+                    </div>
+                  )}
+
+                  {waPendingFollowUps.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10.5px] font-semibold uppercase tracking-wide text-ink-500">
+                        Coach&apos;s Active Follow-Up Memory ({waPendingFollowUps.length})
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {waPendingFollowUps.map((f) => (
+                          <span
+                            key={f.id}
+                            title={f.context}
+                            className="inline-flex items-center gap-1 rounded-full border ml-hairline bg-surface px-2.5 py-0.5 text-[10.5px] font-medium text-ink-700"
+                          >
+                            {f.topic}
+                            <button
+                              type="button"
+                              onClick={() => void handleDismissFollowUp(f.id)}
+                              aria-label={`Dismiss ${f.topic}`}
+                              className="text-ink-400 hover:text-red-600"
+                            >
+                              <X size={10} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-ink-500">
+                    <span>
+                      Today: <strong>{waNudgesToday}</strong>/{waNudgeModeDraft === "active" ? 3 : 1} nudges sent · Text &ldquo;pause nudges&rdquo; anytime on WhatsApp
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <Button type="submit" size="sm" variant="primary" disabled={waSaving}>
                 <Check size={13} />
-                {waSaving ? "Saving…" : "Save WhatsApp Settings"}
+                {waSaving ? "Saving…" : "Save Settings"}
               </Button>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!waStatus?.configured || waTesting !== null}
+                  onClick={() => void handleSendSmartNudgeNow()}
+                >
+                  <Zap size={12} className="text-amber-500" />
+                  {waTesting === "nudge" ? "Scanning…" : "Smart Nudge Now"}
+                </Button>
                 <Button
                   type="button"
                   size="sm"
@@ -2157,8 +2491,34 @@ function CoachHubWorkspace() {
               )}
             </div>
           ) : (
-            <div className="space-y-2 rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-700">
-              <div className="font-semibold text-ink-900">
+            <div className="space-y-2.5 rounded-xl border ml-hairline bg-parchment-50 p-3.5 text-xs text-ink-700">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-ink-900">
+                  Admin · Meta Utility Template (&gt;24h Re-Engagement)
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!waStatus?.configured || waTemplateLoading}
+                  onClick={() => void handleSetupUtilityTemplate()}
+                >
+                  {waTemplateLoading
+                    ? "Checking…"
+                    : waStatus?.utilityTemplate?.status === "APPROVED"
+                      ? "✅ Template Approved"
+                      : "Create / Check Template"}
+                </Button>
+              </div>
+              <p className="text-[11px] text-ink-600">
+                Template <code className="font-mono">library_coach_followup</code>:{" "}
+                <strong>{waStatus?.utilityTemplate?.status || "NOT CHECKED"}</strong>
+                {waStatus?.utilityTemplate?.error
+                  ? ` (${waStatus.utilityTemplate.error})`
+                  : " — unlocks proactive check-ins with [Yes, let's talk] button even after >24h silence."}
+              </p>
+
+              <div className="border-t ml-hairline pt-2 font-semibold text-ink-900">
                 Admin · Meta WhatsApp Cloud Webhook
               </div>
               <div className="flex items-center gap-2">

@@ -130,6 +130,16 @@ rules_version = '2';
 //   - coach_voice: string | null (optional, <= 64 chars)
 //   - coach_nickname: string | null (optional, <= 64 chars)
 //   - whatsapp_voice_mode: "on_voice" | "always" | "text_only" (optional enum)
+//   - nudge_mode: "off" | "gentle" | "active" (optional enum)
+//   - nudge_style: "smart_mix" | "followups_actions" | "reflections_gifts" (optional enum)
+//   - nudge_voice: bool | null (optional)
+//   - nudge_quiet_start, nudge_quiet_end: string | null (optional, <= 16 chars, e.g. "22:30" / "06:30")
+//   - nudge_muted_until_ms, last_user_whatsapp_at_ms, last_nudge_at_ms: number | null (optional, >= 0)
+//   - nudges_today_ymd: string | null (optional, <= 16 chars)
+//   - nudges_today_count: number | null (optional, 0..20)
+//   - unanswered_nudges: number | null (optional, 0..50)
+//   - pending_followups: list | null (optional, <= 30 items)
+//   - pending_nudge_draft: map | null (optional, <= 10 keys; bounded draft metadata)
 //   - messages: list (optional, <= 1000 items)
 //   - created_at (immutable), updated_at: timestamp | null (optional)
 //
@@ -849,8 +859,18 @@ service cloud.firestore {
         && isOptionalTimestamp(data, "updated_at");
     }
 
+    function isValidPendingNudgeDraft(draft) {
+      return draft is map
+        && draft.keys().size() <= 10
+        && isOptionalString(draft, "message", 10000)
+        && isOptionalString(draft, "signal_kind", 64)
+        && isOptionalString(draft, "signal_summary", 2000)
+        && isOptionalString(draft, "followup_id", 200)
+        && isOptionalMinNumber(draft, "created_at_ms", 0);
+    }
+
     function isValidAccountabilityThread(data) {
-      return data.keys().size() <= 20
+      return data.keys().size() <= 35
         && hasOnlyAllowedWriteKeys([
           "user_id",
           "active_commitment",
@@ -860,6 +880,19 @@ service cloud.firestore {
           "coach_voice",
           "coach_nickname",
           "whatsapp_voice_mode",
+          "nudge_mode",
+          "nudge_style",
+          "nudge_voice",
+          "nudge_quiet_start",
+          "nudge_quiet_end",
+          "nudge_muted_until_ms",
+          "last_user_whatsapp_at_ms",
+          "last_nudge_at_ms",
+          "nudges_today_ymd",
+          "nudges_today_count",
+          "unanswered_nudges",
+          "pending_followups",
+          "pending_nudge_draft",
           "messages",
           "created_at",
           "updated_at"
@@ -872,6 +905,21 @@ service cloud.firestore {
         && isOptionalString(data, "coach_voice", 64)
         && isOptionalString(data, "coach_nickname", 64)
         && isOptionalEnum(data, "whatsapp_voice_mode", ["on_voice", "always", "text_only"])
+        && isOptionalEnum(data, "nudge_mode", ["off", "gentle", "active"])
+        && isOptionalEnum(data, "nudge_style", ["smart_mix", "followups_actions", "reflections_gifts"])
+        && isOptionalBool(data, "nudge_voice")
+        && isOptionalString(data, "nudge_quiet_start", 16)
+        && isOptionalString(data, "nudge_quiet_end", 16)
+        && isOptionalMinNumber(data, "nudge_muted_until_ms", 0)
+        && isOptionalMinNumber(data, "last_user_whatsapp_at_ms", 0)
+        && isOptionalMinNumber(data, "last_nudge_at_ms", 0)
+        && isOptionalString(data, "nudges_today_ymd", 16)
+        && isOptionalNumberRange(data, "nudges_today_count", 0, 20)
+        && isOptionalNumberRange(data, "unanswered_nudges", 0, 50)
+        && isOptionalList(data, "pending_followups", 30)
+        && (!("pending_nudge_draft" in data)
+          || data.pending_nudge_draft == null
+          || isValidPendingNudgeDraft(data.pending_nudge_draft))
         && isOptionalList(data, "messages", 1000)
         && isOptionalTimestamp(data, "created_at")
         && isOptionalTimestamp(data, "updated_at");

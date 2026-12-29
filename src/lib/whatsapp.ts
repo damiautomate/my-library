@@ -539,3 +539,223 @@ export async function downloadWhatsAppMedia(
     mimeType: meta.mime_type || "audio/ogg",
   };
 }
+
+export const COACH_UTILITY_TEMPLATE_NAME = "library_coach_followup";
+
+/**
+ * Send an approved Meta WhatsApp Utility Template (required to re-engage a user
+ * cleanly when > 24 hours have passed since their last inbound WhatsApp message).
+ */
+export async function sendWhatsAppTemplate(opts: {
+  toDigits: string;
+  templateName?: string;
+  languageCode?: string;
+  bodyParams: string[];
+}): Promise<{ ok: boolean; messageId?: string; error?: string }> {
+  const { accessToken, phoneNumberId } = getWhatsAppConfig();
+  if (!accessToken || !phoneNumberId) {
+    return { ok: false, error: "WhatsApp Cloud API is not configured yet." };
+  }
+  const to = normalizePhoneDigits(opts.toDigits);
+  if (to.length < 7) return { ok: false, error: "Invalid WhatsApp recipient phone number." };
+
+  const cleanParams = opts.bodyParams.map((p) => ({
+    type: "text",
+    text: String(p || "your reading plan")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s{2,}/g, " ")
+      .trim()
+      .slice(0, 120),
+  }));
+
+  const res = await fetch(
+    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to,
+        type: "template",
+        template: {
+          name: opts.templateName || COACH_UTILITY_TEMPLATE_NAME,
+          language: { code: opts.languageCode || "en_US" },
+          components: [
+            {
+              type: "body",
+              parameters: cleanParams,
+            },
+          ],
+        },
+      }),
+    },
+  );
+  const data = (await res.json().catch(() => ({}))) as {
+    messages?: Array<{ id?: string }>;
+    error?: { message?: string };
+  };
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: data.error?.message || `Template send failed (HTTP ${res.status})`,
+    };
+  }
+  return { ok: true, messageId: data.messages?.[0]?.id };
+}
+
+/**
+ * Inspect (and optionally create via Meta Graph API!) the clean Utility Template
+ * `library_coach_followup` on the WABA so proactive nudges work even after >24h silence.
+ */
+export async function ensureCoachUtilityTemplate(
+  createIfMissing = false,
+  businessIdHint?: string,
+): Promise<{
+  ok: boolean;
+  templateName: string;
+  status: "APPROVED" | "PENDING" | "REJECTED" | "MISSING" | "UNKNOWN";
+  id?: string;
+  created?: boolean;
+  error?: string;
+}> {
+  const { accessToken } = getWhatsAppConfig();
+  if (!accessToken) {
+    return {
+      ok: false,
+      templateName: COACH_UTILITY_TEMPLATE_NAME,
+      status: "UNKNOWN",
+      error: "Missing WHATSAPP_ACCESS_TOKEN",
+    };
+  }
+  const sub = await inspectWabaSubscription(false, businessIdHint);
+  const wabaId = sub.wabaId;
+  if (!wabaId) {
+    return {
+      ok: false,
+      templateName: COACH_UTILITY_TEMPLATE_NAME,
+      status: "UNKNOWN",
+      error: sub.error || "Could not determine WABA ID",
+    };
+  }
+
+  try {
+    const listRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/message_templates?name=${encodeURIComponent(COACH_UTILITY_TEMPLATE_NAME)}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        cache: "no-store",
+      },
+    );
+    const listData = (await listRes.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string; name?: string; status?: string; category?: string }>;
+      error?: { message?: string };
+    };
+    if (!listRes.ok) {
+      return {
+        ok: false,
+        templateName: COACH_UTILITY_TEMPLATE_NAME,
+        status: "UNKNOWN",
+        error: listData.error?.message || `Template list failed (HTTP ${listRes.status})`,
+      };
+    }
+
+    const existing = (listData.data ?? []).find(
+      (t) => t.name === COACH_UTILITY_TEMPLATE_NAME,
+    );
+    if (existing) {
+      const st = String(existing.status || "UNKNOWN").toUpperCase();
+      return {
+        ok: true,
+        templateName: COACH_UTILITY_TEMPLATE_NAME,
+        status:
+          st === "APPROVED" || st === "PENDING" || st === "REJECTED"
+            ? st
+            : "UNKNOWN",
+        id: existing.id,
+        created: false,
+      };
+    }
+
+    if (!createIfMissing) {
+      return {
+        ok: true,
+        templateName: COACH_UTILITY_TEMPLATE_NAME,
+        status: "MISSING",
+        created: false,
+      };
+    }
+
+    // Create a clean, strictly Meta-compliant UTILITY template with Quick-Reply buttons
+    const createRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(wabaId)}/message_templates`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          name: COACH_UTILITY_TEMPLATE_NAME,
+          language: "en_US",
+          category: "UTILITY",
+          components: [
+            {
+              type: "BODY",
+              text: "Hi {{1}}, quick reading accountability update: {{2}}. Would you like to check in now?",
+              example: {
+                body_text: [
+                  [
+                    "Damilare",
+                    "You are near completion on your current book and have an open reading follow-up",
+                  ],
+                ],
+              },
+            },
+            {
+              type: "BUTTONS",
+              buttons: [
+                { type: "QUICK_REPLY", text: "Yes, let's talk" },
+                { type: "QUICK_REPLY", text: "Later today" },
+              ],
+            },
+          ],
+        }),
+      },
+    );
+    const createData = (await createRes.json().catch(() => ({}))) as {
+      id?: string;
+      status?: string;
+      error?: { message?: string; error_user_msg?: string };
+    };
+    if (!createRes.ok) {
+      return {
+        ok: false,
+        templateName: COACH_UTILITY_TEMPLATE_NAME,
+        status: "MISSING",
+        error:
+          createData.error?.error_user_msg ||
+          createData.error?.message ||
+          `Template creation failed (HTTP ${createRes.status})`,
+      };
+    }
+    const st = String(createData.status || "PENDING").toUpperCase();
+    return {
+      ok: true,
+      templateName: COACH_UTILITY_TEMPLATE_NAME,
+      status: st === "APPROVED" ? "APPROVED" : "PENDING",
+      id: createData.id,
+      created: true,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      templateName: COACH_UTILITY_TEMPLATE_NAME,
+      status: "UNKNOWN",
+      error: err instanceof Error ? err.message : "Template API error",
+    };
+  }
+}
