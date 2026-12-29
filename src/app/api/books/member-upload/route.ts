@@ -3,6 +3,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { verifyRequestUser } from "@/lib/server-auth";
 import { classifyBook } from "@/lib/ai/classify";
+import { fetchBookBytes } from "@/lib/chunked-file";
 import { extractPdfMetaFromBuffer } from "@/lib/pdf-extract";
 import { cleanIsbn, isValidIsbn, lookupIsbn } from "@/lib/isbn-lookup";
 import {
@@ -150,16 +151,13 @@ export async function POST(req: NextRequest) {
 
   if (pdfUrl && (pageCount === 0 || (!sampleText && !body.alreadyAiFilled) || smartOutline.length === 0)) {
     try {
-      const pdfRes = await fetch(pdfUrl, { cache: "no-store" });
-      if (pdfRes.ok) {
-        const ab = await pdfRes.arrayBuffer();
-        const meta = await extractPdfMetaFromBuffer(new Uint8Array(ab), 25);
-        if (pageCount === 0 && meta.pageCount > 0) pageCount = meta.pageCount;
-        if (smartOutline.length === 0 && meta.outline.length > 0) {
-          smartOutline = meta.outline.slice(0, 250);
-        }
-        if (!sampleText && meta.text) sampleText = meta.text.slice(0, 35_000);
+      const pdfBytes = await fetchBookBytes(pdfUrl);
+      const meta = await extractPdfMetaFromBuffer(pdfBytes, 25);
+      if (pageCount === 0 && meta.pageCount > 0) pageCount = meta.pageCount;
+      if (smartOutline.length === 0 && meta.outline.length > 0) {
+        smartOutline = meta.outline.slice(0, 250);
       }
+      if (!sampleText && meta.text) sampleText = meta.text.slice(0, 35_000);
     } catch (err) {
       console.warn(
         "[member-upload] PDF server extraction skipped:",

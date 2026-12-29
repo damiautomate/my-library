@@ -22,6 +22,7 @@ import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { useAuth } from "@/contexts/AuthContext";
 import { clearPublishedBooksCache, newBookId } from "@/lib/books";
+import { MAX_BYTES, uploadFile } from "@/lib/cloudinary";
 import {
   LIFE_DOMAINS,
   LIFE_STAGES,
@@ -539,8 +540,11 @@ function MemberUploadWorkspace() {
       setError("Only PDF or EPUB files are supported.");
       return;
     }
-    if (bookFile.size > 10 * 1024 * 1024) {
-      setError("File must be 10 MB or smaller for cloud upload.");
+    const maxBytes = isPdf ? MAX_BYTES.pdf : MAX_BYTES.epub;
+    if (bookFile.size > maxBytes) {
+      setError(
+        `File is too large. Max for ${isPdf ? "PDF" : "EPUB"} is ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+      );
       return;
     }
 
@@ -552,16 +556,17 @@ function MemberUploadWorkspace() {
         ? `my-library/books/${bookId}`
         : `my-library/member-books/${firebaseUser.uid}/${bookId}`;
 
-      setStage(`Uploading ${isPdf ? "PDF" : "EPUB"}…`);
-      const ext = isPdf ? "pdf" : "epub";
-      const uploadedFile = await signedUploadToCloudinary(
-        token,
-        bookFile,
-        bookFile.name,
-        `${baseFolder}/${ext}`,
-        `${bookId}-${Date.now()}.${ext}`,
-        "raw",
-      );
+      const kind = isPdf ? "pdf" : "epub";
+      setStage(`Uploading ${kind.toUpperCase()}… 0%`);
+      const uploadedFile = await uploadFile({
+        file: bookFile,
+        kind,
+        bookId,
+        folderOverride: `${baseFolder}/${kind}`,
+        onProgress: (pct) => {
+          setStage(`Uploading ${kind.toUpperCase()}… ${pct}%`);
+        },
+      });
 
       // Cover priority: custom user cover > auto-rendered Page-1 PDF cover > ISBN cover from AI Fill
       let finalCoverUrl = aiData.isbnCoverUrl || "";
@@ -685,7 +690,7 @@ function MemberUploadWorkspace() {
         {/* Book file picker */}
         <div>
           <label className="block text-xs font-semibold text-ink-800">
-            Book File (PDF or EPUB, up to 10 MB) *
+            Book File (PDF up to 200 MB · EPUB up to 100 MB) *
           </label>
           <label className="mt-1.5 flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-dashed border-ink-400/45 bg-parchment-50 px-4 py-4 transition-colors hover:border-oxblood-600/50 hover:bg-parchment-100/70">
             <div className="flex min-w-0 items-center gap-3">

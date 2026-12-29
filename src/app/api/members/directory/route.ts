@@ -21,10 +21,14 @@ export async function GET(req: NextRequest) {
     const data = d.data() ?? {};
     if (data.disabled === true) continue;
     const rawName = String(data.display_name || "Member").trim();
-    const cleanName = rawName.includes("@") ? rawName.split("@")[0] : rawName;
+    const baseName = rawName.includes("@") ? rawName.split("@")[0] : rawName;
+    const stripped = baseName.replace(/\.(biz|com|org|net|io|ng)$/i, "").trim();
+    const cleanName = stripped
+      ? stripped.charAt(0).toUpperCase() + stripped.slice(1)
+      : "Member";
     members.push({
       uid: d.id,
-      display_name: cleanName || "Member",
+      display_name: cleanName,
       role: data.role === "admin" ? "admin" : "member",
     });
   }

@@ -1,4 +1,5 @@
 import "server-only";
+import { fetchBookBytes } from "@/lib/chunked-file";
 
 const MAX_PAGES_DEFAULT = 25;
 const MAX_CHARS = 50_000;
@@ -6,29 +7,21 @@ const MAX_CHARS = 50_000;
 /**
  * Extract the first N pages of a PDF as plain text.
  * Used to ground the AI classifier in the actual book contents.
- *
- * Returns an empty string on any failure — callers should fall back to
- * title-only classification rather than crashing.
+ * Supports both single-file and chunked `.mlchunk.json` books transparently.
  */
 export async function extractPdfText(
   pdfUrl: string,
   maxPages = MAX_PAGES_DEFAULT,
 ): Promise<string> {
   try {
-    // Pull the PDF bytes from Cloudinary (or wherever).
-    const r = await fetch(pdfUrl, { cache: "no-store" });
-    if (!r.ok) {
-      console.warn(`[pdf-extract] fetch failed: ${r.status} ${pdfUrl}`);
-      return "";
-    }
-    const ab = await r.arrayBuffer();
+    const bytes = await fetchBookBytes(pdfUrl);
 
     // Dynamic import so this doesn't get bundled into client builds. The
     // legacy build is Node-compatible and doesn't need a worker.
     const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
 
     const loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(ab),
+      data: bytes,
       useWorkerFetch: false,
       isEvalSupported: false,
       useSystemFonts: true,
@@ -413,13 +406,11 @@ function stripRunningHeadersFooters(pages: PdfPage[]): PdfPage[] {
  * Caller should give it a generous timeout.
  */
 export async function extractPdfFull(pdfUrl: string): Promise<ExtractedPdf> {
-  const r = await fetch(pdfUrl, { cache: "no-store" });
-  if (!r.ok) throw new Error(`Fetch failed: ${r.status}`);
-  const ab = await r.arrayBuffer();
+  const bytes = await fetchBookBytes(pdfUrl);
 
   const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
   const doc = await pdfjs.getDocument({
-    data: new Uint8Array(ab),
+    data: bytes,
     useWorkerFetch: false,
     isEvalSupported: false,
     useSystemFonts: true,

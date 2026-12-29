@@ -27,9 +27,9 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  let body: { docId?: string };
+  let body: { docId?: string; partCount?: number };
   try {
-    body = (await req.json()) as { docId?: string };
+    body = (await req.json()) as { docId?: string; partCount?: number };
   } catch {
     body = {};
   }
@@ -40,6 +40,10 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
+  const partCount = Math.max(
+    1,
+    Math.min(30, Math.round(Number(body.partCount ?? 1) || 1)),
+  );
 
   // Reuse existing bookId if this desktop_doc_id already exists, else reserve one
   const existingSnap = await adminDb
@@ -52,7 +56,8 @@ export async function POST(req: NextRequest) {
     : existingSnap.docs[0].id;
 
   const folder = `my-library/books/${bookId}/pdf`;
-  const publicId = `${bookId}-desktop-${Date.now()}.pdf`;
+  const stamp = Date.now();
+  const publicId = `${bookId}-desktop-${stamp}.pdf`;
   const timestamp = Math.floor(Date.now() / 1000);
 
   cloudinary.config({
@@ -62,14 +67,23 @@ export async function POST(req: NextRequest) {
     secure: true,
   });
 
-  const signature = cloudinary.utils.api_sign_request(
-    {
-      folder,
-      public_id: publicId,
-      timestamp,
-    },
-    apiSecret,
-  );
+  const signOne = (pid: string) =>
+    cloudinary.utils.api_sign_request({ folder, public_id: pid, timestamp }, apiSecret);
+
+  const signature = signOne(publicId);
+
+  // Optional multi-part signatures for >9 MB PDFs (chunked into 8 MB raw parts + .mlchunk.json manifest)
+  let parts: Array<{ public_id: string; signature: string }> | undefined;
+  let manifest: { public_id: string; signature: string } | undefined;
+  if (partCount > 1) {
+    parts = [];
+    for (let i = 0; i < partCount; i++) {
+      const pid = `${bookId}-desktop-${stamp}-p${String(i).padStart(3, "0")}.bin`;
+      parts.push({ public_id: pid, signature: signOne(pid) });
+    }
+    const manifestPid = `${bookId}-desktop-${stamp}.mlchunk.json`;
+    manifest = { public_id: manifestPid, signature: signOne(manifestPid) };
+  }
 
   return NextResponse.json({
     ok: true,
@@ -82,5 +96,6 @@ export async function POST(req: NextRequest) {
     public_id: publicId,
     resource_type: "raw",
     upload_url: `https://api.cloudinary.com/v1_1/${cloudName}/raw/upload`,
+    ...(parts ? { parts, manifest } : {}),
   });
 }

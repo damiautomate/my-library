@@ -46,7 +46,7 @@ const KIND_META: Record<
     label: "EPUB",
     accept: "application/epub+zip,.epub",
     icon: BookOpen,
-    hint: "Up to 50 MB",
+    hint: "Up to 100 MB",
   },
   audio: {
     label: "Audio summary",
@@ -58,7 +58,7 @@ const KIND_META: Record<
     label: "Cover image",
     accept: "image/*",
     icon: ImageIcon,
-    hint: "JPG/PNG/WebP, up to 5 MB",
+    hint: "JPG/PNG/WebP, up to 10 MB",
   },
 };
 

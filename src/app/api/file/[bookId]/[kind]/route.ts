@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/admin";
 import { verifyRequestUser, verifyShareGrant } from "@/lib/server-auth";
+import {
+  isChunkedManifestUrl,
+  streamChunkedBookResponse,
+} from "@/lib/chunked-file";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -122,6 +126,30 @@ export async function GET(
   }
 
   const range = req.headers.get("range");
+  const wantsDownload = req.nextUrl.searchParams.get("dl") === "1";
+  const downloadHeaders: Record<string, string> = {};
+  if (wantsDownload) {
+    const title = (book.title as string) || "book";
+    const ext = kind === "audio" ? "mp3" : kind;
+    const filename = `${title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 60)}.${ext}`;
+    downloadHeaders["Content-Disposition"] = `attachment; filename="${filename}"`;
+  }
+
+  // Transparently stream chunked >10 MB books with full HTTP 206 byte-range support!
+  if (isChunkedManifestUrl(fileUrl)) {
+    try {
+      return await streamChunkedBookResponse({
+        manifestUrl: fileUrl,
+        rangeHeader: range,
+        contentType: CONTENT_TYPES[kind],
+        extraHeaders: downloadHeaders,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return NextResponse.json({ error: `Chunked stream failed: ${msg}` }, { status: 502 });
+    }
+  }
+
   const upstreamHeaders: Record<string, string> = {};
   if (range) upstreamHeaders.Range = range;
 
@@ -146,13 +174,8 @@ export async function GET(
   if (acceptRanges) headers.set("Accept-Ranges", acceptRanges);
   const contentRange = upstream.headers.get("content-range");
   if (contentRange) headers.set("Content-Range", contentRange);
-
-  const wantsDownload = req.nextUrl.searchParams.get("dl") === "1";
-  if (wantsDownload) {
-    const title = (book.title as string) || "book";
-    const ext = kind === "audio" ? "mp3" : kind;
-    const filename = `${title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 60)}.${ext}`;
-    headers.set("Content-Disposition", `attachment; filename="${filename}"`);
+  for (const [k, v] of Object.entries(downloadHeaders)) {
+    headers.set(k, v);
   }
 
   return new NextResponse(upstream.body, {
