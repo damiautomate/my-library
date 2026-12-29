@@ -18,6 +18,25 @@ function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ab, bb);
 }
 
+let cachedRelayHash: { hash: string; at: number } | null = null;
+const RELAY_HASH_TTL_MS = 10 * 60 * 1000;
+
+async function hasValidRelayToken(rawToken: string): Promise<boolean> {
+  const clean = rawToken.trim();
+  if (clean.length < 8) return false;
+  const providedHash = crypto.createHash("sha256").update(clean, "utf8").digest("hex");
+  if (!cachedRelayHash || Date.now() - cachedRelayHash.at > RELAY_HASH_TTL_MS) {
+    try {
+      const snap = await adminDb.doc("settings/desktop_sync").get();
+      const h = String(snap.data()?.nudge_relay_token_hash || "").trim();
+      cachedRelayHash = { hash: h, at: Date.now() };
+    } catch {
+      return false;
+    }
+  }
+  return Boolean(cachedRelayHash.hash && safeEqual(providedHash, cachedRelayHash.hash));
+}
+
 function hasValidCronSecret(req: NextRequest): boolean {
   const provided = (
     req.headers.get("x-cron-secret") ||
@@ -50,7 +69,7 @@ async function runSweep(opts: { dryRun?: boolean }): Promise<NextResponse> {
         f &&
         f.status === "pending" &&
         Boolean(f.user_requested) &&
-        Number(f.due_at_ms || 0) <= now + 2 * 60_000,
+        Number(f.due_at_ms || 0) <= now + 45_000,
     );
   });
 
@@ -135,8 +154,12 @@ export async function POST(req: NextRequest) {
     return runSweep({ dryRun: Boolean(body.dryRun) });
   }
 
-  // Path 2: Desktop / Render Sync Token (hourly Render backup OR admin verification)
-  if (req.headers.get("x-sync-token")) {
+  // Path 2: Desktop / Render Sync Token (60-sec Render heartbeat OR admin verification)
+  const syncHeader = (req.headers.get("x-sync-token") || "").trim();
+  if (syncHeader) {
+    if (await hasValidRelayToken(syncHeader)) {
+      return runSweep({ dryRun: Boolean(body.dryRun) });
+    }
     const syncAuth = await verifyDesktopSyncRequest(req);
     if (syncAuth instanceof NextResponse) return syncAuth;
     if (body.singleUser || body.forceNow) {
@@ -179,7 +202,11 @@ export async function GET(req: NextRequest) {
     return runSweep({ dryRun });
   }
   const qTok = (req.nextUrl.searchParams.get("token") || "").trim();
-  if (req.headers.get("x-sync-token") || qTok) {
+  const tokHeader = (req.headers.get("x-sync-token") || qTok).trim();
+  if (tokHeader) {
+    if (await hasValidRelayToken(tokHeader)) {
+      return runSweep({ dryRun });
+    }
     const authReq = qTok
       ? new NextRequest(req.url, { headers: { "x-sync-token": qTok } })
       : req;

@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
@@ -248,6 +249,7 @@ export async function POST(req: NextRequest) {
     action?: string;
     pin?: string;
     businessId?: string;
+    relayToken?: string;
     whatsappPhone?: string;
     coachVoice?: string;
     coachNickname?: string;
@@ -284,6 +286,22 @@ export async function POST(req: NextRequest) {
       body.businessId || "4080371052176460",
     );
     return NextResponse.json(tpl, { status: tpl.ok ? 200 : 502 });
+  }
+  if (body.action === "register_relay_token") {
+    if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
+    const raw = String(body.relayToken || "").trim();
+    if (raw.length < 8) {
+      return NextResponse.json({ error: "Invalid relay token" }, { status: 400 });
+    }
+    const hash = crypto.createHash("sha256").update(raw, "utf8").digest("hex");
+    await adminDb.doc("settings/desktop_sync").set(
+      {
+        nudge_relay_token_hash: hash,
+        updated_at: FieldValue.serverTimestamp(),
+      },
+      { merge: true },
+    );
+    return NextResponse.json({ ok: true, registered: true });
   }
   if (body.action === "dedupe_thread") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });

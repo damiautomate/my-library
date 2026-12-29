@@ -411,6 +411,15 @@ export async function POST(req: NextRequest) {
         persistThread: true,
       });
 
+      // Wake the Render 60-second heartbeat companion immediately whenever a check-in is scheduled!
+      if (structured.scheduleFollowUp) {
+        const renderUrl = (
+          process.env.RENDER_HEARTBEAT_URL ||
+          "https://chapter-reader-studio.onrender.com"
+        ).replace(/\/+$/, "");
+        void fetch(`${renderUrl}/health`, { cache: "no-store" }).catch(() => {});
+      }
+
       // 1. Send the text reply IMMEDIATELY so a slow/hanging TTS socket can NEVER block or drop your reply!
       const sendRes = await sendWhatsAppText(sender, finalReplyText);
       if (!sendRes.ok) {

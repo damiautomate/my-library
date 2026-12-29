@@ -330,7 +330,7 @@ export async function evaluateUserNudgeSignals(
       f &&
       f.status === "pending" &&
       Boolean(f.user_requested) &&
-      Number(f.due_at_ms || 0) <= now + 2 * 60_000,
+      Number(f.due_at_ms || 0) <= now + 45_000,
   );
   const hasDueImplicit = rawFups.some(
     (f) =>
@@ -449,7 +449,7 @@ export async function evaluateUserNudgeSignals(
 
   // Separate explicit user-scheduled check-ins vs implicit Dot-style follow-ups
   const dueUserScheduled = ctx.pendingFollowUps
-    .filter((f) => f.status === "pending" && f.user_requested && f.due_at_ms <= now + 2 * 60_000)
+    .filter((f) => f.status === "pending" && f.user_requested && f.due_at_ms <= now + 45_000)
     .sort((a, b) => a.due_at_ms - b.due_at_ms);
 
   const dueImplicitFollowUps = ctx.pendingFollowUps
