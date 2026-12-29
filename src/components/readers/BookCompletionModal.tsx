@@ -30,7 +30,53 @@ interface BookCompletionModalProps {
   book: Book;
   userId: string;
   progress: ReadingProgressDoc | null;
+  onDraftSaved?: (reflection: CompletionReflection) => void;
   onCompleted?: (reflection: CompletionReflection) => void;
+}
+
+function localDraftKey(userId: string, bookId: string): string {
+  return `ml.reflectionDraft.${userId}.${bookId}`;
+}
+
+function readLocalDraft(userId: string, bookId: string): CompletionReflection | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(localDraftKey(userId, bookId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CompletionReflection;
+    if (
+      parsed &&
+      (parsed.core_thesis?.trim() ||
+        parsed.lessons_learned?.trim() ||
+        parsed.action_commitments?.trim())
+    ) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function writeLocalDraft(userId: string, bookId: string, refl: CompletionReflection): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(localDraftKey(userId, bookId), JSON.stringify(refl));
+  } catch {}
+}
+
+function clearLocalDraft(userId: string, bookId: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(localDraftKey(userId, bookId));
+  } catch {}
+}
+
+function hasAnyReflectionText(r?: CompletionReflection | null): boolean {
+  if (!r) return false;
+  return Boolean(
+    r.core_thesis?.trim() ||
+      r.lessons_learned?.trim() ||
+      r.action_commitments?.trim(),
+  );
 }
 
 export function BookCompletionModal({
@@ -39,6 +85,7 @@ export function BookCompletionModal({
   book,
   userId,
   progress,
+  onDraftSaved,
   onCompleted,
 }: BookCompletionModalProps) {
   const [notes, setNotes] = useState<Note[]>([]);
@@ -50,12 +97,14 @@ export function BookCompletionModal({
   const [actionCommitments, setActionCommitments] = useState("");
   const [pushActionsToCoach, setPushActionsToCoach] = useState(true);
   const [rating, setRating] = useState<number | null>(null);
-  const [draftStatus, setDraftStatus] = useState<"idle" | "saving" | "saved">("idle");
+  const [draftStatus, setDraftStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [closingDraft, setClosingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const hydratedRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const appliedTimestampRef = useRef<number>(-1);
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Subscribe to all highlights, boxes, notes & action items for this book while modal is open
@@ -64,46 +113,130 @@ export function BookCompletionModal({
     return watchBookNotes(userId, book.id, setNotes);
   }, [open, userId, book.id]);
 
-  // Hydrate existing reflection / draft once per open
+  // Reset tracking flags whenever the modal closes or switches books
   useEffect(() => {
     if (!open) {
-      hydratedRef.current = false;
-      return;
+      dirtyRef.current = false;
+      appliedTimestampRef.current = -1;
+      setClosingDraft(false);
     }
-    if (hydratedRef.current) return;
-    hydratedRef.current = true;
-    const existing = progress?.completion_reflection;
-    setCoreThesis(existing?.core_thesis ?? "");
-    setLessonsLearned(existing?.lessons_learned ?? "");
-    setActionCommitments(existing?.action_commitments ?? "");
-    setRating(existing?.rating ?? progress?.rating ?? null);
-    setDraftStatus("idle");
-    setErrorMsg(null);
-  }, [open, progress]);
+  }, [open, book.id]);
 
-  // Auto-save draft silently (only after user types, debounced 2s)
+  // Hydrate cleanly from Firestore OR localStorage backup — NEVER locks onto empty while `progress` is still loading!
+  useEffect(() => {
+    if (!open || dirtyRef.current) return;
+    const cloudRefl = progress?.completion_reflection ?? null;
+    const localRefl = readLocalDraft(userId, book.id);
+
+    const cloudTs = Math.max(cloudRefl?.draft_updated_at ?? 0, cloudRefl?.completed_at ?? 0);
+    const localTs = Math.max(localRefl?.draft_updated_at ?? 0, localRefl?.completed_at ?? 0);
+
+    let chosen: CompletionReflection | null = null;
+    if (hasAnyReflectionText(cloudRefl) && hasAnyReflectionText(localRefl)) {
+      chosen = localTs > cloudTs ? localRefl : cloudRefl;
+    } else if (hasAnyReflectionText(cloudRefl)) {
+      chosen = cloudRefl;
+    } else if (hasAnyReflectionText(localRefl)) {
+      chosen = localRefl;
+    }
+
+    const chosenTs = Math.max(chosen?.draft_updated_at ?? 0, chosen?.completed_at ?? 0);
+    if (chosen && chosenTs !== appliedTimestampRef.current) {
+      appliedTimestampRef.current = chosenTs;
+      setCoreThesis(chosen.core_thesis ?? "");
+      setLessonsLearned(chosen.lessons_learned ?? "");
+      setActionCommitments(chosen.action_commitments ?? "");
+      setRating(chosen.rating ?? progress?.rating ?? null);
+      setDraftStatus("saved");
+      setErrorMsg(null);
+    } else if (appliedTimestampRef.current === -1) {
+      appliedTimestampRef.current = 0;
+      setCoreThesis("");
+      setLessonsLearned("");
+      setActionCommitments("");
+      setRating(progress?.rating ?? null);
+      setDraftStatus("idle");
+      setErrorMsg(null);
+    }
+  }, [open, progress, userId, book.id]);
+
+  const buildDraftPayload = (next: {
+    coreThesis: string;
+    lessonsLearned: string;
+    actionCommitments: string;
+    rating: number | null;
+  }): CompletionReflection => ({
+    core_thesis: next.coreThesis,
+    lessons_learned: next.lessonsLearned,
+    action_commitments: next.actionCommitments,
+    rating: next.rating,
+    draft_updated_at: Date.now(),
+    completed_at: progress?.completion_reflection?.completed_at ?? null,
+  });
+
+  // Auto-save draft: instant localStorage backup on every keystroke + debounced 1.2s Firestore cloud save
   const scheduleDraftSave = (next: {
     coreThesis: string;
     lessonsLearned: string;
     actionCommitments: string;
     rating: number | null;
   }) => {
+    dirtyRef.current = true;
+    const payload = buildDraftPayload(next);
+    writeLocalDraft(userId, book.id, payload);
     if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
     setDraftStatus("saving");
     draftTimerRef.current = setTimeout(() => {
-      void saveProgress(userId, book.id, {
-        completion_reflection: {
-          core_thesis: next.coreThesis,
-          lessons_learned: next.lessonsLearned,
-          action_commitments: next.actionCommitments,
-          rating: next.rating,
-          draft_updated_at: Date.now(),
-          completed_at: progress?.completion_reflection?.completed_at ?? null,
-        },
-      })
-        .then(() => setDraftStatus("saved"))
-        .catch(() => setDraftStatus("idle"));
-    }, 2000);
+      draftTimerRef.current = null;
+      void saveProgress(userId, book.id, { completion_reflection: payload })
+        .then(() => {
+          setDraftStatus("saved");
+          onDraftSaved?.(payload);
+        })
+        .catch((err) => {
+          console.error("[reflection] draft auto-save failed:", err);
+          setDraftStatus("error");
+        });
+    }, 1200);
+  };
+
+  // Explicit flush before closing so "Save Draft & Close" NEVER loses a single character!
+  const handleSaveDraftAndClose = async () => {
+    if (closingDraft || submitting) return;
+    if (draftTimerRef.current) {
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    const hasContent = Boolean(
+      coreThesis.trim() || lessonsLearned.trim() || actionCommitments.trim(),
+    );
+    if (!dirtyRef.current && !hasContent) {
+      onClose();
+      return;
+    }
+    const payload = buildDraftPayload({
+      coreThesis,
+      lessonsLearned,
+      actionCommitments,
+      rating,
+    });
+    if (hasContent) writeLocalDraft(userId, book.id, payload);
+    setClosingDraft(true);
+    setDraftStatus("saving");
+    try {
+      await saveProgress(userId, book.id, { completion_reflection: payload });
+      setDraftStatus("saved");
+      onDraftSaved?.(payload);
+      onClose();
+    } catch (err) {
+      console.error("[reflection] Save Draft & Close failed:", err);
+      setDraftStatus("error");
+      setErrorMsg(
+        "Saved locally on this device, but cloud sync hit a brief hiccup — click Save Draft & Close again to retry.",
+      );
+    } finally {
+      setClosingDraft(false);
+    }
   };
 
   useEffect(() => {
@@ -235,6 +368,7 @@ export function BookCompletionModal({
         }
       }
 
+      clearLocalDraft(userId, book.id);
       onCompleted?.(payload);
       onClose();
     } catch (err) {
@@ -252,7 +386,7 @@ export function BookCompletionModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="completion-modal-title"
-      onClick={onClose}
+      onClick={() => void handleSaveDraftAndClose()}
     >
       <div
         className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border ml-hairline bg-surface shadow-paper-lg"
@@ -288,8 +422,9 @@ export function BookCompletionModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
-            aria-label="Close"
+            onClick={() => void handleSaveDraftAndClose()}
+            disabled={closingDraft}
+            aria-label="Save draft and close"
             className="shrink-0 rounded-lg p-1.5 text-ink-500 hover:bg-parchment-100 hover:text-ink-900"
           >
             <X size={18} />
@@ -530,8 +665,10 @@ export function BookCompletionModal({
                 {draftStatus === "saving"
                   ? "Saving draft…"
                   : draftStatus === "saved"
-                    ? "✓ Draft saved"
-                    : ""}
+                    ? "✓ Draft saved to cloud & device"
+                    : draftStatus === "error"
+                      ? "Saved on device · cloud retry needed"
+                      : ""}
               </span>
             </div>
 
@@ -568,10 +705,11 @@ export function BookCompletionModal({
             )}
             <button
               type="button"
-              onClick={onClose}
-              className="rounded-xl border ml-hairline bg-surface px-3.5 py-2 text-xs font-semibold text-ink-700 hover:bg-parchment-100"
+              disabled={closingDraft || submitting}
+              onClick={() => void handleSaveDraftAndClose()}
+              className="rounded-xl border ml-hairline bg-surface px-3.5 py-2 text-xs font-semibold text-ink-700 hover:bg-parchment-100 disabled:opacity-50"
             >
-              Save Draft &amp; Close
+              {closingDraft ? "Saving Draft…" : "Save Draft & Close"}
             </button>
             <button
               type="button"

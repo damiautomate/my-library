@@ -63,6 +63,7 @@ interface DesktopBookPayload {
     coreThesis?: string;
     lessonsLearned?: string;
     actionCommitments?: string;
+    actions?: string;
     favoriteQuotes?: string;
     rating?: number;
     updatedAt?: number;
@@ -822,7 +823,7 @@ export async function POST(req: NextRequest) {
       writePatch.completion_reflection = {
         core_thesis: String(dRefl.coreThesis ?? "").slice(0, 20000),
         lessons_learned: String(dRefl.lessonsLearned ?? "").slice(0, 50000),
-        action_commitments: String(dRefl.actionCommitments ?? "").slice(0, 50000),
+        action_commitments: String(dRefl.actionCommitments ?? dRefl.actions ?? "").slice(0, 50000),
         favorite_quotes: String(dRefl.favoriteQuotes ?? "").slice(0, 50000),
         ...(typeof dRefl.rating === "number" ? { rating: dRefl.rating } : {}),
         draft_updated_at: dReflUpdatedMs || Date.now(),
@@ -836,10 +837,12 @@ export async function POST(req: NextRequest) {
       shouldWriteCloud = true;
     } else if (cloudReflWins && cloudRefl) {
       mergedReflCompletedMs = cReflCompletedMs;
+      const cloudActionsStr = String(cloudRefl.action_commitments ?? "");
       mergedDesktopRefl = {
         coreThesis: String(cloudRefl.core_thesis ?? ""),
         lessonsLearned: String(cloudRefl.lessons_learned ?? ""),
-        actionCommitments: String(cloudRefl.action_commitments ?? ""),
+        actionCommitments: cloudActionsStr,
+        actions: cloudActionsStr,
         favoriteQuotes: String(cloudRefl.favorite_quotes ?? ""),
         ...(typeof cloudRefl.rating === "number" ? { rating: cloudRefl.rating } : {}),
         updatedAt: Math.floor(cReflUpdatedMs / 1000),

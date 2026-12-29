@@ -854,7 +854,11 @@ function ReadContent() {
             </div>
             <Button variant="primary" onClick={() => setCompletionOpen(true)}>
               <Award size={14} className="mr-1.5" />
-              Complete Reflection
+              {progress?.completion_reflection?.lessons_learned?.trim() ||
+              progress?.completion_reflection?.core_thesis?.trim() ||
+              progress?.completion_reflection?.action_commitments?.trim()
+                ? "Continue Reflection Draft"
+                : "Complete Reflection"}
             </Button>
           </div>
         </div>
@@ -867,6 +871,16 @@ function ReadContent() {
         book={book}
         userId={firebaseUser.uid}
         progress={progress}
+        onDraftSaved={(reflection) => {
+          setProgress((prev) => ({
+            ...(prev ?? {
+              user_id: firebaseUser.uid,
+              book_id: book.id,
+              status: "currently_reading",
+            }),
+            completion_reflection: reflection,
+          }));
+        }}
         onCompleted={(reflection) => {
           setLivePct(100);
           setProgress((prev) => ({

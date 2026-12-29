@@ -338,9 +338,20 @@ function BookDetailContent() {
               onClick={() => handleShelf("paused")}
             />
             <ShelfBtn
-              label="Finish…"
+              label={
+                progress?.completion_reflection?.completed_at
+                  ? "Mastered ✓"
+                  : progress?.completion_reflection?.lessons_learned?.trim() ||
+                      progress?.completion_reflection?.core_thesis?.trim() ||
+                      progress?.completion_reflection?.action_commitments?.trim()
+                    ? "Reflection Draft"
+                    : "Finish…"
+              }
               icon={<CheckCircle2 size={11} />}
-              active={progress?.status === "finished"}
+              active={
+                progress?.status === "finished" ||
+                Boolean(progress?.completion_reflection?.completed_at)
+              }
               onClick={() => setShowFinish(true)}
               tone="forest"
             />
@@ -738,6 +749,74 @@ function BookDetailContent() {
         </div>
       </section>
 
+      {/* Saved Completion Reflection (Draft or Completed Mastery Synthesis!) */}
+      {firebaseUser &&
+        progress?.completion_reflection &&
+        Boolean(
+          progress.completion_reflection.core_thesis?.trim() ||
+            progress.completion_reflection.lessons_learned?.trim() ||
+            progress.completion_reflection.action_commitments?.trim(),
+        ) && (
+          <section className="grid grid-cols-1 gap-8 border-b ml-hairline py-10 md:grid-cols-12">
+            <div className="md:col-span-3">
+              <h2 className="font-mono text-[0.65rem] uppercase tracking-[0.25em] text-oxblood-700">
+                {progress.completion_reflection.completed_at
+                  ? "Mastery Reflection"
+                  : "Reflection Draft"}
+              </h2>
+              <p className="mt-1.5 inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold bg-amber-500/15 text-amber-800 dark:text-amber-200">
+                {progress.completion_reflection.completed_at
+                  ? "🏆 100% Completed"
+                  : "📝 Draft Saved"}
+              </p>
+              <div className="mt-3">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  onClick={() => setShowFinish(true)}
+                >
+                  {progress.completion_reflection.completed_at
+                    ? "Edit Reflection"
+                    : "Continue Reflection →"}
+                </Button>
+              </div>
+            </div>
+            <div className="md:col-span-9 space-y-4">
+              {progress.completion_reflection.core_thesis?.trim() && (
+                <div>
+                  <h3 className="font-mono text-[0.65rem] uppercase tracking-[0.18em] text-ink-500">
+                    Core Thesis
+                  </h3>
+                  <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-ink-900">
+                    {progress.completion_reflection.core_thesis.trim()}
+                  </p>
+                </div>
+              )}
+              {progress.completion_reflection.lessons_learned?.trim() && (
+                <div>
+                  <h3 className="font-mono text-[0.65rem] uppercase tracking-[0.18em] text-ink-500">
+                    Everything You Learned
+                  </h3>
+                  <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-ink-900">
+                    {progress.completion_reflection.lessons_learned.trim()}
+                  </p>
+                </div>
+              )}
+              {progress.completion_reflection.action_commitments?.trim() && (
+                <div>
+                  <h3 className="font-mono text-[0.65rem] uppercase tracking-[0.18em] text-ink-500">
+                    Action Commitments
+                  </h3>
+                  <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-ink-800">
+                    {progress.completion_reflection.action_commitments.trim()}
+                  </p>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
       {/* Reader's notes + highlights (member-private) */}
       {firebaseUser && (
         <ReaderNotesSection
@@ -790,6 +869,16 @@ function BookDetailContent() {
           book={book}
           userId={firebaseUser.uid}
           progress={progress}
+          onDraftSaved={(reflection) => {
+            setProgress((prev) => ({
+              ...(prev ?? {
+                user_id: firebaseUser.uid,
+                book_id: book.id,
+                status: "currently_reading",
+              }),
+              completion_reflection: reflection,
+            }));
+          }}
           onCompleted={(reflection) => {
             setProgress((prev) => ({
               ...(prev ?? { user_id: firebaseUser.uid, book_id: book.id, status: "finished" }),
