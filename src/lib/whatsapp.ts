@@ -8,6 +8,9 @@ export async function probeWhatsAppNumber(): Promise<{
   ok: boolean;
   displayPhone?: string;
   verifiedName?: string;
+  nameStatus?: string;
+  newDisplayName?: string;
+  newNameStatus?: string;
   status?: string;
   accountMode?: string;
   codeVerification?: string;
@@ -20,7 +23,7 @@ export async function probeWhatsAppNumber(): Promise<{
   }
   try {
     const fields =
-      "display_phone_number,verified_name,status,account_mode,code_verification_status,webhook_configuration";
+      "display_phone_number,verified_name,name_status,new_display_name,new_name_status,status,account_mode,code_verification_status,webhook_configuration";
     const res = await fetch(
       `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}?fields=${fields}`,
       {
@@ -31,6 +34,9 @@ export async function probeWhatsAppNumber(): Promise<{
     const data = (await res.json().catch(() => ({}))) as {
       display_phone_number?: string;
       verified_name?: string;
+      name_status?: string;
+      new_display_name?: string;
+      new_name_status?: string;
       status?: string;
       account_mode?: string;
       code_verification_status?: string;
@@ -47,6 +53,9 @@ export async function probeWhatsAppNumber(): Promise<{
       ok: true,
       displayPhone: data.display_phone_number,
       verifiedName: data.verified_name,
+      nameStatus: data.name_status,
+      newDisplayName: data.new_display_name,
+      newNameStatus: data.new_name_status,
       status: data.status,
       accountMode: data.account_mode,
       codeVerification: data.code_verification_status,
