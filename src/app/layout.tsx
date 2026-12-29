@@ -6,6 +6,7 @@ import {
 } from "next/font/google";
 import { Suspense } from "react";
 import { AuthProvider } from "@/contexts/AuthContext";
+import { LibraryKeeperWidget } from "@/components/library/LibraryKeeperWidget";
 import { PwaRegistrar } from "@/components/pwa/PwaRegistrar";
 import { NavigationProgress } from "@/components/ui/NavigationProgress";
 import "./globals.css";
@@ -75,7 +76,10 @@ export default function RootLayout({
         <Suspense fallback={null}>
           <NavigationProgress />
         </Suspense>
-        <AuthProvider>{children}</AuthProvider>
+        <AuthProvider>
+          {children}
+          <LibraryKeeperWidget />
+        </AuthProvider>
       </body>
     </html>
   );
