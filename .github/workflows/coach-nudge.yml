@@ -25,18 +25,25 @@ jobs:
         env:
           APP_URL: ${{ vars.APP_URL || 'https://my-library-gold.vercel.app' }}
           COACH_CRON_SECRET: ${{ secrets.COACH_CRON_SECRET }}
+          COACH_SYNC_TOKEN: ${{ secrets.COACH_SYNC_TOKEN }}
           DRY_RUN: ${{ inputs.dryRun || 'false' }}
         run: |
-          if [ -z "$COACH_CRON_SECRET" ]; then
-            echo "Missing GitHub Secret COACH_CRON_SECRET (set it to your Vercel WHATSAPP_VERIFY_TOKEN or CRON_SECRET)."
-            exit 1
-          fi
           PAYLOAD='{}'
           if [ "$DRY_RUN" = "true" ]; then
             PAYLOAD='{"dryRun":true}'
           fi
-          curl -fsS --max-time 55 -X POST "${APP_URL%/}/api/whatsapp/nudge-tick" \
-            -H "Content-Type: application/json" \
-            -H "x-cron-secret: ${COACH_CRON_SECRET}" \
-            -d "$PAYLOAD" | tee /tmp/nudge_result.json
+          if [ -n "$COACH_CRON_SECRET" ]; then
+            curl -fsS --max-time 55 -X POST "${APP_URL%/}/api/whatsapp/nudge-tick" \
+              -H "Content-Type: application/json" \
+              -H "x-cron-secret: ${COACH_CRON_SECRET}" \
+              -d "$PAYLOAD" | tee /tmp/nudge_result.json
+          elif [ -n "$COACH_SYNC_TOKEN" ]; then
+            curl -fsS --max-time 55 -X POST "${APP_URL%/}/api/whatsapp/nudge-tick" \
+              -H "Content-Type: application/json" \
+              -H "X-Sync-Token: ${COACH_SYNC_TOKEN}" \
+              -d "$PAYLOAD" | tee /tmp/nudge_result.json
+          else
+            echo "Missing GitHub Secret COACH_CRON_SECRET or COACH_SYNC_TOKEN."
+            exit 1
+          fi
           echo ""
