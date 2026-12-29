@@ -32,6 +32,17 @@ export interface TodaySlotRef {
   durationMinutes: number;
 }
 
+export interface VaultHighlightRef {
+  bookTitle: string;
+  page: number | null;
+  chapter: string;
+  quote: string;
+  note: string;
+  starred: boolean;
+  isBox: boolean;
+  ageDays: number;
+}
+
 export interface CoachContextSnapshot {
   uid: string;
   displayName: string;
@@ -68,6 +79,7 @@ export interface CoachContextSnapshot {
   wishlistBooks: string[];
   recentCheckouts: string[];
   recentHighlights: string[];
+  highlightVault: VaultHighlightRef[];
   openActions: OpenActionRef[];
   recentlyCompletedActions: string[];
   openActionsCount: number;
@@ -340,13 +352,16 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   const openActions: OpenActionRef[] = [];
   const recentlyCompletedActions: string[] = [];
   const recentHighlights: string[] = [];
+  const highlightVault: VaultHighlightRef[] = [];
+  const nowMs = Date.now();
 
   for (const n of rawNotes) {
     const typ = String(n.type || "");
     const bid = String(n.book_id || "");
     const bTitle = bid === "general" ? "General Life/Reading" : bookMap.get(bid)?.title || bid;
     const anchor = (n.anchor ?? {}) as Record<string, unknown>;
-    const pgLabel = anchor.page ? `p.${anchor.page}` : "";
+    const pgNum = typeof anchor.page === "number" && anchor.page > 0 ? anchor.page : null;
+    const pgLabel = pgNum ? `p.${pgNum}` : "";
     const chLabel = anchor.chapter_title ? String(anchor.chapter_title).slice(0, 45) : "";
 
     if (typ === "action" || typ === "exercise") {
@@ -368,16 +383,32 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
           domain: n.life_domain ? String(n.life_domain) : null,
         });
       }
-    } else if (recentHighlights.length < 14) {
-      const q = String(n.quote || "").trim().slice(0, 220);
-      const b = String(n.body || "").trim().slice(0, 180);
+    } else {
+      const q = String(n.quote || "").trim().slice(0, 320);
+      const b = String(n.body || "").trim().slice(0, 240);
       if (!q && !b) continue;
-      const tag = [bTitle, chLabel, pgLabel, n.box ? "Box Highlight" : typ]
-        .filter(Boolean)
-        .join(" · ");
-      recentHighlights.push(
-        `[${tag}] ${q ? `"${q}"` : ""}${q && b ? " — My note: " : ""}${b}`,
-      );
+      if (highlightVault.length < 250) {
+        const createdMs = tsToMs(n.created_at) || tsToMs(n.updated_at);
+        const ageDays = createdMs > 0 ? Math.max(0, Math.round((nowMs - createdMs) / 86_400_000)) : 0;
+        highlightVault.push({
+          bookTitle: bTitle,
+          page: pgNum,
+          chapter: chLabel,
+          quote: q,
+          note: b,
+          starred: Boolean(n.starred),
+          isBox: Boolean(n.box),
+          ageDays,
+        });
+      }
+      if (recentHighlights.length < 14) {
+        const tag = [bTitle, chLabel, pgLabel, n.box ? "Box Highlight" : typ]
+          .filter(Boolean)
+          .join(" · ");
+        recentHighlights.push(
+          `[${tag}] ${q ? `"${q.slice(0, 220)}"` : ""}${q && b ? " — My note: " : ""}${b.slice(0, 180)}`,
+        );
+      }
     }
   }
 
@@ -536,6 +567,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
       created_at_ms: Number(f.created_at_ms || Date.now()),
       status:
         f.status === "sent" || f.status === "dismissed" ? f.status : "pending",
+      user_requested: Boolean(f.user_requested),
     }));
   const hasReadToday =
     streakInfo.daysSinceLast === 0 ||
@@ -577,6 +609,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     wishlistBooks,
     recentCheckouts,
     recentHighlights,
+    highlightVault,
     openActions,
     recentlyCompletedActions,
     openActionsCount: openActions.length,
@@ -777,10 +810,48 @@ export async function transcribeIncomingAudio(
   return { text: null, error: errors.join(" | ").slice(0, 350) || "No audio transcription key available" };
 }
 
+/** Parse a Nigeria (WAT, UTC+01:00) local wall-clock string `YYYY-MM-DDTHH:MM` into epoch ms. */
+export function parseLagosLocalIsoToMs(iso: string | undefined | null): number | null {
+  const m = String(iso || "")
+    .trim()
+    .match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{2}:\d{2})(?::\d{2})?/);
+  if (!m) return null;
+  const parsed = Date.parse(`${m[1]}T${m[2]}:00+01:00`);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Human-friendly Africa/Lagos timestamp label e.g. "Today, 6:30 PM WAT" or "Wed Dec 30, 7:00 AM WAT". */
+export function formatLagosShortTime(ms: number): string {
+  try {
+    const target = new Date(ms);
+    const todayYmd = lagosNowInfo(new Date()).ymd;
+    const targetInfo = lagosNowInfo(target);
+    const timeStr = new Intl.DateTimeFormat("en-US", {
+      timeZone: TZ,
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).format(target);
+    if (targetInfo.ymd === todayYmd) return `Today, ${timeStr} WAT`;
+    const tmrwYmd = lagosNowInfo(new Date(Date.now() + 86_400_000)).ymd;
+    if (targetInfo.ymd === tmrwYmd) return `Tomorrow, ${timeStr} WAT`;
+    const dateStr = new Intl.DateTimeFormat("en-US", {
+      timeZone: TZ,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    }).format(target);
+    return `${dateStr}, ${timeStr} WAT`;
+  } catch {
+    return new Date(ms).toISOString().slice(0, 16);
+  }
+}
+
 export interface CoachStructuredReply {
   reply: string;
   newActionItem: { body: string; bookTitle?: string; dueDate?: string } | null;
   completeActionId: string | null;
+  rescheduleAction: { id: string; dueDate: string } | null;
   logSession: {
     bookTitle: string;
     minutes?: number;
@@ -795,7 +866,20 @@ export interface CoachStructuredReply {
   scheduleFollowUp: {
     topic: string;
     context: string;
-    hoursFromNow: number;
+    dueAtMs: number;
+    userRequested: boolean;
+  } | null;
+  cancelFollowUpId: string | null;
+  updateCommitment: {
+    activeCommitment?: string;
+    checkInTime?: string;
+  } | null;
+  updateNudgePrefs: {
+    mode?: "off" | "gentle" | "active";
+    style?: "smart_mix" | "followups_actions" | "reflections_gifts";
+    voice?: boolean;
+    quietStart?: string;
+    quietEnd?: string;
   } | null;
   muteNudgesHours: number | null;
   wantsVoiceReply: boolean;
@@ -830,13 +914,19 @@ const REAL_COACH_SYSTEM = `You are a genuinely extraordinary, deeply wise, razor
    - When the reader sends a photo or screenshot (e.g. a physical book page, PDF screenshot, quote card, handwritten journal, workspace, timetable, or life moment), LOOK CLOSELY at EVERY detail and text in the image!
    - Engage directly with what's actually in the photo — quote/reference specific lines you read in it, unpack the deeper insight, connect it to their books or growth targets, and if they ask to save a quote/note from the photo, capture it cleanly in "saveNote"!
 
-4. LIVE AUTONOMOUS COACH ACTIONS (ONLY USE WHEN READER EXPLICITLY REPORTS OR REQUESTS THEM!):
+4. LIVE AUTONOMOUS COACH ACTIONS (USE WHENEVER READER ASKS OR COMMITS TO THEM!):
    - "newActionItem": If they commit to or ask to add a concrete action/task -> { "body": "...", "bookTitle": "<optional matching book>", "dueDate": "<optional YYYY-MM-DD>" } (else null).
    - "completeActionId": If they report finishing one of their listed OPEN ACTION BOARD ITEMS -> exact ID string from the list (else null).
+   - "rescheduleAction": If they ask to move/change the due date of an open Action Board item -> { "id": "<exact open action id>", "dueDate": "YYYY-MM-DD" } (else null).
    - "logSession": If they tell you they just finished a reading session (e.g. "Just read 15 pages / 25 mins of ...") -> { "bookTitle": "...", "minutes": 25, "pages": 15, "takeaway": "..." } (else null).
    - "saveNote": If they ask you to save a quote, reflection, or excerpt from a photo/chat into their Book Notes -> { "bookTitle": "<optional>", "quote": "...", "body": "<optional reflection>" } (else null).
-   - "scheduleFollowUp": DOT-STYLE IMPLICIT MEMORY! ONLY if the reader mentions a concrete upcoming intention, plan, reading goal, or life event worth checking back on naturally later (e.g. "I'll finish Chapter 12 tonight", "I have a presentation tomorrow afternoon", "I'll try waking up at 6am tomorrow", "I'll finish that action item by Friday") -> { "topic": "<short 3-8 word hook>", "context": "<1 sentence of what they said so future-you follows up naturally>", "hoursFromNow": <number between 6 and 96, e.g. 14 for tomorrow morning> } (else null — NEVER schedule for trivial small talk!).
-   - "muteNudgesHours": ONLY if they explicitly ask you to pause/mute proactive nudges (e.g. "pause nudges", "don't nudge me for 3 days") -> number of hours (e.g. 24, 72, or 168 for a week; else null).
+   - "scheduleFollowUp": PROACTIVE CHECK-IN SCHEDULER (BOTH EXPLICIT & IMPLICIT!):
+     • EXPLICIT TIME REQUEST ("remind me at 6:30 PM", "check back on me in 45 minutes", "reach out tomorrow morning at 7 AM", "ping me Friday evening about my presentation") -> { "topic": "<short 3-8 word label>", "context": "<1-2 sentences of what to check in about>", "atLocalIso": "YYYY-MM-DDTHH:MM", "minutesFromNow": <optional number 15..43200>, "userRequested": true }. ALWAYS use "atLocalIso" in 24-hour Nigeria WAT time (matching Current Local Time above) when they name a clock time/day, or "minutesFromNow" when they say "in 30 mins / in 2 hours"!
+     • IMPLICIT DOT-STYLE MEMORY (they casually mention a real upcoming intention/plan/event without asking for a reminder, e.g. "I'll finish Chapter 12 tonight", "I have a big meeting Thursday") -> { "topic": "<short 3-8 word hook>", "context": "<what they said so future-you follows up naturally>", "atLocalIso": "YYYY-MM-DDTHH:MM", "hoursFromNow": <6..96>, "userRequested": false }. NEVER schedule implicit follow-ups for trivial small talk!
+   - "cancelFollowUpId": If they ask to cancel or reschedule one of their listed TRACKED UPCOMING FOLLOW-UPS -> exact [id:fup_...] string (if rescheduling, set BOTH cancelFollowUpId AND the new scheduleFollowUp!) (else null).
+   - "updateCommitment": If they ask to set/change their daily reading commitment or preferred daily check-in time -> { "activeCommitment": "<optional>", "checkInTime": "<optional HH:MM 24h>" } (else null).
+   - "updateNudgePrefs": If they ask to change their proactive nudge settings right from chat (e.g. "switch nudges to gentle", "turn on voice notes for nudges", "set quiet hours 10pm to 6am", "turn off nudges") -> { "mode": "off|gentle|active", "style": "smart_mix|followups_actions|reflections_gifts", "voice": true|false, "quietStart": "HH:MM", "quietEnd": "HH:MM" } (include only fields they asked to change, else null).
+   - "muteNudgesHours": If they ask to temporarily pause/mute proactive nudges (e.g. "pause nudges for 3 days", "don't disturb me tonight") -> number of hours (1..336; else null).
    - "wantsVoiceReply": true if they explicitly ask you to talk / send a voice note / speak aloud, else false.
 
 Respond ONLY with strict JSON:
@@ -844,9 +934,13 @@ Respond ONLY with strict JSON:
   "reply": "<your real, sharp, warm human coach response>",
   "newActionItem": null,
   "completeActionId": null,
+  "rescheduleAction": null,
   "logSession": null,
   "saveNote": null,
   "scheduleFollowUp": null,
+  "cancelFollowUpId": null,
+  "updateCommitment": null,
+  "updateNudgePrefs": null,
   "muteNudgesHours": null,
   "wantsVoiceReply": false
 }`;
@@ -959,12 +1053,29 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
     );
   }
 
+  const starredVaultGems = ctx.highlightVault
+    .filter((h) => h.starred || h.isBox)
+    .slice(0, 6);
+  if (starredVaultGems.length) {
+    sections.push(
+      `FAVORITE & BOXED QUOTES FROM YOUR VAULT (use naturally when encouraging or connecting dots):\n${starredVaultGems
+        .map(
+          (h) =>
+            `- [${h.bookTitle}${h.page ? ` p.${h.page}` : ""}] ${h.quote ? `"${h.quote.slice(0, 200)}"` : ""}${h.note ? ` (${h.note.slice(0, 120)})` : ""}`,
+        )
+        .join("\n")}`,
+    );
+  }
+
   const activeFollowUps = ctx.pendingFollowUps.filter((f) => f.status === "pending");
   if (activeFollowUps.length) {
     sections.push(
-      `TRACKED UPCOMING FOLLOW-UPS (already on your radar — don't duplicate):\n${activeFollowUps
-        .slice(0, 6)
-        .map((f) => `- ${f.topic}: ${f.context}`)
+      `TRACKED UPCOMING CHECK-INS & FOLLOW-UPS (use exact [id] if canceling/rescheduling — don't duplicate):\n${activeFollowUps
+        .slice(0, 8)
+        .map(
+          (f) =>
+            `- [id:${f.id}] ${f.user_requested ? "[USER-SCHEDULED] " : ""}${f.topic} (due ${formatLagosShortTime(f.due_at_ms)}): ${f.context}`,
+        )
         .join("\n")}`,
     );
   }
@@ -1070,19 +1181,97 @@ export async function generateCapableCoachReply(opts: {
         }
       }
 
+      let rescheduleAction: CoachStructuredReply["rescheduleAction"] = null;
+      if (parsed.rescheduleAction && typeof parsed.rescheduleAction === "object") {
+        const ra = parsed.rescheduleAction as Record<string, unknown>;
+        const id = String(ra.id || "").trim();
+        const due = String(ra.dueDate || "").trim();
+        if (id && /^\d{4}-\d{2}-\d{2}$/.test(due)) {
+          rescheduleAction = { id, dueDate: due };
+        }
+      }
+
       let scheduleFollowUp: CoachStructuredReply["scheduleFollowUp"] = null;
       if (parsed.scheduleFollowUp && typeof parsed.scheduleFollowUp === "object") {
         const sf = parsed.scheduleFollowUp as Record<string, unknown>;
         const topic = String(sf.topic || "").trim();
         const context = String(sf.context || "").trim();
-        const rawHours = Number(sf.hoursFromNow);
-        if (topic && Number.isFinite(rawHours) && rawHours > 0) {
+        const userRequested = Boolean(sf.userRequested);
+        const nowTs = Date.now();
+        let dueAtMs: number | null = null;
+
+        if (typeof sf.atLocalIso === "string" && sf.atLocalIso.trim()) {
+          const parsedMs = parseLagosLocalIsoToMs(sf.atLocalIso);
+          if (parsedMs && parsedMs > nowTs + 5 * 60_000 && parsedMs <= nowTs + 31 * 86_400_000) {
+            dueAtMs = parsedMs;
+          }
+        }
+        if (!dueAtMs && sf.minutesFromNow !== undefined && sf.minutesFromNow !== null) {
+          const mins = Number(sf.minutesFromNow);
+          if (Number.isFinite(mins) && mins >= 10) {
+            const clampedMins = Math.min(30 * 24 * 60, Math.max(15, Math.round(mins)));
+            dueAtMs = nowTs + clampedMins * 60_000;
+          }
+        }
+        if (!dueAtMs && sf.hoursFromNow !== undefined && sf.hoursFromNow !== null) {
+          const hrs = Number(sf.hoursFromNow);
+          if (Number.isFinite(hrs) && hrs > 0) {
+            const minHrs = userRequested ? 0.25 : 4;
+            const maxHrs = userRequested ? 720 : 168;
+            const clampedHrs = Math.min(maxHrs, Math.max(minHrs, hrs));
+            dueAtMs = nowTs + Math.round(clampedHrs * 3_600_000);
+          }
+        }
+
+        if (topic && dueAtMs) {
           scheduleFollowUp = {
             topic: topic.slice(0, 100),
             context: (context || topic).slice(0, 240),
-            hoursFromNow: Math.min(168, Math.max(4, Math.round(rawHours))),
+            dueAtMs,
+            userRequested,
           };
         }
+      }
+
+      const cancelFollowUpId =
+        typeof parsed.cancelFollowUpId === "string" && parsed.cancelFollowUpId.trim()
+          ? parsed.cancelFollowUpId.trim()
+          : null;
+
+      let updateCommitment: CoachStructuredReply["updateCommitment"] = null;
+      if (parsed.updateCommitment && typeof parsed.updateCommitment === "object") {
+        const uc = parsed.updateCommitment as Record<string, unknown>;
+        const ac = typeof uc.activeCommitment === "string" && uc.activeCommitment.trim()
+          ? uc.activeCommitment.trim().slice(0, 300)
+          : undefined;
+        const ct = typeof uc.checkInTime === "string" && /^\d{1,2}:\d{2}$/.test(uc.checkInTime.trim())
+          ? uc.checkInTime.trim()
+          : undefined;
+        if (ac || ct) updateCommitment = { activeCommitment: ac, checkInTime: ct };
+      }
+
+      let updateNudgePrefs: CoachStructuredReply["updateNudgePrefs"] = null;
+      if (parsed.updateNudgePrefs && typeof parsed.updateNudgePrefs === "object") {
+        const np = parsed.updateNudgePrefs as Record<string, unknown>;
+        const next: NonNullable<CoachStructuredReply["updateNudgePrefs"]> = {};
+        if (np.mode === "off" || np.mode === "gentle" || np.mode === "active") {
+          next.mode = np.mode;
+        }
+        if (
+          np.style === "smart_mix" ||
+          np.style === "followups_actions" ||
+          np.style === "reflections_gifts"
+        ) {
+          next.style = np.style;
+        }
+        if (typeof np.voice === "boolean") next.voice = np.voice;
+        if (typeof np.quietStart === "string" && /^\d{1,2}:\d{2}$/.test(np.quietStart.trim())) {
+          next.quietStart = np.quietStart.trim();
+        }
+        if (typeof np.quietEnd === "string" && /^\d{1,2}:\d{2}$/.test(np.quietEnd.trim())) {
+          next.quietEnd = np.quietEnd.trim();
+        }
+        if (Object.keys(next).length > 0) updateNudgePrefs = next;
       }
 
       let muteNudgesHours: number | null = null;
@@ -1097,9 +1286,13 @@ export async function generateCapableCoachReply(opts: {
         reply,
         newActionItem,
         completeActionId,
+        rescheduleAction,
         logSession,
         saveNote,
         scheduleFollowUp,
+        cancelFollowUpId,
+        updateCommitment,
+        updateNudgePrefs,
         muteNudgesHours,
         wantsVoiceReply: Boolean(parsed.wantsVoiceReply),
       };
@@ -1121,9 +1314,13 @@ export async function generateCapableCoachReply(opts: {
     reply: fallbackText,
     newActionItem: null,
     completeActionId: null,
+    rescheduleAction: null,
     logSession: null,
     saveNote: null,
     scheduleFollowUp: null,
+    cancelFollowUpId: null,
+    updateCommitment: null,
+    updateNudgePrefs: null,
     muteNudgesHours: null,
     wantsVoiceReply: /\b(voice|speak|talk to me|audio|voice note)\b/i.test(incomingText),
   };
@@ -1250,13 +1447,46 @@ export async function applyCoachActionsAndPersist(opts: {
     confirmations.push(`✨ Saved note to ${matched.title}`);
   }
 
-  // 5. Silent Dot-style Implicit Follow-Up Memory & WhatsApp Mute Commands
+  // 2b. Reschedule due date of an open Action Board item
+  if (structured.rescheduleAction) {
+    const match = ctx.openActions.find((a) => a.id === structured.rescheduleAction!.id);
+    if (match) {
+      ops.push(
+        adminDb.doc(`book_notes/${match.id}`).update({
+          due_date: structured.rescheduleAction.dueDate,
+          updated_at: FieldValue.serverTimestamp(),
+        }),
+      );
+      confirmations.push(
+        `📅 Rescheduled action: "${match.body}" → ${structured.rescheduleAction.dueDate}`,
+      );
+    }
+  }
+
+  // 5. Explicit & Implicit Follow-Up Scheduling, Cancellation, Commitment & Nudge Controls
   const threadExtra: Record<string, unknown> = {};
+  let workingFollowUps: PendingCoachFollowUp[] | null = null;
+
+  if (structured.cancelFollowUpId) {
+    const target = ctx.pendingFollowUps.find(
+      (f) => f.id === structured.cancelFollowUpId && f.status === "pending",
+    );
+    if (target) {
+      workingFollowUps = ctx.pendingFollowUps.map((f) =>
+        f.id === target.id ? { ...f, status: "dismissed" as const } : f,
+      );
+      if (!structured.scheduleFollowUp) {
+        confirmations.push(`🗑️ Cancelled check-in: "${target.topic}"`);
+      }
+    }
+  }
+
   if (structured.scheduleFollowUp) {
     const sf = structured.scheduleFollowUp;
+    const baseList = workingFollowUps ?? ctx.pendingFollowUps;
     const normTopic = sf.topic.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     const fourteenDaysAgo = now - 14 * 86_400_000;
-    const kept = ctx.pendingFollowUps.filter((f) => {
+    const kept = baseList.filter((f) => {
       if (f.status !== "pending" && f.created_at_ms < fourteenDaysAgo) return false;
       const existingNorm = f.topic.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
       if (f.status === "pending" && existingNorm === normTopic) return false;
@@ -1266,11 +1496,61 @@ export async function applyCoachActionsAndPersist(opts: {
       id: `fup_${now}_${Math.random().toString(36).slice(2, 6)}`,
       topic: sf.topic,
       context: sf.context,
-      due_at_ms: now + sf.hoursFromNow * 3_600_000,
+      due_at_ms: sf.dueAtMs,
       created_at_ms: now,
       status: "pending",
+      user_requested: sf.userRequested,
     };
-    threadExtra.pending_followups = [...kept, nextItem].slice(-12);
+    workingFollowUps = [...kept, nextItem].slice(-18);
+    if (sf.userRequested) {
+      confirmations.push(
+        `⏰ Scheduled check-in: "${sf.topic}" (${formatLagosShortTime(sf.dueAtMs)})`,
+      );
+    }
+  }
+
+  if (workingFollowUps) {
+    threadExtra.pending_followups = workingFollowUps;
+  }
+
+  if (structured.updateCommitment) {
+    const parts: string[] = [];
+    if (structured.updateCommitment.activeCommitment) {
+      threadExtra.active_commitment = structured.updateCommitment.activeCommitment;
+      parts.push(`"${structured.updateCommitment.activeCommitment}"`);
+    }
+    if (structured.updateCommitment.checkInTime) {
+      threadExtra.PreferredCheckInTime = structured.updateCommitment.checkInTime;
+      parts.push(`check-in ${structured.updateCommitment.checkInTime}`);
+    }
+    if (parts.length) confirmations.push(`🎯 Updated reading commitment: ${parts.join(" · ")}`);
+  }
+
+  if (structured.updateNudgePrefs) {
+    const np = structured.updateNudgePrefs;
+    const parts: string[] = [];
+    if (np.mode) {
+      threadExtra.nudge_mode = np.mode;
+      if (np.mode !== "off") threadExtra.unanswered_nudges = 0;
+      parts.push(`mode: ${np.mode}`);
+    }
+    if (np.style) {
+      threadExtra.nudge_style = np.style;
+      parts.push(`focus: ${np.style.replace(/_/g, " ")}`);
+    }
+    if (np.voice !== undefined) {
+      threadExtra.nudge_voice = np.voice;
+      parts.push(`voice notes: ${np.voice ? "ON" : "OFF"}`);
+    }
+    if (np.quietStart) {
+      threadExtra.nudge_quiet_start = np.quietStart;
+      parts.push(`quiet from ${np.quietStart}`);
+    }
+    if (np.quietEnd) {
+      threadExtra.nudge_quiet_end = np.quietEnd;
+      parts.push(`quiet until ${np.quietEnd}`);
+    }
+    if (parts.length) confirmations.push(`🔔 Updated proactive nudges (${parts.join(", ")})`);
   }
 
   if (structured.muteNudgesHours && structured.muteNudgesHours > 0) {

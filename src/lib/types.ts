@@ -700,6 +700,7 @@ export interface PendingCoachFollowUp {
   due_at_ms: number;
   created_at_ms: number;
   status: "pending" | "sent" | "dismissed";
+  user_requested?: boolean;
 }
 
 export interface AccountabilityThreadDoc {

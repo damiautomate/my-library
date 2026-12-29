@@ -2379,37 +2379,56 @@ function CoachHubWorkspace() {
                     </div>
                   )}
 
-                  {waPendingFollowUps.length > 0 && (
-                    <div className="space-y-1">
-                      <div className="text-[10.5px] font-semibold uppercase tracking-wide text-ink-500">
-                        Coach&apos;s Active Follow-Up Memory ({waPendingFollowUps.length})
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {waPendingFollowUps.map((f) => (
-                          <span
-                            key={f.id}
-                            title={f.context}
-                            className="inline-flex items-center gap-1 rounded-full border ml-hairline bg-surface px-2.5 py-0.5 text-[10.5px] font-medium text-ink-700"
-                          >
-                            {f.topic}
-                            <button
-                              type="button"
-                              onClick={() => void handleDismissFollowUp(f.id)}
-                              aria-label={`Dismiss ${f.topic}`}
-                              className="text-ink-400 hover:text-red-600"
-                            >
-                              <X size={10} />
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-ink-500">
                     <span>
-                      Today: <strong>{waNudgesToday}</strong>/{waNudgeModeDraft === "active" ? 3 : 1} nudges sent · Text &ldquo;pause nudges&rdquo; anytime on WhatsApp
+                      Today: <strong>{waNudgesToday}</strong>/{waNudgeModeDraft === "active" ? 3 : 1} nudges sent · Ask Coach on WhatsApp to <em>&ldquo;check back at 6:30 PM&rdquo;</em> or <em>&ldquo;pause nudges&rdquo;</em> anytime
                     </span>
+                  </div>
+                </div>
+              )}
+
+              {waPendingFollowUps.length > 0 && (
+                <div className="space-y-1 pt-0.5">
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wide text-ink-500">
+                    Coach&apos;s Scheduled Check-Ins &amp; Follow-Up Memory ({waPendingFollowUps.length})
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {waPendingFollowUps.map((f) => {
+                      const dueLabel = f.due_at_ms
+                        ? new Date(f.due_at_ms).toLocaleString([], {
+                            month: "short",
+                            day: "numeric",
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })
+                        : "";
+                      return (
+                        <span
+                          key={f.id}
+                          title={f.context}
+                          className={
+                            "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10.5px] font-medium " +
+                            (f.user_requested
+                              ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                              : "ml-hairline bg-surface text-ink-700")
+                          }
+                        >
+                          {f.user_requested ? "⏰ " : ""}
+                          {f.topic}
+                          {dueLabel ? (
+                            <span className="opacity-70">· {dueLabel}</span>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => void handleDismissFollowUp(f.id)}
+                            aria-label={`Dismiss ${f.topic}`}
+                            className="ml-0.5 text-ink-400 hover:text-red-600"
+                          >
+                            <X size={10} />
+                          </button>
+                        </span>
+                      );
+                    })}
                   </div>
                 </div>
               )}

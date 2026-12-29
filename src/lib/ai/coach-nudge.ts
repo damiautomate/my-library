@@ -4,8 +4,10 @@ import { adminDb } from "@/lib/firebase/admin";
 import { complete } from "@/lib/ai/provider";
 import {
   cleanCoachForSpeech,
+  formatLagosShortTime,
   loadFullCoachContext,
   type CoachContextSnapshot,
+  type VaultHighlightRef,
 } from "@/lib/ai/coach-brain";
 import { synthesizeWithFallback } from "@/lib/studio-tts-server";
 import {
@@ -22,11 +24,15 @@ import type {
 } from "@/lib/types";
 
 export type NudgeSignalKind =
+  | "user_scheduled_checkin"
   | "due_followup"
   | "near_finish_reflection"
   | "overdue_action"
+  | "milestone_celebration"
+  | "sunday_weekly_debrief"
   | "missed_schedule"
-  | "highlight_gift"
+  | "vault_encouragement_quote"
+  | "cross_book_synthesis"
   | "open_action_nudge"
   | "quiet_drift"
   | "rhythm_anchor";
@@ -37,6 +43,7 @@ export interface NudgeSignal {
   headline: string;
   detail: string;
   followupId?: string | null;
+  bypassThrottle?: boolean;
   templateSnippet: string;
 }
 
@@ -60,10 +67,12 @@ export interface NudgeRunResult {
 }
 
 const TZ = "Africa/Lagos";
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-/** Local clock in Africa/Lagos (WAT) for quiet hours & timetable comparisons. */
+/** Local clock in Africa/Lagos (WAT) for quiet hours, Sunday debrief & timetable comparisons. */
 export function lagosClockParts(now = new Date()): {
   ymd: string;
+  dow: number;
   hour24: number;
   minute: number;
   totalMinutes: number;
@@ -75,27 +84,35 @@ export function lagosClockParts(now = new Date()): {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
+      weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
     }).formatToParts(now);
     const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
     const ymd = `${get("year")}-${get("month")}-${get("day")}`;
+    const wdShort = get("weekday").slice(0, 3);
+    const dow = Math.max(
+      0,
+      DAY_NAMES.findIndex((d) => d.toLowerCase() === wdShort.toLowerCase()),
+    );
     const rawHour = Number(get("hour") || 0);
     const hour24 = rawHour === 24 ? 0 : rawHour;
     const minute = Number(get("minute") || 0);
     return {
       ymd,
+      dow,
       hour24,
       minute,
       totalMinutes: hour24 * 60 + minute,
-      label: `${String(hour24).padStart(2, "0")}:${String(minute).padStart(2, "0")} WAT`,
+      label: `${wdShort} ${String(hour24).padStart(2, "0")}:${String(minute).padStart(2, "0")} WAT`,
     };
   } catch {
     const h = (now.getUTCHours() + 1) % 24;
     const m = now.getUTCMinutes();
     return {
       ymd: now.toISOString().slice(0, 10),
+      dow: now.getUTCDay(),
       hour24: h,
       minute: m,
       totalMinutes: h * 60 + m,
@@ -122,7 +139,6 @@ export function isWithinQuietHours(
   const end = parseHHMM(quietEnd, 6 * 60 + 30);
   if (start === end) return false;
   if (start > end) {
-    // Overnight window, e.g. 22:30 -> 06:30
     return currentMins >= start || currentMins < end;
   }
   return currentMins >= start && currentMins < end;
@@ -135,12 +151,121 @@ function sanitizeSnippet(raw: string, fallback: string): string {
     .replace(/\s{2,}/g, " ")
     .trim();
   if (!clean) return fallback;
-  return clean.length > 98 ? clean.slice(0, 95).replace(/\s+\S*$/, "") + "..." : clean;
+  return clean.length > 98
+    ? clean.slice(0, 95).replace(/\s+\S*$/, "") + "..."
+    : clean;
+}
+
+const STOP_WORDS = new Set([
+  "about", "after", "again", "being", "could", "every", "first", "found",
+  "going", "great", "have", "just", "know", "like", "make", "more", "much",
+  "need", "only", "other", "over", "really", "right", "should", "some",
+  "still", "take", "than", "that", "their", "them", "then", "there", "these",
+  "they", "thing", "think", "this", "time", "today", "very", "want", "what",
+  "when", "where", "which", "while", "will", "with", "would", "your", "from",
+  "whatsapp", "voice", "photo", "coach", "book", "books", "read", "reading",
+]);
+
+/**
+ * Curate a rich, context-matched sample of up to 24 highlights from the user's ENTIRE
+ * library vault (not just the last 5!) so the Coach can hand-pick the exact quote
+ * the reader needs right now for encouragement, courage, clarity, or spiritual grounding.
+ */
+function buildCuratedHighlightPool(
+  ctx: CoachContextSnapshot,
+  daySeed: number,
+): VaultHighlightRef[] {
+  const vault = ctx.highlightVault;
+  if (!vault.length) return [];
+
+  // Extract theme keywords from recent user messages, growth radar & prescriptions
+  const themeCorpus = [
+    ...ctx.messages
+      .filter((m) => m.role === "user")
+      .slice(-5)
+      .map((m) => m.content),
+    ...ctx.growthRadarSummary,
+    ...ctx.activePrescriptions,
+    ...ctx.openActions.slice(0, 4).map((a) => a.body),
+    ctx.activeCommitment,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  const keywords = Array.from(
+    new Set(
+      themeCorpus
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !STOP_WORDS.has(w)),
+    ),
+  ).slice(0, 40);
+
+  const scored = vault.map((h, idx) => {
+    const hay = `${h.quote} ${h.note} ${h.bookTitle}`.toLowerCase();
+    let kwHits = 0;
+    for (const kw of keywords) {
+      if (hay.includes(kw)) kwHits++;
+    }
+    const substance = (h.quote.length >= 40 ? 2 : 0) + (h.note.length >= 25 ? 2 : 0);
+    const starBonus = h.starred ? 5 : 0;
+    const boxBonus = h.isBox ? 3 : 0;
+    // Slight deterministic daily rotation so older forgotten gems surface naturally too!
+    const rotation = ((idx * 31 + daySeed * 17) % 100) / 100;
+    return {
+      h,
+      relevance: kwHits * 6 + starBonus + boxBonus + substance + rotation,
+      kwHits,
+    };
+  });
+
+  const picked: VaultHighlightRef[] = [];
+  const usedKeys = new Set<string>();
+  const addUnique = (item: VaultHighlightRef) => {
+    const key = `${item.bookTitle}|${item.quote.slice(0, 50)}|${item.note.slice(0, 40)}`;
+    if (usedKeys.has(key)) return;
+    usedKeys.add(key);
+    picked.push(item);
+  };
+
+  // 1. Top theme/mood-matched highlights from ANY book in the vault (up to 8)
+  for (const s of [...scored].sort((a, b) => b.relevance - a.relevance)) {
+    if (picked.length >= 8) break;
+    addUnique(s.h);
+  }
+
+  // 2. Older forgotten gems (> 7 days old) rotated by daySeed (up to 6)
+  const older = vault.filter((h) => h.ageDays >= 7 && (h.quote.length >= 30 || h.note.length >= 25));
+  if (older.length > 0) {
+    const start = daySeed % older.length;
+    for (let i = 0; i < older.length && picked.length < 14; i++) {
+      addUnique(older[(start + i * 3) % older.length]);
+    }
+  }
+
+  // 3. Cross-book variety (ensure multiple different books are represented, up to 22)
+  const seenBooks = new Set(picked.map((p) => p.bookTitle));
+  for (const h of vault) {
+    if (picked.length >= 22) break;
+    if (!seenBooks.has(h.bookTitle) && (h.quote.length >= 25 || h.note.length >= 20)) {
+      seenBooks.add(h.bookTitle);
+      addUnique(h);
+    }
+  }
+
+  // 4. Fill remaining slots up to 24 with freshest highlights
+  for (const h of vault) {
+    if (picked.length >= 24) break;
+    addUnique(h);
+  }
+
+  return picked;
 }
 
 /**
  * STAGE 1: Zero-Token Deterministic Signal Scanner.
- * Scores live library, Action Board, follow-up memory, highlights & rhythm signals.
+ * Evaluates 10+ distinct real-coach nudge signals across follow-up memory, full highlight vault,
+ * cross-book synthesis, milestones, Sunday debrief, Action Board, timetable & drift.
  */
 export async function evaluateUserNudgeSignals(
   uid: string,
@@ -152,6 +277,7 @@ export async function evaluateUserNudgeSignals(
   ctx?: CoachContextSnapshot;
   topSignal?: NudgeSignal | null;
   allSignals: NudgeSignal[];
+  curatedHighlights: VaultHighlightRef[];
   nudgeMode: CoachNudgeMode;
   nudgeStyle: CoachNudgeStyle;
   nudgeVoice: boolean;
@@ -162,6 +288,7 @@ export async function evaluateUserNudgeSignals(
 }> {
   const now = Date.now();
   const clock = lagosClockParts(new Date(now));
+  const daySeed = Number(clock.ymd.replace(/-/g, ""));
 
   const rawMode = String(threadData.nudge_mode || "off");
   const nudgeMode: CoachNudgeMode =
@@ -190,9 +317,23 @@ export async function evaluateUserNudgeSignals(
     todayYmd: clock.ymd,
     nudgesTodayCount,
     unansweredNudges,
+    curatedHighlights: [] as VaultHighlightRef[],
   };
 
-  if (!opts.forceNow) {
+  // Pre-check whether an EXPLICIT user-requested check-in is due right now (within +15 min grace)
+  const rawFups = Array.isArray(threadData.pending_followups)
+    ? (threadData.pending_followups as PendingCoachFollowUp[])
+    : [];
+  const hasDueUserScheduled = rawFups.some(
+    (f) =>
+      f &&
+      f.status === "pending" &&
+      Boolean(f.user_requested) &&
+      Number(f.due_at_ms || 0) <= now + 15 * 60_000,
+  );
+
+  // Explicit user-scheduled check-ins ALWAYS bypass quiet hours, daily caps & unanswered backoff!
+  if (!opts.forceNow && !hasDueUserScheduled) {
     if (nudgeMode === "off") {
       return { eligible: false, skippedReason: "nudges_off", allSignals: [], within24hWindow: false, ...baseMeta };
     }
@@ -232,7 +373,7 @@ export async function evaluateUserNudgeSignals(
     }
   }
 
-  // Load 100% live user context
+  // Load 100% live user context (including full highlight vault!)
   const ctx = await loadFullCoachContext(uid);
   const phoneDigits = normalizePhoneDigits(ctx.whatsappPhone);
   if (phoneDigits.length < 7) {
@@ -246,7 +387,7 @@ export async function evaluateUserNudgeSignals(
     };
   }
 
-  // Determine exact Meta 24-hour free window state (also inspects recent 📱/🎤/🖼️ WhatsApp msgs!)
+  // Determine exact Meta 24-hour free window state
   let lastWaUserMsgMs = lastUserWaField;
   for (let i = ctx.messages.length - 1; i >= 0; i--) {
     const m = ctx.messages[i];
@@ -263,19 +404,23 @@ export async function evaluateUserNudgeSignals(
   const within24hWindow =
     lastWaUserMsgMs > 0 && now - lastWaUserMsgMs < 23.5 * 3_600_000;
 
-  // Check if any Dot-style pending follow-up is due right now
-  const dueFollowUps = ctx.pendingFollowUps
-    .filter((f) => f.status === "pending" && f.due_at_ms <= now)
+  // Separate explicit user-scheduled check-ins vs implicit Dot-style follow-ups
+  const dueUserScheduled = ctx.pendingFollowUps
+    .filter((f) => f.status === "pending" && f.user_requested && f.due_at_ms <= now + 15 * 60_000)
     .sort((a, b) => a.due_at_ms - b.due_at_ms);
 
-  // Cooldown spacing check (relaxed to 2h only if a due_followup is waiting!)
-  if (!opts.forceNow) {
+  const dueImplicitFollowUps = ctx.pendingFollowUps
+    .filter((f) => f.status === "pending" && !f.user_requested && f.due_at_ms <= now)
+    .sort((a, b) => a.due_at_ms - b.due_at_ms);
+
+  // Cooldown spacing check (bypassed for explicit user-scheduled check-ins & forceNow!)
+  if (!opts.forceNow && dueUserScheduled.length === 0) {
     const lastMsgMs = ctx.messages.length
       ? ctx.messages[ctx.messages.length - 1].created_at_ms
       : 0;
     const lastTouchMs = Math.max(lastNudgeAtMs, lastWaUserMsgMs, lastMsgMs);
     const minGapHours =
-      dueFollowUps.length > 0
+      dueImplicitFollowUps.length > 0
         ? 2
         : nudgeMode === "active"
           ? 4.5
@@ -292,17 +437,34 @@ export async function evaluateUserNudgeSignals(
     }
   }
 
-  // Build candidate signals across all categories
+  const curatedHighlights = buildCuratedHighlightPool(ctx, daySeed);
   const candidates: NudgeSignal[] = [];
 
-  // 1. Implicit Follow-Up Loop (Dot's signature feature)
-  if (dueFollowUps.length > 0) {
-    const topF = dueFollowUps[0];
+  // 1. EXPLICIT USER-SCHEDULED CHECK-IN (Highest priority — 99!)
+  if (dueUserScheduled.length > 0) {
+    const reqF = dueUserScheduled[0];
+    candidates.push({
+      kind: "user_scheduled_checkin",
+      score: 99,
+      headline: `Scheduled Check-In: ${reqF.topic} (${formatLagosShortTime(reqF.due_at_ms)})`,
+      detail: `The reader EXPLICITLY asked you to reach back out to them at this exact time about "${reqF.topic}". Context: ${reqF.context}. Show up reliably right on time like an elite personal coach!`,
+      followupId: reqF.id,
+      bypassThrottle: true,
+      templateSnippet: sanitizeSnippet(
+        `your scheduled check-in on "${reqF.topic}" is right now`,
+        "your scheduled Coach check-in is ready right now",
+      ),
+    });
+  }
+
+  // 2. IMPLICIT DOT-STYLE FOLLOW-UP LOOP (95)
+  if (dueImplicitFollowUps.length > 0) {
+    const topF = dueImplicitFollowUps[0];
     candidates.push({
       kind: "due_followup",
       score: 95,
       headline: `Follow-up due: ${topF.topic}`,
-      detail: `Earlier they mentioned: "${topF.context}" (topic: ${topF.topic}). Follow up warmly and naturally on how it went!`,
+      detail: `Earlier in conversation they mentioned: "${topF.context}" (topic: ${topF.topic}). Close the loop naturally like a real mentor who remembers what matters to them!`,
       followupId: topF.id,
       templateSnippet: sanitizeSnippet(
         `checking back on "${topF.topic}" from our last chat`,
@@ -311,7 +473,7 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
-  // 2. Book Near Finish Awaiting Completion Mastery Reflection (88%–95%)
+  // 3. 95% BOOK NEAR FINISH AWAITING COMPLETION MASTERY REFLECTION (86)
   if (ctx.awaitingReflection.length > 0) {
     const first = ctx.awaitingReflection[0];
     const titleMatch = first.match(/^"([^"]+)"/);
@@ -320,7 +482,7 @@ export async function evaluateUserNudgeSignals(
       kind: "near_finish_reflection",
       score: 86,
       headline: `Near finish (Reflection waiting): ${bookName}`,
-      detail: `Book near completion without a Mastery Reflection yet: ${first}. Help them capture 2-3 core lessons so they seal it at 100%!`,
+      detail: `Book near completion without a Completion Mastery Reflection yet: ${first}. Nudge them warmly to capture 2-3 core lessons so it seals at 100%!`,
       templateSnippet: sanitizeSnippet(
         `you're almost finished with ${bookName} and your Completion Reflection is ready`,
         "you have a book ready for its Completion Mastery Reflection",
@@ -328,7 +490,7 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
-  // 3. Overdue Action Board Item
+  // 4. OVERDUE ACTION BOARD ITEM (84)
   const overdueActions = ctx.openActions.filter((a) => a.overdue);
   if (overdueActions.length > 0) {
     const oa = overdueActions[0];
@@ -336,7 +498,7 @@ export async function evaluateUserNudgeSignals(
       kind: "overdue_action",
       score: 84,
       headline: `Overdue Action (${oa.dueDate}): ${oa.body.slice(0, 60)}`,
-      detail: `Action item from "${oa.bookTitle}" was due on ${oa.dueDate}: "${oa.body}". Check in with loving backbone — is it a timing issue or a hidden friction point?`,
+      detail: `Action item from "${oa.bookTitle}" was due on ${oa.dueDate}: "${oa.body}". Check in with loving backbone — is it timing, or a hidden friction point? Offer to help break it into a 10-min first move OR reschedule it.`,
       templateSnippet: sanitizeSnippet(
         `your action item from ${oa.bookTitle} is past its due date`,
         "you have an open action item on your Action Board",
@@ -344,7 +506,40 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
-  // 4. Missed Today's Timetable Block (>90m past start, <=6h past start, hasn't read today)
+  // 5. EARNED MILESTONE CELEBRATION (83 — streak milestones 7/14/21/30/50/100d when read today!)
+  const STREAK_MILESTONES = new Set([7, 14, 21, 30, 50, 75, 100]);
+  if (ctx.hasReadToday && STREAK_MILESTONES.has(ctx.currentStreak)) {
+    candidates.push({
+      kind: "milestone_celebration",
+      score: 83,
+      headline: `Milestone: ${ctx.currentStreak}-day reading streak!`,
+      detail: `They just hit an authentic ${ctx.currentStreak}-day reading streak today! Celebrate their consistency warmly without corny cheerleading, reference what they're reading now, and ask what shift they're noticing in their thinking.`,
+      templateSnippet: sanitizeSnippet(
+        `congrats on hitting a ${ctx.currentStreak}-day reading streak — quick reflection`,
+        "quick celebration of your latest reading milestone",
+      ),
+    });
+  }
+
+  // 6. SUNDAY EVENING WEEKLY DEBRIEF (81 — Sundays 17:00–20:45 WAT)
+  if (clock.dow === 0 && clock.totalMinutes >= 17 * 60 && clock.totalMinutes <= 20 * 60 + 45) {
+    const daysLast7 = ctx.recentReadingDays.filter((d) => {
+      const diff = (Date.parse(`${clock.ymd}T12:00:00Z`) - Date.parse(`${d}T12:00:00Z`)) / 86_400_000;
+      return diff >= 0 && diff < 7;
+    }).length;
+    candidates.push({
+      kind: "sunday_weekly_debrief",
+      score: 81,
+      headline: `Sunday Weekly Debrief (${daysLast7}/7 reading days this week)`,
+      detail: `Sunday evening weekly review: they logged ${daysLast7} reading days in the last 7 days, have ${ctx.openActions.length} open action(s), ${ctx.recentlyCompletedActions.length} recent completed action(s), and ${ctx.currentlyReadingCount} books in progress. Deliver a crisp 3-bullet weekly debrief and ask for ONE clear reading/life priority for the new week.`,
+      templateSnippet: sanitizeSnippet(
+        `your Sunday weekly reading debrief (${daysLast7} days logged this week) is ready`,
+        "your Sunday weekly reading debrief is ready",
+      ),
+    });
+  }
+
+  // 7. MISSED TODAY'S TIMETABLE BLOCK (79)
   if (!ctx.hasReadToday && ctx.todaySlotRefs.length > 0) {
     const missed = ctx.todaySlotRefs.find((slot) => {
       const slotMins = parseHHMM(slot.startTime, -1);
@@ -355,7 +550,7 @@ export async function evaluateUserNudgeSignals(
     if (missed) {
       candidates.push({
         kind: "missed_schedule",
-        score: 78,
+        score: 79,
         headline: `Missed ${missed.startTime} reading block (${missed.label})`,
         detail: `Scheduled reading block "${missed.label}" at ${missed.startTime} (${missed.durationMinutes}m${missed.bookTitle ? ` · "${missed.bookTitle}"` : ""}) passed and no reading has been logged today. Offer a zero-guilt 10-minute reset!`,
         templateSnippet: sanitizeSnippet(
@@ -366,34 +561,43 @@ export async function evaluateUserNudgeSignals(
     }
   }
 
-  // 5. Thoughtful Highlight "Gift" (Dot's Gift Paradigm — resurface a highlight connected to their Growth Radar / current week)
-  if (ctx.recentHighlights.length > 0) {
-    // Rotate through top 5 highlights by day-of-year so it doesn't always pick index 0
-    const daySeed = Number(clock.ymd.replace(/-/g, "")) % Math.min(5, ctx.recentHighlights.length);
-    const chosen = ctx.recentHighlights[daySeed] || ctx.recentHighlights[0];
-    const radarHint = ctx.growthRadarSummary[0]
-      ? ` Connect it gently to their current growth focus: ${ctx.growthRadarSummary[0]}.`
-      : "";
+  // 8. FULL-VAULT ENCOURAGEMENT QUOTE GIFT (78 — mines ALL highlights & notes across entire library!)
+  if (curatedHighlights.length > 0) {
     candidates.push({
-      kind: "highlight_gift",
-      score: 74,
-      headline: `Highlight Gift from recent reading`,
-      detail: `Resurface this exact saved highlight as a thoughtful midday/evening gift (NOT a nag): ${chosen}.${radarHint}`,
+      kind: "vault_encouragement_quote",
+      score: 78,
+      headline: `Encouragement Quote from Your Highlight Vault (${ctx.highlightVault.length} highlights scanned)`,
+      detail: `Scan the CURATED HIGHLIGHT & NOTE VAULT below (pulled from across ALL their books — starred quotes, box highlights, older gems & recent notes). Hand-pick the ONE exact quote they personally highlighted that delivers the encouragement, spiritual anchor, courage, or clarity they need RIGHT NOW. Quote it verbatim with the book title & page, connect it warmly to their current season/focus, and close with 1 light reflection question. (Pure encouragement gift — zero nagging!)`,
       templateSnippet: sanitizeSnippet(
-        "I pulled a sharp highlight from your recent reading to reflect on today",
-        "a quick highlight reflection from your recent reading",
+        "I pulled an encouraging quote from your own book highlights for today",
+        "an encouraging highlight pulled from your reading vault",
       ),
     });
   }
 
-  // 6. Open Action Item Check-in (non-overdue)
+  // 9. CROSS-BOOK DOT SYNTHESIS (76 — connects two different books in their vault!)
+  const distinctVaultBooks = Array.from(new Set(curatedHighlights.map((h) => h.bookTitle)));
+  if (distinctVaultBooks.length >= 2) {
+    candidates.push({
+      kind: "cross_book_synthesis",
+      score: 76,
+      headline: `Cross-Book Insight (${distinctVaultBooks.slice(0, 2).join(" × ")})`,
+      detail: `Look across the CURATED HIGHLIGHT & NOTE VAULT from two DIFFERENT books (e.g. "${distinctVaultBooks[0]}" and "${distinctVaultBooks[1]}" or any sharper pair in the vault). Reveal one surprising, illuminating thread connecting what both authors are teaching them right now, and ask how it applies to their week!`,
+      templateSnippet: sanitizeSnippet(
+        `spotted a sharp connection between two books in your highlights`,
+        "a sharp cross-book insight connecting your recent highlights",
+      ),
+    });
+  }
+
+  // 10. OPEN ACTION ITEM CHECK-IN (70)
   if (overdueActions.length === 0 && ctx.openActions.length > 0) {
     const act = ctx.openActions[0];
     candidates.push({
       kind: "open_action_nudge",
-      score: 69,
+      score: 70,
       headline: `Open Action: ${act.body.slice(0, 60)}`,
-      detail: `Active Action Board item from "${act.bookTitle}": "${act.body}"${act.dueDate ? ` (due ${act.dueDate})` : ""}. Ask one sharp, practical question about their next small step on it.`,
+      detail: `Active Action Board item from "${act.bookTitle}": "${act.body}"${act.dueDate ? ` (due ${act.dueDate})` : ""}. Ask one sharp, practical question about their next small move on it.`,
       templateSnippet: sanitizeSnippet(
         `quick check-in on your open action from ${act.bookTitle}`,
         "quick check-in on your active Action Board item",
@@ -401,7 +605,7 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
-  // 7. Quiet Drift Reset (2+ days since last reading day)
+  // 11. QUIET DRIFT RESET (68 — 2+ days without reading)
   if (ctx.daysSinceLastRead !== null && ctx.daysSinceLastRead >= 2) {
     const leadBook = ctx.currentlyReading[0] || "your current shelf";
     candidates.push({
@@ -416,7 +620,7 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
-  // 8. Preferred Rhythm Anchor (±65 min around checkInTime) or active-reading evening check-in
+  // 12. PREFERRED RHYTHM ANCHOR (±65 min around checkInTime)
   const anchorMins = parseHHMM(ctx.checkInTime, 20 * 60);
   const distToAnchor = Math.abs(clock.totalMinutes - anchorMins);
   if (distToAnchor <= 65 || opts.forceNow) {
@@ -425,7 +629,7 @@ export async function evaluateUserNudgeSignals(
       kind: "rhythm_anchor",
       score: distToAnchor <= 65 ? 64 : 61,
       headline: `Rhythm Check-In (${ctx.checkInTime} anchor)`,
-      detail: `Check in around their daily rhythm (${ctx.activeCommitment || "daily reading growth"}). Current lead book: ${leadBook}. ${ctx.hasReadToday ? "They HAVE read today — ask what single idea stuck with them!" : "No reading logged yet today — invite a calm 15-minute block before bed."}`,
+      detail: `Check in around their daily rhythm (${ctx.activeCommitment || "daily reading growth"}). Lead book: ${leadBook}. ${ctx.hasReadToday ? "They HAVE read today — ask what single idea stuck with them!" : "No reading logged yet today — invite a calm 15-minute block."}`,
       templateSnippet: sanitizeSnippet(
         "quick reading rhythm check-in on your current book and takeaway today",
         "your daily reading rhythm check-in is ready",
@@ -433,50 +637,81 @@ export async function evaluateUserNudgeSignals(
     });
   }
 
-  // Filter by user's chosen Nudge Style
+  // Filter by user's chosen Nudge Style (always keep user_scheduled_checkin & due_followup!)
   const styleFiltered = candidates.filter((c) => {
+    if (c.kind === "user_scheduled_checkin" || c.kind === "due_followup") return true;
     if (nudgeStyle === "followups_actions") {
       return (
-        c.kind === "due_followup" ||
         c.kind === "overdue_action" ||
         c.kind === "open_action_nudge" ||
         c.kind === "missed_schedule" ||
+        c.kind === "sunday_weekly_debrief" ||
         c.kind === "rhythm_anchor"
       );
     }
     if (nudgeStyle === "reflections_gifts") {
       return (
-        c.kind === "due_followup" ||
         c.kind === "near_finish_reflection" ||
-        c.kind === "highlight_gift" ||
+        c.kind === "vault_encouragement_quote" ||
+        c.kind === "cross_book_synthesis" ||
+        c.kind === "milestone_celebration" ||
+        c.kind === "sunday_weekly_debrief" ||
         c.kind === "rhythm_anchor"
       );
     }
     return true;
   });
 
-  // Anti-repetition: avoid sending the same signal angle twice in 24h (except due follow-ups)
-  const lastCoachMsg = [...ctx.messages].reverse().find((m) => m.role === "coach");
-  const lastCoachTextLow = (lastCoachMsg?.content || "").toLowerCase();
+  // Smart anti-repetition rotation across recent coach messages so nudges feel fresh & varied!
+  const recentCoachText = ctx.messages
+    .filter((m) => m.role === "coach")
+    .slice(-3)
+    .map((m) => m.content.toLowerCase())
+    .join(" ");
+
   const adjusted = (styleFiltered.length ? styleFiltered : candidates)
     .map((c) => {
       let score = c.score;
+      if (c.kind === "user_scheduled_checkin" || c.kind === "due_followup") {
+        return { ...c, score };
+      }
       if (
         c.kind === "near_finish_reflection" &&
-        lastCoachTextLow.includes("completion") &&
-        lastCoachTextLow.includes("reflection") &&
+        recentCoachText.includes("reflection") &&
         lastNudgeAtMs > 0 &&
         now - lastNudgeAtMs < 36 * 3_600_000
       ) {
         score -= 22;
       }
       if (
-        c.kind === "highlight_gift" &&
-        lastCoachTextLow.includes("highlight") &&
+        c.kind === "vault_encouragement_quote" &&
+        (recentCoachText.includes("highlighted") || recentCoachText.includes("your vault")) &&
         lastNudgeAtMs > 0 &&
-        now - lastNudgeAtMs < 24 * 3_600_000
+        now - lastNudgeAtMs < 20 * 3_600_000
       ) {
-        score -= 16;
+        score -= 14;
+      }
+      if (
+        c.kind === "cross_book_synthesis" &&
+        recentCoachText.includes("connection between") &&
+        lastNudgeAtMs > 0 &&
+        now - lastNudgeAtMs < 36 * 3_600_000
+      ) {
+        score -= 18;
+      }
+      if (
+        c.kind === "milestone_celebration" &&
+        recentCoachText.includes(`${ctx.currentStreak}-day`)
+      ) {
+        score -= 35;
+      }
+      if (
+        c.kind === "sunday_weekly_debrief" &&
+        recentCoachText.includes("weekly") &&
+        lastNudgeAtMs > 0 &&
+        now - lastNudgeAtMs < 18 * 3_600_000
+      ) {
+        score -= 30;
       }
       return { ...c, score };
     })
@@ -485,45 +720,51 @@ export async function evaluateUserNudgeSignals(
   const topSignal = adjusted[0] ?? null;
   if (!topSignal || (!opts.forceNow && topSignal.score < 60)) {
     return {
+      ...baseMeta,
       eligible: false,
       skippedReason: "no_high_value_signal",
       ctx,
       topSignal,
       allSignals: adjusted,
+      curatedHighlights,
       within24hWindow,
-      ...baseMeta,
     };
   }
 
   return {
+    ...baseMeta,
     eligible: true,
     ctx,
     topSignal,
     allSignals: adjusted,
+    curatedHighlights,
     within24hWindow,
-    ...baseMeta,
   };
 }
 
-const PROACTIVE_NUDGE_SYSTEM = `You are a deeply perceptive, warm, human personal Reading & Life Accountability Coach (inspired by Dot & Muse) proactively reaching out to your mentee on WhatsApp.
+const PROACTIVE_NUDGE_SYSTEM = `You are a deeply perceptive, wise, warm human personal Reading, Spiritual & Life Accountability Coach (inspired by Dot & Muse) proactively reaching out to your mentee on WhatsApp.
 
-This is a PROACTIVE nudge — they did NOT just message you. Respect their attention fiercely!
+This is a PROACTIVE nudge — they did NOT just message you (unless it's a user_scheduled_checkin they asked you for!). Respect their attention fiercely and make every single message genuinely worth opening!
 
-=== STRICT STRUCTURE (PHONE-SCANNABLE 3-BEAT FORMAT, 55–115 WORDS TOTAL) ===
-1. *Personal Hook* (1 crisp line): Warm, natural opening using their first name — grounded immediately in the specific signal (NEVER generic "Hi! Just checking in!" or "Hope you're having a great day!").
-2. *Concrete Context / Value* (blank line, then 2–3 tight bullets with "• " OR 2 sharp sentences): Quote the exact highlight, book page/%, overdue action, or open commitment cleanly so the message delivers real insight or clarity on its own.
-3. *One Low-Friction Question* (blank line, then 1 short standalone closing question): Effortless to answer in a 10-second voice note or 1-line text.
+=== STRICT PHONE-SCANNABLE 3-BEAT STRUCTURE (60–125 WORDS TOTAL) ===
+1. *Personal Hook* (1 crisp line): Warm, grounded, human opening using their first name — tied immediately to the specific signal (NEVER generic "Hi! Just checking in!" or "Hope you're doing well!").
+2. *Concrete Context / Real Value* (blank line, then 2–3 crisp "• " bullets OR a cleanly quoted highlight + sharp 1–2 sentence personal takeaway):
+   - If the signal is *vault_encouragement_quote*: Pick the ONE quote from their CURATED HIGHLIGHT & NOTE VAULT that best encourages, strengthens, or speaks to what they're walking through right now. Put the exact quote in _italics_ with the *Book Title* (and page if listed), then give 1–2 deeply encouraging sentences explaining why that truth fits their exact moment today!
+   - If the signal is *cross_book_synthesis*: Connect two real quotes/ideas from two different books in their vault into one sharp "aha!" realization.
+   - If the signal is *user_scheduled_checkin*: Acknowledge cleanly that you're checking in right when they asked, remind them of the exact topic, and keep it energizing and focused.
+   - For all other signals: Ground it in exact book names, pages, actions, or commitments — zero vagueness!
+3. *One Low-Friction Closing Question* (blank line, standalone short final paragraph): Effortless to answer in a 10-second voice note or 1-line text.
 
 === WHATSAPP FORMATTING RULES ===
-- Use native WhatsApp *single asterisks* for bold and _underscores_ for italics. NEVER use **double asterisks** or ### headers.
-- Sound 100% human, steady, encouraging, with gentle backbone — zero robotic dashboard recitations, zero streak guilt, zero emojis overload (at most 1 tasteful emoji if natural).
-- Check the RECENT COACH MESSAGES below — NEVER repeat a question or observation you just sent! If the signal feels stale or redundant (and forceNow is false), set "shouldSend": false so you stay respectfully quiet.
+- Native WhatsApp ONLY: *single asterisks* for bold, _underscores_ for italics, "• " for bullets. NEVER **double asterisks** or ### headings.
+- Sound 100% human, encouraging, perceptive, with warm backbone — zero robotic dashboard recitations, zero streak guilt, at most 1 tasteful emoji if it genuinely fits.
+- Read YOUR LAST COACH MESSAGES below — NEVER repeat a quote, question, or angle you just sent! If the signal feels stale or redundant (and forceNow / user_scheduled_checkin is false), set "shouldSend": false so you stay respectfully quiet.
 
 Respond ONLY with strict JSON:
 {
   "shouldSend": true,
-  "message": "<the 3-beat WhatsApp message, 55–115 words>",
-  "templateSnippet": "<1 plain-text phrase under 90 chars describing the update for a Meta Utility Template placeholder — NO newlines, NO asterisks, starts lowercase e.g. 'your reflection on The Excellency of Wisdom is ready to seal'>"
+  "message": "<the 3-beat WhatsApp message, 60–125 words>",
+  "templateSnippet": "<1 plain-text phrase under 90 chars describing the update for a Meta Utility Template placeholder — NO newlines, NO asterisks, starts lowercase>"
 }`;
 
 /**
@@ -532,57 +773,86 @@ Respond ONLY with strict JSON:
 export async function composeProactiveNudge(opts: {
   ctx: CoachContextSnapshot;
   signal: NudgeSignal;
+  curatedHighlights: VaultHighlightRef[];
   forceNow?: boolean;
 }): Promise<{
   shouldSend: boolean;
   message: string;
   templateSnippet: string;
 }> {
-  const { ctx, signal, forceNow } = opts;
+  const { ctx, signal, curatedHighlights, forceNow } = opts;
   const recentCoach = ctx.messages
     .filter((m) => m.role === "coach")
-    .slice(-3)
-    .map((m) => `- ${m.content.slice(0, 220)}`)
+    .slice(-4)
+    .map((m) => `- ${m.content.slice(0, 240)}`)
     .join("\n");
 
-  const recentHighlightsText = ctx.recentHighlights.slice(0, 5).join("\n- ");
+  const recentUser = ctx.messages
+    .filter((m) => m.role === "user")
+    .slice(-3)
+    .map((m) => `- ${m.content.slice(0, 200)}`)
+    .join("\n");
+
+  const vaultText = curatedHighlights
+    .slice(0, signal.kind === "vault_encouragement_quote" || signal.kind === "cross_book_synthesis" ? 22 : 8)
+    .map((h) => {
+      const meta = [
+        h.bookTitle,
+        h.page ? `p.${h.page}` : null,
+        h.starred ? "★Starred" : null,
+        h.isBox ? "Box" : null,
+        h.ageDays >= 7 ? `${h.ageDays}d ago` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return `- [${meta}] ${h.quote ? `"${h.quote}"` : ""}${h.quote && h.note ? " — Note: " : ""}${h.note}`;
+    })
+    .join("\n");
+
   const currentBooksText = ctx.currentlyReading.slice(0, 5).join("\n- ");
   const openActionsText = ctx.openActions
     .slice(0, 5)
-    .map((a) => `${a.body} (${a.bookTitle}${a.dueDate ? `, due ${a.dueDate}` : ""})`)
+    .map((a) => `${a.body} (${a.bookTitle}${a.dueDate ? `, due ${a.dueDate}${a.overdue ? " OVERDUE" : ""}` : ""})`)
     .join("\n- ");
 
   const userPrompt = [
     `READER FIRST NAME: ${ctx.coachNickname}`,
     `LOCAL TIME: ${ctx.localNowLabel}`,
-    `FORCE_NOW (user clicked manual test): ${Boolean(forceNow)}`,
+    `FORCE_NOW (manual trigger): ${Boolean(forceNow)}`,
     `TRIGGERED SIGNAL [${signal.kind} · score ${signal.score}]: ${signal.headline}`,
-    `SIGNAL CONTEXT: ${signal.detail}`,
+    `SIGNAL INSTRUCTION: ${signal.detail}`,
     ctx.activeCommitment ? `COMMITMENT: ${ctx.activeCommitment}` : null,
+    `STREAK: ${ctx.currentStreak}d · Read today: ${ctx.hasReadToday ? "Yes" : "Not yet"}`,
     currentBooksText ? `CURRENTLY READING:\n- ${currentBooksText}` : null,
     ctx.awaitingReflection.length
       ? `NEAR FINISH (NEEDS REFLECTION):\n- ${ctx.awaitingReflection.slice(0, 3).join("\n- ")}`
       : null,
     openActionsText ? `OPEN ACTIONS:\n- ${openActionsText}` : null,
-    recentHighlightsText ? `RECENT HIGHLIGHTS:\n- ${recentHighlightsText}` : null,
-    ctx.growthRadarSummary.length
-      ? `GROWTH RADAR:\n- ${ctx.growthRadarSummary.slice(0, 3).join("\n- ")}`
+    ctx.recentlyCompletedActions.length
+      ? `RECENTLY COMPLETED ACTIONS:\n- ${ctx.recentlyCompletedActions.slice(0, 3).join("\n- ")}`
       : null,
+    ctx.growthRadarSummary.length
+      ? `GROWTH & SPIRITUAL RADAR FOCUS:\n- ${ctx.growthRadarSummary.slice(0, 3).join("\n- ")}`
+      : null,
+    ctx.activePrescriptions.length
+      ? `ACTIVE PRESCRIPTIONS:\n- ${ctx.activePrescriptions.slice(0, 2).join("\n- ")}`
+      : null,
+    vaultText ? `CURATED HIGHLIGHT & NOTE VAULT (across ${ctx.highlightVault.length} total saved highlights):\n${vaultText}` : null,
+    recentUser ? `WHAT READER SHARED RECENTLY:\n${recentUser}` : null,
     recentCoach ? `YOUR LAST COACH MESSAGES (DO NOT REPEAT!):\n${recentCoach}` : null,
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  // Use GPT-6.1 Terra ("smart") for flagship/smart users, Haiku 5.5 ("fast") for fast users — ultra sharp & penny-cost!
   const tier = ctx.coachTier === "fast" ? "fast" : "smart";
 
   const raw = await complete({
     system: PROACTIVE_NUDGE_SYSTEM,
     user: userPrompt,
-    maxTokens: 520,
+    maxTokens: 560,
     tier,
     jsonMode: true,
-    temperature: 0.75,
+    temperature: 0.78,
     feature: "whatsapp-coach-nudge",
   });
 
@@ -591,7 +861,8 @@ export async function composeProactiveNudge(opts: {
     const m = stripped.match(/\{[\s\S]*\}/);
     const parsed = JSON.parse(m ? m[0] : stripped) as Record<string, unknown>;
     const msg = String(parsed.message || "").trim();
-    const shouldSend = forceNow ? Boolean(msg) : Boolean(parsed.shouldSend && msg);
+    const mustSend = Boolean(forceNow || signal.kind === "user_scheduled_checkin");
+    const shouldSend = mustSend ? Boolean(msg) : Boolean(parsed.shouldSend && msg);
     const snippet = sanitizeSnippet(
       String(parsed.templateSnippet || ""),
       signal.templateSnippet,
@@ -640,10 +911,11 @@ export async function executeUserNudge(
     };
   }
 
-  const { ctx, topSignal } = evalRes;
+  const { ctx, topSignal, curatedHighlights } = evalRes;
   const composed = await composeProactiveNudge({
     ctx,
     signal: topSignal,
+    curatedHighlights,
     forceNow: opts.forceNow,
   });
 
@@ -674,7 +946,9 @@ export async function executeUserNudge(
   }
 
   const now = Date.now();
-  const nextCount = evalRes.nudgesTodayCount + 1;
+  const nextCount = topSignal.bypassThrottle
+    ? evalRes.nudgesTodayCount
+    : evalRes.nudgesTodayCount + 1;
   const updatedFollowUps: PendingCoachFollowUp[] = ctx.pendingFollowUps.map((f) =>
     topSignal.followupId && f.id === topSignal.followupId
       ? { ...f, status: "sent" }
@@ -733,7 +1007,9 @@ export async function executeUserNudge(
           last_nudge_at_ms: now,
           nudges_today_ymd: evalRes.todayYmd,
           nudges_today_count: nextCount,
-          unanswered_nudges: evalRes.unansweredNudges + 1,
+          unanswered_nudges: topSignal.bypassThrottle
+            ? evalRes.unansweredNudges
+            : evalRes.unansweredNudges + 1,
           pending_followups: updatedFollowUps,
           pending_nudge_draft: null,
           updated_at: FieldValue.serverTimestamp(),
@@ -774,7 +1050,6 @@ export async function executeUserNudge(
 
   const tpl = await ensureCoachUtilityTemplate(false);
   if (tpl.status !== "APPROVED") {
-    // Save the prepared draft safely so it's ready as soon as template approves or user opens chat
     await threadRef.set(
       {
         user_id: uid,
@@ -823,7 +1098,9 @@ export async function executeUserNudge(
       last_nudge_at_ms: now,
       nudges_today_ymd: evalRes.todayYmd,
       nudges_today_count: nextCount,
-      unanswered_nudges: evalRes.unansweredNudges + 1,
+      unanswered_nudges: topSignal.bypassThrottle
+        ? evalRes.unansweredNudges
+        : evalRes.unansweredNudges + 1,
       updated_at: FieldValue.serverTimestamp(),
     },
     { merge: true },

@@ -31,17 +31,34 @@ function hasValidCronSecret(req: NextRequest): boolean {
 }
 
 async function runSweep(opts: { dryRun?: boolean }): Promise<NextResponse> {
+  // Scan accountability_threads (both proactive-opted-in members AND anyone with an explicit user-scheduled check-in due!)
   const snap = await adminDb
     .collection("accountability_threads")
-    .where("nudge_mode", "in", ["gentle", "active"])
-    .limit(100)
+    .limit(120)
     .get();
+
+  const now = Date.now();
+  const eligibleDocs = snap.docs.filter((docSnap) => {
+    const d = docSnap.data() ?? {};
+    const mode = String(d.nudge_mode || "off");
+    if (mode === "gentle" || mode === "active") return true;
+    const fups = Array.isArray(d.pending_followups)
+      ? (d.pending_followups as Array<Record<string, unknown>>)
+      : [];
+    return fups.some(
+      (f) =>
+        f &&
+        f.status === "pending" &&
+        Boolean(f.user_requested) &&
+        Number(f.due_at_ms || 0) <= now + 15 * 60_000,
+    );
+  });
 
   const results: NudgeRunResult[] = [];
   let sentCount = 0;
   let skippedCount = 0;
 
-  for (const docSnap of snap.docs) {
+  for (const docSnap of eligibleDocs) {
     const data = docSnap.data() ?? {};
     const uid = String(data.user_id || docSnap.id.replace(/_coach$/, "")).trim();
     if (!uid) continue;
@@ -67,7 +84,7 @@ async function runSweep(opts: { dryRun?: boolean }): Promise<NextResponse> {
       ok: true,
       mode: "sweep",
       dryRun: Boolean(opts.dryRun),
-      scanned: snap.docs.length,
+      scanned: eligibleDocs.length,
       sent: sentCount,
       skipped: skippedCount,
       results: results.map((r) => ({

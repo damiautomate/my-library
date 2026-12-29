@@ -2,8 +2,9 @@ name: Proactive WhatsApp Coach Nudge Heartbeat
 
 on:
   schedule:
-    # Runs hourly during waking hours (05:15–21:15 UTC = 06:15–22:15 WAT Nigeria)
-    - cron: "15 5-21 * * *"
+    # Runs every 30 min during waking hours (05:00–21:30 UTC = 06:00–22:30 WAT Nigeria)
+    # so user-scheduled check-ins land accurately while quiet-hour/cap checks cost $0!
+    - cron: "0,30 5-21 * * *"
   workflow_dispatch:
     inputs:
       dryRun:
