@@ -321,7 +321,7 @@ export async function evaluateUserNudgeSignals(
     curatedHighlights: [] as VaultHighlightRef[],
   };
 
-  // Pre-check whether an EXPLICIT user-requested check-in is due right now (within +15 min grace)
+  // Pre-check whether an EXPLICIT user-requested check-in or implicit follow-up is due right now
   const rawFups = Array.isArray(threadData.pending_followups)
     ? (threadData.pending_followups as PendingCoachFollowUp[])
     : [];
@@ -330,10 +330,25 @@ export async function evaluateUserNudgeSignals(
       f &&
       f.status === "pending" &&
       Boolean(f.user_requested) &&
-      Number(f.due_at_ms || 0) <= now + 15 * 60_000,
+      Number(f.due_at_ms || 0) <= now + 2 * 60_000,
+  );
+  const hasDueImplicit = rawFups.some(
+    (f) =>
+      f &&
+      f.status === "pending" &&
+      !f.user_requested &&
+      Number(f.due_at_ms || 0) <= now,
   );
 
-  // Explicit user-scheduled check-ins ALWAYS bypass quiet hours, daily caps & unanswered backoff!
+  // Compute last touch strictly from the single thread doc (0 extra Firestore reads!)
+  const rawMsgs = Array.isArray(threadData.messages)
+    ? (threadData.messages as Array<Record<string, unknown>>)
+    : [];
+  const lastMsgFromDocMs = rawMsgs.length
+    ? Number(rawMsgs[rawMsgs.length - 1]?.created_at_ms || 0)
+    : 0;
+
+  // Explicit user-scheduled check-ins ALWAYS bypass quiet hours, daily caps, cooldowns & unanswered backoff!
   if (!opts.forceNow && !hasDueUserScheduled) {
     if (nudgeMode === "off") {
       return { eligible: false, skippedReason: "nudges_off", allSignals: [], within24hWindow: false, ...baseMeta };
@@ -367,6 +382,33 @@ export async function evaluateUserNudgeSignals(
       return {
         eligible: false,
         skippedReason: `daily_cap_reached_${maxPerDay}`,
+        allSignals: [],
+        within24hWindow: false,
+        ...baseMeta,
+      };
+    }
+    // Check spacing cooldown BEFORE loading full library context (saves 1,500+ Firestore reads per silent tick!)
+    const lastTouchPreMs = Math.max(lastNudgeAtMs, lastUserWaField, lastMsgFromDocMs);
+    const minGapHours = hasDueImplicit
+      ? 2
+      : nudgeMode === "active"
+        ? 4.5
+        : 8;
+    if (lastTouchPreMs > 0 && now - lastTouchPreMs < minGapHours * 3_600_000) {
+      return {
+        eligible: false,
+        skippedReason: "recent_activity_cooldown",
+        allSignals: [],
+        within24hWindow: false,
+        ...baseMeta,
+      };
+    }
+    // Keep 5-minute heartbeat ticks ultra-cheap on Firestore reads: ambient library scans run in the
+    // first 8 minutes of each half-hour, while due scheduled check-ins & follow-ups run EVERY 5-min tick!
+    if (!hasDueImplicit && clock.minute % 30 >= 8) {
+      return {
+        eligible: false,
+        skippedReason: "ambient_scan_window_wait",
         allSignals: [],
         within24hWindow: false,
         ...baseMeta,
@@ -407,7 +449,7 @@ export async function evaluateUserNudgeSignals(
 
   // Separate explicit user-scheduled check-ins vs implicit Dot-style follow-ups
   const dueUserScheduled = ctx.pendingFollowUps
-    .filter((f) => f.status === "pending" && f.user_requested && f.due_at_ms <= now + 15 * 60_000)
+    .filter((f) => f.status === "pending" && f.user_requested && f.due_at_ms <= now + 2 * 60_000)
     .sort((a, b) => a.due_at_ms - b.due_at_ms);
 
   const dueImplicitFollowUps = ctx.pendingFollowUps

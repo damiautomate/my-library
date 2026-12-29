@@ -50,7 +50,7 @@ async function runSweep(opts: { dryRun?: boolean }): Promise<NextResponse> {
         f &&
         f.status === "pending" &&
         Boolean(f.user_requested) &&
-        Number(f.due_at_ms || 0) <= now + 15 * 60_000,
+        Number(f.due_at_ms || 0) <= now + 2 * 60_000,
     );
   });
 
@@ -166,7 +166,7 @@ export async function POST(req: NextRequest) {
   );
 }
 
-/** Optional GET trigger for cron runners that send GET with `x-cron-secret`. */
+/** GET trigger for external cron runners (e.g. cron-job.org) with `x-cron-secret`, `?secret=`, or `X-Sync-Token` / `?token=`. */
 export async function GET(req: NextRequest) {
   if (!isWhatsAppConfigured()) {
     return NextResponse.json(
@@ -174,9 +174,19 @@ export async function GET(req: NextRequest) {
       { status: 503 },
     );
   }
-  if (!hasValidCronSecret(req)) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
   const dryRun = req.nextUrl.searchParams.get("dryRun") === "1";
-  return runSweep({ dryRun });
+  if (hasValidCronSecret(req)) {
+    return runSweep({ dryRun });
+  }
+  const qTok = (req.nextUrl.searchParams.get("token") || "").trim();
+  if (req.headers.get("x-sync-token") || qTok) {
+    const authReq = qTok
+      ? new NextRequest(req.url, { headers: { "x-sync-token": qTok } })
+      : req;
+    const syncAuth = await verifyDesktopSyncRequest(authReq);
+    if (!(syncAuth instanceof NextResponse)) {
+      return runSweep({ dryRun });
+    }
+  }
+  return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 }

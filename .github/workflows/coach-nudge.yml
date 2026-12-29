@@ -2,9 +2,9 @@ name: Proactive WhatsApp Coach Nudge Heartbeat
 
 on:
   schedule:
-    # Runs every 30 min during waking hours (05:00–21:30 UTC = 06:00–22:30 WAT Nigeria)
-    # so user-scheduled check-ins land accurately while quiet-hour/cap checks cost $0!
-    - cron: "0,30 5-21 * * *"
+    # Off-peak minutes every 10 min during waking hours (05:03–22:53 UTC = 06:03–23:53 WAT)
+    # Avoids GitHub's congested :00 and :30 slots AND keeps Render warm for its 5-min loop!
+    - cron: "3,13,23,33,43,53 5-22 * * *"
   workflow_dispatch:
     inputs:
       dryRun:
@@ -21,13 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Trigger My Library Proactive Coach Nudge Tick
+      - name: Trigger My Library Proactive Coach Nudge Tick & Warm Render Backup
         env:
           APP_URL: ${{ vars.APP_URL || 'https://my-library-gold.vercel.app' }}
+          RENDER_URL: ${{ vars.RENDER_URL || 'https://chapter-reader-studio.onrender.com' }}
           COACH_CRON_SECRET: ${{ secrets.COACH_CRON_SECRET }}
           COACH_SYNC_TOKEN: ${{ secrets.COACH_SYNC_TOKEN }}
           DRY_RUN: ${{ inputs.dryRun || 'false' }}
         run: |
+          # Keep Render US companion awake during waking hours so its 5-minute heartbeat stays live!
+          curl -fsS --max-time 20 "${RENDER_URL%/}/health" >/dev/null 2>&1 || true
+
           PAYLOAD='{}'
           if [ "$DRY_RUN" = "true" ]; then
             PAYLOAD='{"dryRun":true}'
