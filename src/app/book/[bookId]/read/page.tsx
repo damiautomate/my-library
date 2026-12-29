@@ -503,14 +503,13 @@ function ReadContent() {
                   {displayPct}%
                 </span>
                 {displayPct >= 95 && !isMastered && (
-                  <button
-                    type="button"
-                    onClick={() => setCompletionOpen(true)}
+                  <Link
+                    href={`/book/${book.id}/reflect`}
                     className="rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-700 hover:bg-amber-500/25 dark:text-amber-300"
-                    title="Complete your Book Reflection to unlock 100%"
+                    title="Open Reflection Studio to unlock 100%"
                   >
                     Reflect → 100%
-                  </button>
+                  </Link>
                 )}
               </div>
             )}
@@ -852,14 +851,16 @@ function ReadContent() {
                 Review all your highlights &amp; notes side by side and synthesize your key lessons.
               </p>
             </div>
-            <Button variant="primary" onClick={() => setCompletionOpen(true)}>
-              <Award size={14} className="mr-1.5" />
-              {progress?.completion_reflection?.lessons_learned?.trim() ||
-              progress?.completion_reflection?.core_thesis?.trim() ||
-              progress?.completion_reflection?.action_commitments?.trim()
-                ? "Continue Reflection Draft"
-                : "Complete Reflection"}
-            </Button>
+            <Link href={`/book/${book.id}/reflect`}>
+              <Button variant="primary">
+                <Award size={14} className="mr-1.5" />
+                {progress?.completion_reflection?.lessons_learned?.trim() ||
+                progress?.completion_reflection?.core_thesis?.trim() ||
+                progress?.completion_reflection?.action_commitments?.trim()
+                  ? "Continue Reflection Draft"
+                  : "Open Reflection Studio"}
+              </Button>
+            </Link>
           </div>
         </div>
       )}

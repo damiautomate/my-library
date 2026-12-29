@@ -1746,7 +1746,7 @@ function ReadingPlanWorkspace() {
                                       key={book.id}
                                       href={
                                         reading.state === "reflect"
-                                          ? `/book/${book.id}?finish=1`
+                                          ? `/book/${book.id}/reflect`
                                           : `/book/${book.id}/read`
                                       }
                                       onClick={(e) => e.stopPropagation()}
@@ -1822,7 +1822,7 @@ function ReadingPlanWorkspace() {
                                             }
                                             href={
                                               reading.state === "reflect"
-                                                ? `/book/${book.id}?finish=1`
+                                                ? `/book/${book.id}/reflect`
                                                 : undefined
                                             }
                                           />

@@ -1143,7 +1143,7 @@ export function SpiritualBalanceView({
                                 key={book.id}
                                 href={
                                   reading.state === "reflect"
-                                    ? `/book/${book.id}?finish=1`
+                                    ? `/book/${book.id}/reflect`
                                     : `/book/${book.id}/read`
                                 }
                                 onClick={(e) => e.stopPropagation()}
@@ -1383,7 +1383,7 @@ export function SpiritualBalanceView({
                                           }
                                           href={
                                             reading.state === "reflect"
-                                              ? `/book/${book.id}?finish=1`
+                                              ? `/book/${book.id}/reflect`
                                               : undefined
                                           }
                                         />

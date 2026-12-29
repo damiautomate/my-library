@@ -39,8 +39,8 @@ function shouldHideWidget(pathname: string | null): boolean {
   if (!pathname) return true;
   if (HIDDEN_EXACT_PATHS.has(pathname)) return true;
   if (pathname.startsWith("/share/")) return true;
-  // Keep distraction-free PDF/EPUB reading canvas completely unobstructed!
-  if (/^\/book\/[^/]+\/read/.test(pathname)) return true;
+  // Keep distraction-free PDF/EPUB reading & reflection canvases completely unobstructed!
+  if (/^\/book\/[^/]+\/(read|reflect)/.test(pathname)) return true;
   return false;
 }
 

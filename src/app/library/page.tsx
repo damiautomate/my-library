@@ -613,7 +613,7 @@ function TodayDeskWorkspace() {
                     )}
                     {needsCompletionReflection(spotlight.progress) && (
                       <Link
-                        href={`/book/${spotlight.book.id}?finish=1`}
+                        href={`/book/${spotlight.book.id}/reflect`}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3.5 py-2.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/25 dark:text-emerald-300"
                       >
                         <Sparkles size={14} />
@@ -645,7 +645,11 @@ function TodayDeskWorkspace() {
                         className="group relative flex items-center gap-2.5 rounded-xl border ml-hairline bg-parchment-50/70 p-2 transition-colors hover:bg-parchment-100"
                       >
                         <Link
-                          href={`/book/${book.id}/read`}
+                          href={
+                            needsCompletionReflection(progress)
+                              ? `/book/${book.id}/reflect`
+                              : `/book/${book.id}/read`
+                          }
                           className="flex min-w-0 flex-1 items-center gap-2.5"
                         >
                           <div className="h-11 w-8 flex-shrink-0 overflow-hidden rounded-md bg-parchment-200 shadow-2xs">
@@ -664,7 +668,9 @@ function TodayDeskWorkspace() {
                             <p className="text-[11px] text-ink-500">
                               {effectiveProgressPercent(progress)}%
                               {needsCompletionReflection(progress)
-                                ? " · Reflect"
+                                ? progress.completion_reflection?.lessons_learned?.trim()
+                                  ? " · Draft saved"
+                                  : " · Reflect"
                                 : " read"}
                             </p>
                           </div>

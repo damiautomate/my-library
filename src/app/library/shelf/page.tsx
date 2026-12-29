@@ -242,12 +242,23 @@ function ShelfContent() {
                     />
                   </Link>
 
-                  {/* Progress pill at bottom-left */}
-                  {(pct > 0 || progress.current_page) && (
-                    <span className="pointer-events-none absolute bottom-2 left-2 rounded-full bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-xs">
-                      {pct > 0 ? `${pct}%${needsRefl ? " · Reflect" : ""}` : `p.${progress.current_page}`}
-                    </span>
-                  )}
+                  {/* Progress pill at bottom-left (links directly to Reflection Studio when 95% · Reflect!) */}
+                  {(pct > 0 || progress.current_page) &&
+                    (needsRefl ? (
+                      <Link
+                        href={`/book/${book.id}/reflect`}
+                        onClick={(e) => e.stopPropagation()}
+                        className="absolute bottom-2 left-2 rounded-full bg-amber-600/95 px-2.5 py-0.5 text-[10px] font-bold text-white shadow-sm backdrop-blur-xs hover:bg-amber-700"
+                      >
+                        {progress.completion_reflection?.lessons_learned?.trim()
+                          ? "95% · Draft →"
+                          : "95% · Reflect →"}
+                      </Link>
+                    ) : (
+                      <span className="pointer-events-none absolute bottom-2 left-2 rounded-full bg-slate-950/75 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-xs">
+                        {pct > 0 ? `${pct}%` : `p.${progress.current_page}`}
+                      </span>
+                    ))}
 
                   {/* Quick Remove & Shelf Status Menu Trigger */}
                   <div

@@ -120,21 +120,23 @@ function BookDetailContent() {
     return watchProgress(firebaseUser.uid, bookId, setProgress);
   }, [firebaseUser, bookId]);
 
-  // ?finish=1 from the reader's near-100% nudge opens the modal automatically
+  // ?finish=1 legacy links redirect seamlessly to the dedicated Reflection Studio page
   useEffect(() => {
-    if (search.get("finish") === "1") setShowFinish(true);
-  }, [search]);
+    if (search.get("finish") === "1" && bookId) {
+      router.replace(`/book/${bookId}/reflect`);
+    }
+  }, [search, bookId, router]);
 
   const handleShelf = useCallback(
     async (next: ReadingStatus) => {
       if (!firebaseUser || !bookId) return;
       if (next === "finished") {
-        setShowFinish(true);
+        router.push(`/book/${bookId}/reflect`);
         return;
       }
       await setStatus(firebaseUser.uid, bookId, next);
     },
-    [firebaseUser, bookId],
+    [firebaseUser, bookId, router],
   );
 
   if (book === undefined) {
@@ -352,7 +354,7 @@ function BookDetailContent() {
                 progress?.status === "finished" ||
                 Boolean(progress?.completion_reflection?.completed_at)
               }
-              onClick={() => setShowFinish(true)}
+              onClick={() => router.push(`/book/${book.id}/reflect`)}
               tone="forest"
             />
           </div>
@@ -770,16 +772,13 @@ function BookDetailContent() {
                   : "📝 Draft Saved"}
               </p>
               <div className="mt-3">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="primary"
-                  onClick={() => setShowFinish(true)}
-                >
-                  {progress.completion_reflection.completed_at
-                    ? "Edit Reflection"
-                    : "Continue Reflection →"}
-                </Button>
+                <Link href={`/book/${book.id}/reflect`}>
+                  <Button type="button" size="sm" variant="primary">
+                    {progress.completion_reflection.completed_at
+                      ? "Open Reflection Studio"
+                      : "Continue Reflection →"}
+                  </Button>
+                </Link>
               </div>
             </div>
             <div className="md:col-span-9 space-y-4">
