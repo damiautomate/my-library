@@ -14,6 +14,7 @@ import {
 } from "firebase/firestore";
 import { db } from "./firebase/client";
 import { chapterForPage } from "./chapters";
+import { GUEST_USER_ID } from "./progress";
 import type { LifeDomain } from "./taxonomy";
 import type {
   EpubChapterMapping,
@@ -137,6 +138,28 @@ export const HIGHLIGHT_COLORS: HighlightColor[] = [
   { hex: "#9B83B0", label: "Plum", suggests: "insight" },
 ];
 
+const NAMED_NOTE_HEX: Record<string, string> = {
+  gold: "#E8C766",
+  yellow: "#E8C766",
+  blue: "#6E97B8",
+  green: "#6FA07A",
+  rose: "#C98BA0",
+  pink: "#C98BA0",
+  plum: "#9B83B0",
+  violet: "#9B83B0",
+};
+
+/** Normalize any legacy named highlight color (e.g. "gold") to a valid 6-digit hex color. */
+export function normalizeHighlightHex(
+  color?: string | null,
+  fallback = "#E8C766",
+): string {
+  const raw = (color ?? "").trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(raw)) return raw;
+  const mapped = NAMED_NOTE_HEX[raw.toLowerCase()];
+  return mapped ?? fallback;
+}
+
 // ============================================================
 // ANCHORS
 // ============================================================
@@ -240,15 +263,16 @@ export async function createNote(
   return ref.id;
 }
 
-/** Patch a note. `updated_at` is always refreshed. */
+/** Patch a note. `updated_at` is always refreshed; undefined keys are stripped. */
 export async function updateNote(
   noteId: string,
   patch: Partial<Omit<NoteDoc, "created_at">>,
 ): Promise<void> {
-  await updateDoc(doc(db, COL, noteId), {
-    ...patch,
-    updated_at: serverTimestamp(),
-  });
+  const clean: Record<string, unknown> = { updated_at: serverTimestamp() };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined) clean[k] = v;
+  }
+  await updateDoc(doc(db, COL, noteId), clean);
 }
 
 /**
@@ -279,6 +303,7 @@ export async function listBookNotes(
   userId: string,
   bookId: string,
 ): Promise<Note[]> {
+  if (!userId || !bookId || userId === GUEST_USER_ID) return [];
   const snap = await getDocs(
     query(collection(db, COL), where("user_book", "==", userBook(userId, bookId))),
   );
@@ -292,9 +317,14 @@ export function watchBookNotes(
   bookId: string,
   cb: (notes: Note[]) => void,
 ): Unsubscribe {
+  if (!userId || !bookId || userId === GUEST_USER_ID) {
+    cb([]);
+    return () => {};
+  }
   return onSnapshot(
     query(collection(db, COL), where("user_book", "==", userBook(userId, bookId))),
     (snap) => cb(snap.docs.map((d) => ({ id: d.id, ...(d.data() as NoteDoc) }))),
+    (err) => console.warn("[notes] watchBookNotes error:", err),
   );
 }
 
@@ -328,6 +358,9 @@ export function watchAllUserNotes(
           cur.latest = list;
           cur.listeners.forEach((fn) => fn(list));
         }
+      },
+      (err) => {
+        console.warn("[notes] watchAllUserNotes error:", err);
       },
     );
     entry = { unsub, listeners, latest: null, lingerTimer: null };
@@ -401,7 +434,8 @@ export function groupNotesByChapter(
 
   const byIndex = new Map<number | null, Note[]>();
   for (const n of notes) {
-    const key = n.anchor.chapter_index;
+    const rawKey = n.anchor?.chapter_index;
+    const key: number | null = typeof rawKey === "number" ? rawKey : null;
     const arr = byIndex.get(key) ?? [];
     arr.push(n);
     byIndex.set(key, arr);

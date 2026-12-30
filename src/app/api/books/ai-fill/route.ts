@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { verifyRequestUser } from "@/lib/server-auth";
+import { isTrustedCloudinaryUrl, verifyRequestUser } from "@/lib/server-auth";
 import { classifyBook, type ClassifiedBook } from "@/lib/ai/classify";
 import { extractPdfText } from "@/lib/pdf-extract";
 import { cleanIsbn, isValidIsbn, lookupIsbn } from "@/lib/isbn-lookup";
@@ -142,8 +142,15 @@ export async function POST(req: NextRequest) {
   if (pdfText) {
     notes.push(`Used extracted book text (${pdfText.length} chars) for grounding.`);
   } else if (body.pdf_url) {
-    console.info(`[ai-fill] extracting PDF text from ${body.pdf_url}`);
-    pdfText = await extractPdfText(body.pdf_url, 25);
+    const cleanPdfUrl = String(body.pdf_url).trim();
+    if (!isTrustedCloudinaryUrl(cleanPdfUrl)) {
+      return NextResponse.json(
+        { error: "PDF URL must be hosted in My Library storage." },
+        { status: 400 },
+      );
+    }
+    console.info(`[ai-fill] extracting PDF text from ${cleanPdfUrl}`);
+    pdfText = await extractPdfText(cleanPdfUrl, 25);
     if (pdfText) {
       notes.push(`Read first ~25 pages (${pdfText.length} chars) for grounding.`);
     } else {

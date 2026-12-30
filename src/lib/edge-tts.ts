@@ -697,6 +697,7 @@ export async function synthesizeStudioNeural(opts: {
   speed?: number;
   maxAttempts?: number;
   timeoutMs?: number;
+  totalBudgetMs?: number;
 }): Promise<StudioSynthesisResult> {
   const voiceInfo = normalizeStudioVoice(opts.voiceId);
   const speed = Math.max(0.5, Math.min(2.25, Number(opts.speed || 1.0)));
@@ -725,16 +726,24 @@ export async function synthesizeStudioNeural(opts: {
 
   // STRICT SPEAKER IDENTITY LOCK: NEVER substitute a different speaker or Multilingual variant
   // (AndrewMultilingual has a noticeably different timbre/cadence than AndrewNeural).
-  const attempts = Math.max(1, Math.min(5, Number(opts.maxAttempts || 5)));
+  const attempts = Math.max(1, Math.min(5, Number(opts.maxAttempts || 3)));
+  const startedAt = Date.now();
+  const budgetMs = opts.totalBudgetMs ?? 12_000;
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
+    const remainingMs = budgetMs - (Date.now() - startedAt);
+    if (attempt > 0 && remainingMs < 1_500) break;
+    const perAttemptTimeout = Math.max(
+      2_000,
+      Math.min(opts.timeoutMs ?? (attempt === 0 ? 6_000 : 7_000), remainingMs),
+    );
     const tryEdgeVoice = voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
         edgeVoice: tryEdgeVoice,
         rateStr,
-        timeoutMs: opts.timeoutMs ?? (attempt === 0 ? 10_000 : 14_000),
+        timeoutMs: perAttemptTimeout,
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =
@@ -764,9 +773,17 @@ export async function synthesizeStudioNeural(opts: {
           clockSkewSeconds = parsedMs / 1000 - Date.now() / 1000;
         }
       }
-      // Jittered backoff eases Microsoft Edge ECONNRESET bursts cleanly while preserving exact speaker identity
-      const backoff = 260 + attempt * 420 + Math.floor(Math.random() * 220);
-      await new Promise((r) => setTimeout(r, backoff));
+      // Only sleep between retries — never waste time sleeping after the final failed attempt
+      if (attempt < attempts - 1) {
+        const left = budgetMs - (Date.now() - startedAt);
+        const backoff = Math.min(
+          260 + attempt * 380 + Math.floor(Math.random() * 180),
+          Math.max(0, left - 1_500),
+        );
+        if (backoff > 0) {
+          await new Promise((r) => setTimeout(r, backoff));
+        }
+      }
     }
   }
 

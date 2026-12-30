@@ -40,19 +40,22 @@ export function AudioPlayer({
     [userId, bookId],
   );
 
-  // Restore initial position once the metadata is known
+  // Restore initial position once the metadata is known (including if already loaded)
   useEffect(() => {
     const a = audioRef.current;
     if (!a) return;
-    const onMeta = () => {
-      setDuration(a.duration);
-      if (initialSeconds > 0 && initialSeconds < a.duration) {
-        a.currentTime = initialSeconds;
-        setCurrent(initialSeconds);
+    const applyMeta = () => {
+      if (Number.isFinite(a.duration) && a.duration > 0) {
+        setDuration(a.duration);
+        if (initialSeconds > 0 && initialSeconds < a.duration && a.currentTime < 0.5) {
+          a.currentTime = initialSeconds;
+          setCurrent(initialSeconds);
+        }
       }
     };
-    a.addEventListener("loadedmetadata", onMeta);
-    return () => a.removeEventListener("loadedmetadata", onMeta);
+    if (a.readyState >= 1) applyMeta();
+    a.addEventListener("loadedmetadata", applyMeta);
+    return () => a.removeEventListener("loadedmetadata", applyMeta);
   }, [initialSeconds]);
 
   // Save every 10s while playing (spec §16)
@@ -69,12 +72,28 @@ export function AudioPlayer({
     return () => clearInterval(id);
   }, [playing, duration, saver, onPercentChange]);
 
-  // Flush on unmount
+  // Flush on unmount, pagehide, and tab hide
   useEffect(() => {
-    return () => {
+    const flushNow = () => {
+      const a = audioRef.current;
+      if (a && Number.isFinite(a.currentTime) && a.currentTime > 0) {
+        const dur = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : duration;
+        const pct = dur > 0 ? Math.round((a.currentTime / dur) * 100) : undefined;
+        saver.save({ current_audio_seconds: Math.round(a.currentTime), current_percent: pct });
+      }
       void saver.flush();
     };
-  }, [saver]);
+    const onVis = () => {
+      if (document.visibilityState === "hidden") flushNow();
+    };
+    window.addEventListener("pagehide", flushNow);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("pagehide", flushNow);
+      document.removeEventListener("visibilitychange", onVis);
+      flushNow();
+    };
+  }, [saver, duration]);
 
   function handleSeek(e: React.ChangeEvent<HTMLInputElement>) {
     const a = audioRef.current;
@@ -91,16 +110,19 @@ export function AudioPlayer({
     const a = audioRef.current;
     if (!a) return;
     if (a.paused) {
-      void a.play();
+      void a.play().catch((err) => {
+        console.warn("[audio-player] play blocked/failed:", err);
+      });
     } else {
       a.pause();
-      // Save on pause (spec §16)
+      // Save immediately on pause (spec §16)
       const pct =
         duration > 0 ? Math.round((a.currentTime / duration) * 100) : undefined;
       saver.save({
         current_audio_seconds: Math.round(a.currentTime),
         current_percent: pct,
       });
+      void saver.flush();
     }
   }
 

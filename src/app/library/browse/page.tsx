@@ -71,6 +71,7 @@ function BrowseContent() {
   useEffect(() => {
     listBooks({ status: "published" })
       .then(setBooks)
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
 

@@ -160,20 +160,24 @@ function MemberUploadWorkspace() {
   }, []);
 
   useEffect(() => {
-    if (!firebaseUser) return;
+    if (!firebaseUser || (!canAddBooks && !isAdmin)) return;
+    let cancelled = false;
     (async () => {
       try {
         const token = await firebaseUser.getIdToken();
         const res = await fetch("/api/members/directory", {
           headers: { Authorization: `Bearer ${token}` },
         });
-        if (res.ok) {
+        if (res.ok && !cancelled) {
           const data = (await res.json()) as { members?: DirectoryMember[] };
-          setMembers(data.members ?? []);
+          if (!cancelled) setMembers(data.members ?? []);
         }
       } catch {}
     })();
-  }, [firebaseUser]);
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser, canAddBooks, isAdmin]);
 
   if (!canAddBooks && !isAdmin) {
     return (
@@ -544,6 +548,12 @@ function MemberUploadWorkspace() {
     if (bookFile.size > maxBytes) {
       setError(
         `File is too large. Max for ${isPdf ? "PDF" : "EPUB"} is ${Math.round(maxBytes / (1024 * 1024))} MB.`,
+      );
+      return;
+    }
+    if (coverFile && coverFile.size > MAX_BYTES.cover) {
+      setError(
+        `Cover image is too large. Max size is ${Math.round(MAX_BYTES.cover / (1024 * 1024))} MB.`,
       );
       return;
     }

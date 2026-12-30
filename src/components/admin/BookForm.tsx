@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Search as SearchIcon,
   Sparkles,
@@ -120,7 +120,14 @@ export function fromBook(book: Book): BookFormValue {
 /** Convert form value into a partial BookDoc ready to persist. */
 export function toBookDoc(
   v: BookFormValue,
-  existing?: Pick<Book, "spiritual_pillars" | "spiritual_subcategories"> | null,
+  existing?: Pick<
+    Book,
+    | "spiritual_pillars"
+    | "spiritual_subcategories"
+    | "pairs_with"
+    | "parent_books"
+    | "child_books"
+  > | null,
 ): Partial<BookDoc> {
   const authors = v.authors
     .split(",")
@@ -133,23 +140,34 @@ export function toBookDoc(
     (existing?.spiritual_pillars?.length ?? 0) > 0 ||
     (existing?.spiritual_subcategories?.length ?? 0) > 0;
 
+  const parseBoundedNum = (
+    raw: string,
+    min: number,
+    max: number,
+  ): number | undefined => {
+    if (!raw.trim()) return undefined;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < min || n > max) return undefined;
+    return n;
+  };
+
   const partial: Partial<BookDoc> = {
     title: v.title.trim(),
     subtitle: v.subtitle.trim() || undefined,
     authors,
     description: v.description.trim() || undefined,
     cover_url: v.cover_url.trim() || undefined,
-    isbn_10: v.isbn_10.replace(/\D/g, "") || undefined,
+    isbn_10: v.isbn_10.replace(/[^0-9Xx]/g, "").toUpperCase() || undefined,
     isbn_13: v.isbn_13.replace(/\D/g, "") || undefined,
     publisher: v.publisher.trim() || undefined,
-    publication_year: v.publication_year
-      ? Number(v.publication_year)
-      : undefined,
+    publication_year: parseBoundedNum(v.publication_year, 0, 3000),
     language: v.language || "en",
-    page_count: v.page_count ? Number(v.page_count) : undefined,
-    estimated_reading_time_hours: v.estimated_reading_time_hours
-      ? Number(v.estimated_reading_time_hours)
-      : undefined,
+    page_count: parseBoundedNum(v.page_count, 0, 100000),
+    estimated_reading_time_hours: parseBoundedNum(
+      v.estimated_reading_time_hours,
+      0,
+      10000,
+    ),
     why_this_book: v.why_this_book.trim() || undefined,
     amazon_url: v.amazon_url.trim() || undefined,
     external_url: v.external_url.trim() || undefined,
@@ -175,9 +193,9 @@ export function toBookDoc(
     cultural_contexts: v.cultural_contexts,
     outcomes: v.outcomes,
     fields: v.fields,
-    pairs_with: [],
-    parent_books: [],
-    child_books: [],
+    pairs_with: existing?.pairs_with ?? [],
+    parent_books: existing?.parent_books ?? [],
+    child_books: existing?.child_books ?? [],
     status: v.status,
   };
 
@@ -210,6 +228,8 @@ export function BookForm({
   );
   const [autoCoverBusy, setAutoCoverBusy] = useState(false);
   const [autoCoverErr, setAutoCoverErr] = useState<string | null>(null);
+  const valueRef = useRef(value);
+  valueRef.current = value;
 
   function set<K extends keyof BookFormValue>(key: K, v: BookFormValue[K]) {
     onChange({ ...value, [key]: v });
@@ -229,18 +249,17 @@ export function BookForm({
       // checking OpenLibrary actually holds art for it — and a miss there
       // returns a 1x1 placeholder with HTTP 200. Only keep the existing
       // cover if it genuinely loads.
-      if (value.cover_url) {
+      if (valueRef.current.cover_url) {
         const { isCoverUsable } = await import("@/lib/cover-health");
-        if (await isCoverUsable(value.cover_url)) return;
+        if (await isCoverUsable(valueRef.current.cover_url)) return;
       }
 
       const { uploadCoverFromPdfUrl } = await import("@/lib/pdf-cover");
       const coverUrl = await uploadCoverFromPdfUrl(bookId, pdfUrl);
-      // `value` here is the snapshot from before the upload's own onChange, so
-      // the PDF fields are re-applied alongside the new cover rather than
-      // being reverted by this spread.
+      // Always merge onto the LATEST form state via valueRef so edits made
+      // while the PDF cover was rendering are never overwritten!
       onChange({
-        ...value,
+        ...valueRef.current,
         pdf_url: pdfUrl,
         pdf_public_id: pdfPublicId,
         cover_url: coverUrl,

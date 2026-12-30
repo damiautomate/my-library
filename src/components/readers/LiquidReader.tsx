@@ -30,7 +30,7 @@ import {
   X as XIcon,
 } from "lucide-react";
 import { useBookKaraoke } from "@/components/audio/BookAudioProvider";
-import { HIGHLIGHT_COLORS } from "@/lib/notes";
+import { HIGHLIGHT_COLORS, normalizeHighlightHex } from "@/lib/notes";
 import type {
   LiquidBlock,
   NormRect,
@@ -270,6 +270,26 @@ export function LiquidReader({
   } | null>(null);
   const [editingNoteDraft, setEditingNoteDraft] = useState<string | null>(null);
   const articleRef = useRef<HTMLElement | null>(null);
+  const fetchedPagesRef = useRef<Set<number>>(new Set());
+  const modelGenRef = useRef<number>(0);
+  const unmountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  // Always resolve the freshest version of the inspected highlight from live `notes`
+  const resolvedActiveHighlight = useMemo(() => {
+    if (!activeHighlightNote) return null;
+    const live = notes.find((n) => n.id === activeHighlightNote.note.id);
+    return {
+      page: activeHighlightNote.page,
+      note: live ?? activeHighlightNote.note,
+    };
+  }, [activeHighlightNote, notes]);
 
   const pageElsRef = useRef<Map<number, HTMLElement>>(new Map());
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
@@ -434,13 +454,27 @@ export function LiquidReader({
     }
   }, [karaoke.playing, karaoke.spokenPage, windowStart, windowEnd, numPages]);
 
-  // Load liquid blocks & sentences for all pages inside [windowStart, windowEnd]
+  // Reset page caches when switching books/models
+  useEffect(() => {
+    modelGenRef.current += 1;
+    fetchedPagesRef.current.clear();
+    setBlocksByPage(new Map());
+    setSentsByPage(new Map());
+    setLoadingPages(new Set());
+  }, [studioModel]);
+
+  // Load liquid blocks & sentences for all pages inside [windowStart, windowEnd].
+  // Uses fetchedPagesRef + modelGenRef so expanding the scroll window NEVER cancels
+  // in-flight fetches for earlier pages (preventing permanently stuck skeleton loaders).
   useEffect(() => {
     if (!studioModel) return;
-    let cancelled = false;
+    const myModelGen = modelGenRef.current;
     const toFetch: number[] = [];
     for (let p = windowStart; p <= windowEnd; p++) {
-      if (!blocksByPage.has(p)) toFetch.push(p);
+      if (!fetchedPagesRef.current.has(p)) {
+        fetchedPagesRef.current.add(p);
+        toFetch.push(p);
+      }
     }
     if (toFetch.length === 0) return;
 
@@ -451,14 +485,16 @@ export function LiquidReader({
     });
 
     void (async () => {
+      const isStale = () =>
+        unmountedRef.current || myModelGen !== modelGenRef.current;
       for (const p of toFetch) {
-        if (cancelled) return;
+        if (isStale()) return;
         try {
           const [blocks, sents] = await Promise.all([
             studioModel.getPageLiquidBlocks(p),
             studioModel.getPageSentences(p),
           ]);
-          if (cancelled) return;
+          if (isStale()) return;
           setBlocksByPage((prev) => {
             if (prev.has(p)) return prev;
             const next = new Map(prev);
@@ -472,16 +508,16 @@ export function LiquidReader({
             return next;
           });
         } catch {
-          if (!cancelled) {
-            setBlocksByPage((prev) => {
-              const next = new Map(prev);
-              next.set(p, []);
-              return next;
-            });
-          }
+          if (isStale()) return;
+          setBlocksByPage((prev) => {
+            const next = new Map(prev);
+            next.set(p, []);
+            return next;
+          });
         } finally {
-          if (!cancelled) {
+          if (!isStale()) {
             setLoadingPages((prev) => {
+              if (!prev.has(p)) return prev;
               const next = new Set(prev);
               next.delete(p);
               return next;
@@ -490,11 +526,7 @@ export function LiquidReader({
         }
       }
     })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [studioModel, windowStart, windowEnd, blocksByPage]);
+  }, [studioModel, windowStart, windowEnd]);
 
   // Infinite smooth scroll loading of upcoming pages
   useEffect(() => {
@@ -1315,15 +1347,18 @@ export function LiquidReader({
                             karaoke.spokenPage === pg &&
                             karaoke.sentenceIndex === sent.index;
 
+                          const normColor = matchedNote
+                            ? normalizeHighlightHex(matchedNote.color)
+                            : "#E8C766";
                           const hlBg =
                             matchedNote && !matchedNote.underline
-                              ? `${matchedNote.color ?? "#E8C766"}${
+                              ? `${normColor}${
                                   paperTint === "oled" || paperTint === "dim" ? "44" : "52"
                                 }`
                               : undefined;
                           const hlBorder =
                             matchedNote && matchedNote.underline
-                              ? `2.5px solid ${matchedNote.color ?? "#E8C766"}`
+                              ? `2.5px solid ${normColor}`
                               : undefined;
 
                           return (
@@ -1657,7 +1692,7 @@ export function LiquidReader({
       )}
 
       {/* Existing Highlight Inspector Bar (Recolor, Note, Read, Copy, Remove) */}
-      {activeHighlightNote && !isGuest && (
+      {resolvedActiveHighlight && !isGuest && (
         <div
           data-liquid-ui="true"
           className={
@@ -1669,11 +1704,11 @@ export function LiquidReader({
             <div className="flex items-start justify-between gap-2 border-b ml-hairline pb-2">
               <div className="min-w-0 flex-1">
                 <p className="truncate font-serif text-xs italic text-ink-600">
-                  “{(activeHighlightNote.note.quote || "Highlighted passage").slice(0, 90)}”
+                  “{(resolvedActiveHighlight.note.quote || "Highlighted passage").slice(0, 90)}”
                 </p>
-                {activeHighlightNote.note.body?.trim() && (
+                {resolvedActiveHighlight.note.body?.trim() && (
                   <p className="mt-1 line-clamp-2 font-sans text-xs font-medium text-ink-800">
-                    ✎ {activeHighlightNote.note.body}
+                    ✎ {resolvedActiveHighlight.note.body}
                   </p>
                 )}
               </div>
@@ -1711,7 +1746,7 @@ export function LiquidReader({
                     type="button"
                     onClick={() => {
                       const trimmed = editingNoteDraft.trim();
-                      void onUpdateHighlight(activeHighlightNote.note, {
+                      void onUpdateHighlight(resolvedActiveHighlight.note, {
                         body: trimmed,
                       });
                       setActiveHighlightNote((prev) =>
@@ -1737,7 +1772,7 @@ export function LiquidReader({
                     type="button"
                     aria-label={c.label}
                     onClick={() => {
-                      void onUpdateHighlight(activeHighlightNote.note, {
+                      void onUpdateHighlight(resolvedActiveHighlight.note, {
                         color: c.hex,
                       });
                       setActiveHighlightNote((prev) =>
@@ -1748,7 +1783,7 @@ export function LiquidReader({
                     }}
                     className={
                       "h-6 w-6 rounded-full border border-black/20 " +
-                      (activeHighlightNote.note.color?.toLowerCase() === c.hex.toLowerCase()
+                      (normalizeHighlightHex(resolvedActiveHighlight.note.color).toLowerCase() === c.hex.toLowerCase()
                         ? "ring-2 ring-oxblood-600 ring-offset-1"
                         : "")
                     }
@@ -1764,13 +1799,13 @@ export function LiquidReader({
                     setEditingNoteDraft(
                       editingNoteDraft !== null
                         ? null
-                        : activeHighlightNote.note.body || "",
+                        : resolvedActiveHighlight.note.body || "",
                     )
                   }
                   className="inline-flex h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-semibold text-ink-800 hover:bg-parchment-100"
                 >
                   <PenLine size={12} className="text-oxblood-600" />
-                  {activeHighlightNote.note.body?.trim() ? "Edit Note" : "Add Note"}
+                  {resolvedActiveHighlight.note.body?.trim() ? "Edit Note" : "Add Note"}
                 </button>
                 {onJoinHighlights && (
                   <button
@@ -1792,8 +1827,8 @@ export function LiquidReader({
                   <button
                     type="button"
                     onClick={() => {
-                      const pg = activeHighlightNote.page;
-                      const q = activeHighlightNote.note.quote;
+                      const pg = resolvedActiveHighlight.page;
+                      const q = resolvedActiveHighlight.note.quote;
                       setActiveHighlightNote(null);
                       setEditingNoteDraft(null);
                       setJoinPickerOpen(false);
@@ -1809,8 +1844,8 @@ export function LiquidReader({
                   type="button"
                   onClick={() => {
                     void navigator.clipboard?.writeText(
-                      activeHighlightNote.note.quote ||
-                        activeHighlightNote.note.body ||
+                      resolvedActiveHighlight.note.quote ||
+                        resolvedActiveHighlight.note.body ||
                         "",
                     );
                     setActiveHighlightNote(null);
@@ -1825,7 +1860,7 @@ export function LiquidReader({
                 <button
                   type="button"
                   onClick={() => {
-                    const id = activeHighlightNote.note.id;
+                    const id = resolvedActiveHighlight.note.id;
                     setActiveHighlightNote(null);
                     setEditingNoteDraft(null);
                     setJoinPickerOpen(false);
@@ -1845,14 +1880,14 @@ export function LiquidReader({
                   const others = notes
                     .filter(
                       (n) =>
-                        n.id !== activeHighlightNote.note.id &&
+                        n.id !== resolvedActiveHighlight.note.id &&
                         n.anchor.medium === "pdf" &&
                         Boolean(n.quote?.trim() || n.anchor.rects?.length),
                     )
                     .sort(
                       (a, b) =>
-                        Math.abs((a.anchor.page ?? 0) - activeHighlightNote.page) -
-                        Math.abs((b.anchor.page ?? 0) - activeHighlightNote.page),
+                        Math.abs((a.anchor.page ?? 0) - resolvedActiveHighlight.page) -
+                        Math.abs((b.anchor.page ?? 0) - resolvedActiveHighlight.page),
                     )
                     .slice(0, 10);
                   if (others.length === 0) {
@@ -1867,7 +1902,7 @@ export function LiquidReader({
                       key={cand.id}
                       type="button"
                       onClick={() => {
-                        const primary = activeHighlightNote.note;
+                        const primary = resolvedActiveHighlight.note;
                         setActiveHighlightNote(null);
                         setEditingNoteDraft(null);
                         setJoinPickerOpen(false);

@@ -249,7 +249,13 @@ export function BookAudioProvider({
   useEffect(() => {
     if (!bookId) return;
     let cancelled = false;
+    setBook(null);
+    setResume(null);
     setSharedPdfDoc(null);
+    setStudioState(null);
+    setPlaying(false);
+    setPage(null);
+    setExternalPageState(null);
     getBook(bookId)
       .then((b) => {
         if (!cancelled) {
@@ -639,11 +645,13 @@ export function BookAudioProvider({
     return () => window.removeEventListener(AMBIENCE_PLAYSTATE_EVENT, syncAmb);
   }, []);
 
-  // Keep OS Lock-Screen & Notification-Shade Media Player visible whenever EITHER voice OR background soundscape is playing!
+  // Keep OS Lock-Screen & Notification-Shade Media Player visible whenever EITHER voice OR background soundscape is playing
+  // (never clobber MediaSession when an AI Chapter Podcast is actively playing!).
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !book) {
       return;
     }
+    if (podcastPlaying) return;
     if (!playing && ambienceActive) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
@@ -672,7 +680,17 @@ export function BookAudioProvider({
         navigator.mediaSession.playbackState = "paused";
       } catch {}
     }
-  }, [playing, ambienceActive, book, activeChapterTitle, page, toggle]);
+  }, [playing, podcastPlaying, ambienceActive, book, activeChapterTitle, page, toggle]);
+
+  // Voice-only books (no PDF, EPUB, or audio summary) render their full VoiceReader directly
+  // inside /book/[bookId]/read — skip duplicating a hidden VoiceReader + Voice Dock on /read!
+  const isStandaloneVoiceOnlyRead = Boolean(
+    isReadRoute &&
+      hasRecorded &&
+      !hasStudio &&
+      !book?.epub_url &&
+      !book?.audio_summary_url,
+  );
 
   return (
     <Ctx.Provider value={value}>
@@ -714,8 +732,8 @@ export function BookAudioProvider({
           />
         )}
 
-        {/* Legacy Pre-Recorded Voice Engine (hidden when using Studio Neural) */}
-        {canMount && hasRecorded && (
+        {/* Legacy Pre-Recorded Voice Engine (hidden when using Studio Neural; skipped when /read renders standalone VoiceReader) */}
+        {canMount && hasRecorded && !isStandaloneVoiceOnlyRead && (
           <div
             style={{
               display:
@@ -768,7 +786,7 @@ export function BookAudioProvider({
         {/* ================================================================
             COMPACT FLOATING PILL WHEN VOICE DOCK IS MINIMIZED (ZEN READING!)
             ================================================================ */}
-        {canMount && isReadRoute && dockMinimized && (
+        {canMount && isReadRoute && !isStandaloneVoiceOnlyRead && dockMinimized && (
           <div className="fixed bottom-4 right-4 z-40 flex items-center gap-1.5 rounded-full border ml-hairline bg-surface/95 px-2.5 py-1.5 shadow-paper-lg backdrop-blur-md">
             <button
               type="button"
@@ -832,7 +850,7 @@ export function BookAudioProvider({
         {/* ================================================================
             SLEEK CHAPTER-READER-STUDIO VOICE DOCK (Shown on /book/[id]/read)
             ================================================================ */}
-        {canMount && isReadRoute && !dockMinimized && (
+        {canMount && isReadRoute && !isStandaloneVoiceOnlyRead && !dockMinimized && (
           <footer
             aria-label="Studio Neural Voice Controls"
             className="fixed inset-x-0 bottom-0 z-40 border-t ml-hairline bg-surface/95 shadow-[0_-6px_28px_rgba(15,23,42,0.08)] backdrop-blur-md"

@@ -40,6 +40,7 @@ function AdminBooksContent() {
   const [statusFilter, setStatusFilter] = useState<BookStatus | "all">("all");
   const [q, setQ] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [coverFixBusy, setCoverFixBusy] = useState(false);
@@ -87,9 +88,15 @@ function AdminBooksContent() {
 
   async function load() {
     setLoading(true);
-    const all = await listBooks();
-    setBooks(all);
-    setLoading(false);
+    setLoadError(null);
+    try {
+      const all = await listBooks();
+      setBooks(all);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Could not load catalogue.");
+    } finally {
+      setLoading(false);
+    }
   }
 
   /**
@@ -228,6 +235,7 @@ function AdminBooksContent() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error ?? "Bulk update failed");
+      clearPublishedBooksCache();
       setSelected(new Set());
       await load();
     } catch (err) {
@@ -261,6 +269,12 @@ function AdminBooksContent() {
           </Link>
         </div>
       </header>
+
+      {loadError && (
+        <div className="mb-5 rounded-sm border border-oxblood-600/40 bg-oxblood-50 px-4 py-3 text-sm text-oxblood-700">
+          {loadError}
+        </div>
+      )}
 
       {/* Filter row */}
       <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">

@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminAuth, adminDb } from "@/lib/firebase/admin";
-import { invalidateMemberCache } from "@/lib/server-auth";
+import {
+  invalidateMemberCache,
+  isSafeDocId,
+  requireAdminUser,
+} from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -19,35 +23,8 @@ interface RoleBody {
   can_add_books?: boolean;
 }
 
-async function requireAdmin(
-  req: NextRequest,
-): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error("[users/role] verifyIdToken FAILED", msg);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-  const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!userSnap.exists || userSnap.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
-
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   let body: RoleBody;
@@ -56,14 +33,20 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
-  if (!body.uid) {
-    return NextResponse.json({ error: "Missing uid" }, { status: 400 });
+  if (!isSafeDocId(body.uid)) {
+    return NextResponse.json({ error: "Invalid uid" }, { status: 400 });
+  }
+  if (body.role !== undefined && body.role !== "admin" && body.role !== "member") {
+    return NextResponse.json({ error: "Invalid role" }, { status: 400 });
+  }
+  if (body.disabled !== undefined && typeof body.disabled !== "boolean") {
+    return NextResponse.json({ error: "Invalid disabled flag" }, { status: 400 });
   }
   if (
     body.role === undefined &&
     body.disabled === undefined &&
-    body.can_see_library === undefined &&
-    body.can_add_books === undefined
+    typeof body.can_see_library !== "boolean" &&
+    typeof body.can_add_books !== "boolean"
   ) {
     return NextResponse.json(
       { error: "Provide at least one field to update" },
@@ -102,7 +85,7 @@ export async function POST(req: NextRequest) {
   }
 
   const patch: Record<string, unknown> = {
-    last_active_at: FieldValue.serverTimestamp(),
+    updated_at: FieldValue.serverTimestamp(),
   };
   if (body.role !== undefined) patch.role = body.role;
   if (body.disabled !== undefined) patch.disabled = body.disabled;
@@ -114,9 +97,6 @@ export async function POST(req: NextRequest) {
   }
   await targetRef.update(patch);
   invalidateMemberCache(body.uid);
-  if (body.disabled === true) {
-    await adminAuth.revokeRefreshTokens(body.uid).catch(() => {});
-  }
 
   // If disabling, also revoke the user's refresh tokens so they're signed out
   // of any other active sessions within an hour. ID tokens last up to 1 hour

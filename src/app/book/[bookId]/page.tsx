@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams, notFound } from "next/navigation";
 import Link from "next/link";
 import {
@@ -72,7 +72,17 @@ export default function BookDetailPage() {
   return (
     <AuthGuard>
       <Header />
-      <BookDetailContent />
+      <Suspense
+        fallback={
+          <main className="mx-auto max-w-5xl px-6 py-16">
+            <p className="font-mono text-[0.65rem] uppercase tracking-[0.2em] text-ink-500">
+              Pulling the volume…
+            </p>
+          </main>
+        }
+      >
+        <BookDetailContent />
+      </Suspense>
     </AuthGuard>
   );
 }
@@ -102,6 +112,7 @@ function BookDetailContent() {
   const [shareSaving, setShareSaving] = useState(false);
   const [shareMsg, setShareMsg] = useState<string | null>(null);
   const [deletingBook, setDeletingBook] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!book) return;
@@ -112,7 +123,17 @@ function BookDetailContent() {
 
   useEffect(() => {
     if (!bookId) return;
-    getBook(bookId).then(setBook);
+    let cancelled = false;
+    getBook(bookId)
+      .then((b) => {
+        if (!cancelled) setBook(b);
+      })
+      .catch(() => {
+        if (!cancelled) setBook(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [bookId]);
 
   useEffect(() => {
@@ -134,7 +155,14 @@ function BookDetailContent() {
         router.push(`/book/${bookId}/reflect`);
         return;
       }
-      await setStatus(firebaseUser.uid, bookId, next);
+      setActionError(null);
+      try {
+        await setStatus(firebaseUser.uid, bookId, next);
+      } catch (err) {
+        setActionError(
+          err instanceof Error ? err.message : "Could not update shelf status.",
+        );
+      }
     },
     [firebaseUser, bookId, router],
   );
@@ -223,6 +251,7 @@ function BookDetailContent() {
   async function handleLeaveSharedBook() {
     if (!firebaseUser || !book) return;
     if (!confirm(`Remove "${book.title}" from your shared books?`)) return;
+    setActionError(null);
     try {
       const token = await firebaseUser.getIdToken();
       const res = await fetch(`/api/books/${encodeURIComponent(book.id)}/member-share`, {
@@ -233,11 +262,17 @@ function BookDetailContent() {
         },
         body: JSON.stringify({ leaveShare: true }),
       });
-      if (res.ok) {
-        clearPublishedBooksCache();
-        router.push("/library");
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || "Could not remove shared book.");
       }
-    } catch {}
+      clearPublishedBooksCache();
+      router.push("/library");
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not remove shared book.",
+      );
+    }
   }
 
   async function handleDeletePersonalBook() {
@@ -245,6 +280,7 @@ function BookDetailContent() {
     if (!confirm(`Delete "${book.title}" permanently? Anyone you shared it with will also lose access.`)) {
       return;
     }
+    setActionError(null);
     setDeletingBook(true);
     try {
       const token = await firebaseUser.getIdToken();
@@ -252,10 +288,16 @@ function BookDetailContent() {
         method: "DELETE",
         headers: { Authorization: `Bearer ${token}` },
       });
-      if (res.ok) {
-        clearPublishedBooksCache();
-        router.push("/library");
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error || "Could not delete this book.");
       }
+      clearPublishedBooksCache();
+      router.push("/library");
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Could not delete this book.",
+      );
     } finally {
       setDeletingBook(false);
     }
@@ -268,6 +310,7 @@ function BookDetailContent() {
 
   async function toggleOfflineSave() {
     if (!book || !offlineKind || savingOffline) return;
+    setActionError(null);
     setSavingOffline(true);
     try {
       if (savedOffline) {
@@ -287,6 +330,11 @@ function BookDetailContent() {
       }
     } catch (err) {
       console.error("[offline] save failed", err);
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : "Offline download failed — check connection or device storage and retry.",
+      );
     } finally {
       setSavingOffline(false);
     }
@@ -294,6 +342,18 @@ function BookDetailContent() {
 
   return (
     <main className="mx-auto max-w-5xl px-4 pb-20 pt-8 sm:px-6 sm:pb-24 sm:pt-12">
+      {actionError && (
+        <div className="mb-5 flex items-center justify-between gap-3 rounded-sm border border-oxblood-600/40 bg-oxblood-50 px-4 py-2.5 text-sm text-oxblood-700">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-xs font-semibold underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {/* Header band */}
       <header className="grid grid-cols-1 gap-6 border-b ml-hairline pb-8 sm:gap-10 sm:pb-10 md:grid-cols-12">
         {/* Cover + progress + shelf actions */}

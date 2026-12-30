@@ -14,7 +14,7 @@ import {
 import { Button } from "@/components/ui/Button";
 import { ConversionActions } from "@/components/admin/ConversionActions";
 import { ShareControl } from "@/components/admin/ShareControl";
-import { getBook, updateBook, deleteBookForever } from "@/lib/books";
+import { clearPublishedBooksCache, getBook, updateBook, deleteBookForever } from "@/lib/books";
 import type { Book, BookStatus } from "@/lib/types";
 
 export default function EditBookPage() {
@@ -38,10 +38,19 @@ function EditBookContent() {
 
   useEffect(() => {
     if (!bookId) return;
-    getBook(bookId).then((b) => {
-      setBook(b);
-      if (b) setValue(fromBook(b));
-    });
+    let cancelled = false;
+    getBook(bookId)
+      .then((b) => {
+        if (cancelled) return;
+        setBook(b);
+        if (b) setValue(fromBook(b));
+      })
+      .catch(() => {
+        if (!cancelled) setBook(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [bookId]);
 
   async function handleSubmit(status: BookStatus) {
@@ -66,8 +75,13 @@ function EditBookContent() {
       )
     )
       return;
-    await deleteBookForever(bookId);
-    router.push("/admin/books");
+    setError(null);
+    try {
+      await deleteBookForever(bookId);
+      router.push("/admin/books");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Delete failed");
+    }
   }
 
   if (book === undefined) {
@@ -107,7 +121,14 @@ function EditBookContent() {
         <ConversionActions
           book={book}
           onChanged={() => {
-            if (bookId) getBook(bookId).then((b) => b && setBook(b));
+            clearPublishedBooksCache();
+            if (bookId) {
+              void getBook(bookId)
+                .then((b) => {
+                  if (b) setBook(b);
+                })
+                .catch(() => {});
+            }
           }}
         />
       )}
@@ -116,7 +137,14 @@ function EditBookContent() {
         <ShareControl
           book={book}
           onChanged={() => {
-            if (bookId) getBook(bookId).then((b) => b && setBook(b));
+            clearPublishedBooksCache();
+            if (bookId) {
+              void getBook(bookId)
+                .then((b) => {
+                  if (b) setBook(b);
+                })
+                .catch(() => {});
+            }
           }}
         />
       )}

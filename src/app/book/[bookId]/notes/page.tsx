@@ -26,7 +26,17 @@ function NotebookContent() {
 
   useEffect(() => {
     if (!bookId) return;
-    getBook(bookId).then(setBook);
+    let cancelled = false;
+    getBook(bookId)
+      .then((b) => {
+        if (!cancelled) setBook(b);
+      })
+      .catch(() => {
+        if (!cancelled) setBook(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [bookId]);
 
   if (book === undefined) {

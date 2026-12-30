@@ -236,15 +236,19 @@ export async function listBooks(
     isMemberCatalogFetch && !opts.room && !opts.domain && !opts.stage;
   const key = currentCacheKey();
 
-  // Reuse fresh 5-minute in-memory catalog across route transitions (saves ~55 Firestore reads per click!)
+  // Reuse fresh 5-minute in-memory catalog across route transitions (including room/domain/stage views!)
   if (
-    isAllVisible &&
+    isMemberCatalogFetch &&
     !opts.forceRefresh &&
     memPublishedBooks &&
     memCacheKey === key &&
     Date.now() - memPublishedFetchedAt < PUBLISHED_TTL_MS
   ) {
-    return memPublishedBooks;
+    let cached = memPublishedBooks;
+    if (opts.room) cached = cached.filter((b) => (b.rooms ?? []).includes(opts.room!));
+    if (opts.domain) cached = cached.filter((b) => (b.life_domains ?? []).includes(opts.domain!));
+    if (opts.stage) cached = cached.filter((b) => (b.life_stages ?? []).includes(opts.stage!));
+    return cached;
   }
   if (isAllVisible && !opts.forceRefresh && inFlightPublished) {
     return inFlightPublished;

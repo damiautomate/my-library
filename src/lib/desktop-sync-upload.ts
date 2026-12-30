@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
+import { isTrustedCloudinaryUrl } from "@/lib/server-auth";
 import { uploadBuffer } from "@/lib/cloudinary-server";
 import { extractPdfMetaFromBuffer } from "@/lib/pdf-extract";
 import { classifyBook } from "@/lib/ai/classify";
@@ -113,9 +114,9 @@ export async function handleDesktopUpload(
     preUploadedUrl = String(body.pdfUrl ?? "").trim();
     preUploadedPublicId = String(body.pdfPublicId ?? "").trim();
 
-    if (!preUploadedUrl || !preUploadedUrl.startsWith("https://")) {
+    if (!preUploadedUrl || !isTrustedCloudinaryUrl(preUploadedUrl)) {
       return NextResponse.json(
-        { error: "Valid https pdfUrl is required for direct upload finalize" },
+        { error: "Valid Cloudinary https pdfUrl is required for direct upload finalize" },
         { status: 400 },
       );
     }
@@ -204,38 +205,60 @@ export async function handleDesktopUpload(
   }
 
   // 3. Run full My Library AI Fill classification + ISBN cover lookup (graceful fallback if unavailable)
-  const bookFields: Record<string, unknown> = {
-    title: rawTitle,
-    authors: [],
-    language: "en",
-    life_domains: ["learning_intellectual"],
-    life_stages: ["skill_building"],
-    rooms: ["workshop"],
-    reader_level: "intermediate",
-    reading_modes: ["deep_study"],
-    cultural_contexts: [],
-    outcomes: [],
-    fields: [],
-    pairs_with: [],
-    parent_books: [],
-    child_books: [],
-    pdf_url: uploadedPdf.secure_url,
-    pdf_public_id: uploadedPdf.public_id,
-    desktop_doc_id: docId,
-    desktop_file_sig: fileSig || undefined,
-    course_tag: courseTag || undefined,
-    page_count: extracted.pageCount > 0 ? extracted.pageCount : undefined,
-    estimated_reading_time_hours:
-      extracted.pageCount > 0
-        ? Math.max(1, Math.round((extracted.pageCount / 35) * 10) / 10)
-        : undefined,
-    smart_outline: extracted.outline.length > 0 ? extracted.outline : undefined,
-    status: "published",
-    updated_at: FieldValue.serverTimestamp(),
-  };
+  const existingData = existingDoc ? (existingDoc.data() as Record<string, unknown>) : null;
+  const bookFields: Record<string, unknown> = existingData
+    ? {
+        pdf_url: uploadedPdf.secure_url,
+        pdf_public_id: uploadedPdf.public_id,
+        desktop_doc_id: docId,
+        desktop_file_sig: fileSig || undefined,
+        course_tag: courseTag || undefined,
+        page_count: extracted.pageCount > 0 ? extracted.pageCount : undefined,
+        estimated_reading_time_hours:
+          extracted.pageCount > 0
+            ? Math.max(1, Math.round((extracted.pageCount / 35) * 10) / 10)
+            : undefined,
+        smart_outline: extracted.outline.length > 0 ? extracted.outline : undefined,
+        updated_at: FieldValue.serverTimestamp(),
+      }
+    : {
+        title: rawTitle,
+        authors: [],
+        language: "en",
+        life_domains: ["learning_intellectual"],
+        life_stages: ["skill_building"],
+        rooms: ["workshop"],
+        reader_level: "intermediate",
+        reading_modes: ["deep_study"],
+        cultural_contexts: [],
+        outcomes: [],
+        fields: [],
+        pairs_with: [],
+        parent_books: [],
+        child_books: [],
+        pdf_url: uploadedPdf.secure_url,
+        pdf_public_id: uploadedPdf.public_id,
+        desktop_doc_id: docId,
+        desktop_file_sig: fileSig || undefined,
+        course_tag: courseTag || undefined,
+        page_count: extracted.pageCount > 0 ? extracted.pageCount : undefined,
+        estimated_reading_time_hours:
+          extracted.pageCount > 0
+            ? Math.max(1, Math.round((extracted.pageCount / 35) * 10) / 10)
+            : undefined,
+        smart_outline: extracted.outline.length > 0 ? extracted.outline : undefined,
+        status: "published",
+        updated_at: FieldValue.serverTimestamp(),
+      };
 
   let aiEnriched = false;
-  try {
+  // On re-upload of an existing already-classified book, preserve its curated metadata unless missing description/authors
+  const shouldRunAi =
+    !existingData ||
+    !existingData.description ||
+    !Array.isArray(existingData.authors) ||
+    existingData.authors.length === 0;
+  if (shouldRunAi) try {
     const ai = await classifyBook({
       title: rawTitle,
       folderHint: courseTag || undefined,

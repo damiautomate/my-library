@@ -72,6 +72,7 @@ import {
   deleteNote,
   emptyAnchor,
   HIGHLIGHT_COLORS,
+  normalizeHighlightHex,
   updateNote,
   watchBookNotes,
 } from "@/lib/notes";
@@ -584,7 +585,13 @@ export function PDFReader({
     rects: NoteRect[];
   } | null>(null);
   const flatWordsCacheRef = useRef<Map<number, FlatPdfWord[]>>(new Map());
+  const isOverlayDraggingRef = useRef<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Clear word-geometry cache whenever the PDF document changes
+  useEffect(() => {
+    flatWordsCacheRef.current.clear();
+  }, [url, bookId]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pageInput, setPageInput] = useState<string>(String(initialPage ?? 1));
 
@@ -2020,16 +2027,53 @@ export function PDFReader({
     setTimeout(() => setSavedToast(null), 2000);
   }
 
+  const undoBusyRef = useRef(false);
+
   const applyUndoRedo = useCallback(
     async (direction: "undo" | "redo") => {
+      if (undoBusyRef.current) return;
       const source = direction === "undo" ? undoStack : redoStack;
       if (source.length === 0) return;
+      undoBusyRef.current = true;
       const entry = source[source.length - 1];
       if (direction === "undo") {
         setUndoStack((s) => s.slice(0, -1));
       } else {
         setRedoStack((s) => s.slice(0, -1));
       }
+      const remapNoteId = (actions: UndoAction[], oldId: string, newId: string): UndoAction[] =>
+        actions.map((a) => {
+          if (a.kind === "create-note" && a.noteId === oldId) return { ...a, noteId: newId };
+          if (a.kind === "delete-note" && a.noteId === oldId) {
+            return { ...a, noteId: newId, snapshot: { ...a.snapshot, id: newId } };
+          }
+          if (a.kind === "update-note" && a.noteId === oldId) return { ...a, noteId: newId };
+          if (a.kind === "join-notes") {
+            let changed = false;
+            let next = a;
+            if (a.keptId === oldId) {
+              next = { ...next, keptId: newId };
+              changed = true;
+            }
+            if (a.secondaryId === oldId) {
+              next = {
+                ...next,
+                secondaryId: newId,
+                secondarySnapshot: { ...next.secondarySnapshot, id: newId },
+              };
+              changed = true;
+            }
+            return changed ? next : a;
+          }
+          return a;
+        });
+
+      const applyIdRemap = (oldId: string, newId: string) => {
+        if (!oldId || !newId || oldId === newId) return;
+        setUndoStack((u) => remapNoteId(u, oldId, newId));
+        setRedoStack((r) => remapNoteId(r, oldId, newId));
+      };
+
       try {
         let inverse: UndoAction = entry;
         if (entry.kind === "create-note") {
@@ -2037,6 +2081,7 @@ export function PDFReader({
             await deleteNote(entry.noteId);
           } else {
             const recreatedId = await createNote(userId, bookId, entry.input);
+            applyIdRemap(entry.noteId, recreatedId);
             inverse = { ...entry, noteId: recreatedId };
           }
         } else if (entry.kind === "delete-note") {
@@ -2047,12 +2092,20 @@ export function PDFReader({
               quote: s.quote,
               color: s.color,
               body: s.body,
+              starred: s.starred,
               underline: s.underline,
               box: s.box,
               done: s.done,
+              due_date: s.due_date,
+              life_domain: s.life_domain,
               anchor: s.anchor,
             });
-            inverse = { ...entry, noteId: restoredId };
+            applyIdRemap(entry.noteId, restoredId);
+            inverse = {
+              ...entry,
+              noteId: restoredId,
+              snapshot: { ...s, id: restoredId },
+            };
           } else {
             await deleteNote(entry.noteId);
           }
@@ -2070,12 +2123,20 @@ export function PDFReader({
               quote: s.quote,
               color: s.color,
               body: s.body,
+              starred: s.starred,
               underline: s.underline,
               box: s.box,
               done: s.done,
+              due_date: s.due_date,
+              life_domain: s.life_domain,
               anchor: s.anchor,
             });
-            inverse = { ...entry, secondaryId: restoredSecId };
+            applyIdRemap(entry.secondaryId, restoredSecId);
+            inverse = {
+              ...entry,
+              secondaryId: restoredSecId,
+              secondarySnapshot: { ...s, id: restoredSecId },
+            };
           } else {
             await updateNote(entry.keptId, entry.nextKept);
             await deleteNote(entry.secondaryId);
@@ -2096,7 +2157,15 @@ export function PDFReader({
         }
       } catch (err) {
         console.error(`[pdf] ${direction} failed`, err);
+        // Restore entry onto its original stack so transient Firestore errors never erase undo history
+        if (direction === "undo") {
+          setUndoStack((u) => [...u.slice(-39), entry]);
+        } else {
+          setRedoStack((r) => [...r.slice(-39), entry]);
+        }
         setSavedToast(`Couldn’t ${direction} — try again`);
+      } finally {
+        undoBusyRef.current = false;
       }
       setTimeout(() => setSavedToast(null), 1600);
     },
@@ -2211,6 +2280,7 @@ export function PDFReader({
     if (activeTool === "highlight" || activeTool === "underline") {
       e.preventDefault();
       clearSelection();
+      isOverlayDraggingRef.current = true;
       const svgEl = e.currentTarget;
       const pointerId = e.pointerId;
       try {
@@ -2218,7 +2288,8 @@ export function PDFReader({
       } catch {}
       const cached = flatWordsCacheRef.current.get(pg);
       const startDrag = (words: FlatPdfWord[]) => {
-        if (!words.length) return;
+        // Bail cleanly if the pointer was already released while word geometry loaded!
+        if (!isOverlayDraggingRef.current || !words.length) return;
         const idx = findNearestWordIdx(words, pt[0], pt[1]);
         if (idx < 0) return;
         const { rects } = buildWordRangeRectsAndQuote(words, idx, idx);
@@ -2240,11 +2311,15 @@ export function PDFReader({
     }
     if (activeTool === "box") {
       e.preventDefault();
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
       setLiveBox({ page: pg, x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1] });
     } else if (activeTool === "ink") {
       e.preventDefault();
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {}
       setLiveStroke({ page: pg, points: [pt] });
     } else if (activeTool === "text") {
       e.preventDefault();
@@ -2324,6 +2399,7 @@ export function PDFReader({
   }
 
   function handleOverlayPointerUp(pg: number) {
+    isOverlayDraggingRef.current = false;
     if (liveWordDrag && liveWordDrag.page === pg) {
       const snap = liveWordDrag;
       setLiveWordDrag(null);
@@ -3627,7 +3703,9 @@ export function PDFReader({
                         {pgHighlights.length > 0 && (
                           <div className="pointer-events-none absolute inset-0 z-[5]">
                             {pgHighlights.map((n) =>
-                              (n.anchor.rects ?? []).map((r, i) => (
+                              (n.anchor.rects ?? []).map((r, i) => {
+                                const noteHex = normalizeHighlightHex(n.color);
+                                return (
                                 <span
                                   key={`${n.id}-${i}`}
                                   onClick={(e) => handleHighlightClick(pg, n, e)}
@@ -3639,8 +3717,8 @@ export function PDFReader({
                                           top: `${r.y * 100}%`,
                                           width: `${r.w * 100}%`,
                                           height: `${r.h * 100}%`,
-                                          backgroundColor: `${n.color ?? "#E8C766"}38`,
-                                          border: `2px solid ${n.color ?? "#E8C766"}`,
+                                          backgroundColor: `${noteHex}38`,
+                                          border: `2px solid ${noteHex}`,
                                           borderRadius: "6px",
                                         }
                                       : n.underline
@@ -3649,7 +3727,7 @@ export function PDFReader({
                                             top: `${(r.y + r.h) * 100 - 0.3}%`,
                                             width: `${r.w * 100}%`,
                                             height: "3px",
-                                            backgroundColor: n.color ?? "#E8C766",
+                                            backgroundColor: noteHex,
                                             opacity: 0.92,
                                           }
                                         : {
@@ -3657,12 +3735,13 @@ export function PDFReader({
                                             top: `${r.y * 100}%`,
                                             width: `${r.w * 100}%`,
                                             height: `${r.h * 100}%`,
-                                            backgroundColor: n.color ?? "#E8C766",
+                                            backgroundColor: noteHex,
                                             opacity: 0.36,
                                           }
                                   }
                                 />
-                              )),
+                                );
+                              }),
                             )}
                           </div>
                         )}
@@ -3685,6 +3764,7 @@ export function PDFReader({
                             onPointerMove={(e) => handleOverlayPointerMove(pg, e)}
                             onPointerUp={() => handleOverlayPointerUp(pg)}
                             onPointerCancel={() => {
+                              isOverlayDraggingRef.current = false;
                               setLiveWordDrag(null);
                               setLiveBox(null);
                               setLiveStroke(null);

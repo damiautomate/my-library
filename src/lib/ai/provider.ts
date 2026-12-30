@@ -280,11 +280,28 @@ async function postWithRetry(
   let lastErr = "";
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...headers },
-      body: JSON.stringify(body),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(40_000),
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === "TimeoutError"
+          ? `${provider} request timed out after 40s`
+          : err instanceof Error
+            ? err.message
+            : String(err);
+      lastErr = msg;
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+        continue;
+      }
+      throw new Error(lastErr, { cause: err });
+    }
 
     if (res.ok) return res;
 

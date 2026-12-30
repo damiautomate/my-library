@@ -26,6 +26,7 @@ import {
   deleteNote,
   emptyAnchor,
   HIGHLIGHT_COLORS,
+  normalizeHighlightHex,
   watchBookNotes,
 } from "@/lib/notes";
 
@@ -77,6 +78,8 @@ export function EPUBReader({
   idTokenGetter,
 }: EPUBReaderProps) {
   const [location, setLocation] = useState<string | number>(initialCfi ?? 0);
+  const locationRef = useRef<string | number>(initialCfi ?? 0);
+  locationRef.current = location;
   const renditionRef = useRef<Rendition | null>(null);
   const epubBookRef = useRef<EpubBook | null>(null);
   const locationsReady = useRef(false);
@@ -308,10 +311,20 @@ export function EPUBReader({
     return () => clearInterval(id);
   }, [location, saver]);
 
-  // Flush on unmount
+  // Flush on unmount, pagehide, and tab hide so mobile browsers don't lose EPUB CFI position
   useEffect(() => {
-    return () => {
+    const flushNow = () => {
       void saver.flush();
+    };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") flushNow();
+    };
+    window.addEventListener("pagehide", flushNow);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("pagehide", flushNow);
+      document.removeEventListener("visibilitychange", onVis);
+      flushNow();
     };
   }, [saver]);
 
@@ -341,7 +354,7 @@ export function EPUBReader({
     const want = new Map<string, string>();
     for (const n of notes) {
       if (n.anchor.medium === "epub" && n.anchor.cfi_range) {
-        want.set(n.anchor.cfi_range, n.color ?? "#E8C766");
+        want.set(n.anchor.cfi_range, normalizeHighlightHex(n.color));
       }
     }
     // Remove stale or recoloured
@@ -754,10 +767,11 @@ export function EPUBReader({
       .then(() => book.locations.generate(1024))
       .then(() => {
         locationsReady.current = true;
-        // Re-emit percent for current location
-        if (typeof location === "string") {
+        // Re-emit percent for latest location (read via ref, never stale mount closure!)
+        const curLoc = locationRef.current;
+        if (typeof curLoc === "string") {
           try {
-            const p = book.locations.percentageFromCfi(location);
+            const p = book.locations.percentageFromCfi(curLoc);
             if (typeof p === "number" && !Number.isNaN(p)) {
               const pp = Math.round(p * 100);
               setPct(pp);

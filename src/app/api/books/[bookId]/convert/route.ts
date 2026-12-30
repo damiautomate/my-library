@@ -1,37 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { v2 as cloudinary } from "cloudinary";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { requireAdminUser } from "@/lib/server-auth";
 import { extractPdfFull, type PdfOutlineEntry, type PdfPage } from "@/lib/pdf-extract";
 import { buildEpub, type EpubChapter } from "@/lib/epub-builder";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 300; // 5 min — big books with full extraction need time
-
-async function requireAdmin(req: NextRequest) {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-  const u = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!u.exists || u.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
 
 function configureCloudinary() {
   cloudinary.config({
@@ -115,7 +92,7 @@ interface RouteParams {
 }
 
 export async function POST(req: NextRequest, { params }: RouteParams) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const bookId = params.bookId;

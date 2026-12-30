@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
@@ -25,10 +26,11 @@ export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-// In-memory deduplication so Meta webhook retries never generate duplicate replies
+// In-memory + cross-instance Firestore deduplication so Meta webhook retries
+// hitting cold Vercel serverless instances never generate duplicate AI replies.
 const SEEN_MSG_IDS = new Map<string, number>();
 
-function markSeen(id: string): boolean {
+function markSeenLocal(id: string): boolean {
   const now = Date.now();
   for (const [k, ts] of SEEN_MSG_IDS) {
     if (now - ts > 10 * 60 * 1000) SEEN_MSG_IDS.delete(k);
@@ -36,6 +38,28 @@ function markSeen(id: string): boolean {
   if (SEEN_MSG_IDS.has(id)) return false;
   SEEN_MSG_IDS.set(id, now);
   return true;
+}
+
+async function claimMessageIdOnce(id: string): Promise<boolean> {
+  if (!id) return true;
+  if (!markSeenLocal(id)) return false;
+  try {
+    const ref = adminDb.doc("settings/whatsapp_debug");
+    return await adminDb.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      const data = snap.exists ? (snap.data() ?? {}) : {};
+      const recent = Array.isArray(data.recent_msg_ids)
+        ? (data.recent_msg_ids as unknown[]).filter((x): x is string => typeof x === "string")
+        : [];
+      if (recent.includes(id)) return false;
+      const next = [...recent, id].slice(-50);
+      tx.set(ref, { recent_msg_ids: next }, { merge: true });
+      return true;
+    });
+  } catch {
+    // Never drop a real message if Firestore quota/transaction transiently fails
+    return true;
+  }
 }
 
 async function recordWebhookDebug(patch: Record<string, unknown>): Promise<void> {
@@ -50,14 +74,21 @@ async function recordWebhookDebug(patch: Record<string, unknown>): Promise<void>
   } catch {}
 }
 
+function safeTokenEqual(a: string, b: string): boolean {
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 /** Meta WhatsApp Cloud API Webhook Verification (GET). */
 export async function GET(req: NextRequest) {
   const mode = req.nextUrl.searchParams.get("hub.mode");
-  const token = req.nextUrl.searchParams.get("hub.verify_token");
+  const token = req.nextUrl.searchParams.get("hub.verify_token") ?? "";
   const challenge = req.nextUrl.searchParams.get("hub.challenge");
   const { verifyToken } = getWhatsAppConfig();
 
-  if (mode === "subscribe" && verifyToken && token === verifyToken && challenge) {
+  if (mode === "subscribe" && verifyToken && safeTokenEqual(token, verifyToken) && challenge) {
     return new NextResponse(challenge, {
       status: 200,
       headers: { "Content-Type": "text/plain" },
@@ -134,7 +165,7 @@ export async function POST(req: NextRequest) {
   for (const msg of messages) {
     const msgId = String(msg.id || "");
     const sender = String(msg.from || "").trim();
-    if (!sender || (msgId && !markSeen(msgId))) continue;
+    if (!sender || (msgId && !(await claimMessageIdOnce(msgId)))) continue;
 
     if (msgId) void markWhatsAppMessageRead(msgId);
 

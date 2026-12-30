@@ -14,7 +14,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { Note } from "@/lib/types";
-import { noteTypeMeta } from "@/lib/notes";
+import { normalizeHighlightHex, noteTypeMeta } from "@/lib/notes";
 import { NOTE_TYPE_ICON } from "./noteTypeIcons";
 import { Markdown } from "./Markdown";
 
@@ -72,7 +72,7 @@ export function NoteCard({
 }: NoteCardProps) {
   const meta = noteTypeMeta(note.type);
   const Icon = NOTE_TYPE_ICON[note.type];
-  const isExercise = note.type === "exercise";
+  const isCheckable = note.type === "exercise" || note.type === "action";
   const done = note.done === true;
   const [confirming, setConfirming] = useState(false);
   const reorderable = onMoveUp !== undefined || onMoveDown !== undefined;
@@ -159,7 +159,7 @@ export function NoteCard({
 
       {/* Body */}
       <div className="mt-2 flex gap-2.5">
-        {isExercise && (
+        {isCheckable && (
           <button
             type="button"
             onClick={() => onToggleDone(note)}
@@ -179,7 +179,7 @@ export function NoteCard({
           {note.quote && (
             <blockquote
               className="border-l-2 pl-3 font-display text-[0.95rem] italic leading-relaxed text-ink-800"
-              style={{ borderColor: note.color ?? meta.color }}
+              style={{ borderColor: normalizeHighlightHex(note.color, meta.color) }}
             >
               “{note.quote}”
             </blockquote>

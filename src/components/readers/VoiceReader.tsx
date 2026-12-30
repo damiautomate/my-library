@@ -389,6 +389,11 @@ export function VoiceReader({
   const [loading, setLoading] = useState(false);
   const [rate, setRate] = useState(1);
   const [error, setError] = useState<string | null>(null);
+  // Track whether the user actually played/interacted with VoiceReader so mounting
+  // hidden in the background never overwrites manual PDF/EPUB progress!
+  const hasInteractedRef = useRef(false);
+  const playingRef = useRef(false);
+  playingRef.current = playing;
 
   // The first time the audio element loads metadata for our starting segment,
   // we seek it to initialSeconds. Tracked via ref so subsequent segment
@@ -473,6 +478,7 @@ export function VoiceReader({
   // page fields are an approximation good enough for "what page are we on?"
   useEffect(() => {
     if (!current) return;
+    if (!playing && !hasInteractedRef.current) return;
     const pct =
       totalPages && totalPages > 1
         ? Math.round(((currentPage - 1) / (totalPages - 1)) * 100)
@@ -487,7 +493,7 @@ export function VoiceReader({
       current_voice_segment_index: segIdx,
       current_voice_seconds: position,
     });
-  }, [currentPage, totalElapsed, totalDuration, totalPages, segIdx, position, onPercentChange, onPageChange, saver, current]);
+  }, [playing, currentPage, totalElapsed, totalDuration, totalPages, segIdx, position, onPercentChange, onPageChange, saver, current]);
 
   // Tell external readers (EPUB) when audio is actively playing AND what page
   // is being narrated. Clearing on pause removes any "follow along" highlight
@@ -530,6 +536,7 @@ export function VoiceReader({
   // the unload window, the user's exact position is captured.
   useEffect(() => {
     const handler = () => {
+      if (!playingRef.current && !hasInteractedRef.current) return;
       const el = audioRef.current;
       if (!el) return;
       // Fire-and-forget; can't await during unload
@@ -558,18 +565,23 @@ export function VoiceReader({
     el.playbackRate = rate;
 
     const seekTo = initialSeekRef.current;
+    let onLoaded: (() => void) | null = null;
     if (seekTo !== null && seekTo > 0) {
-      // We have an initial restore target. Seek on loadedmetadata so the
-      // duration is known and the seek is valid.
-      const onLoaded = () => {
+      // We have an initial restore target. Seek on loadedmetadata (or immediately if ready).
+      onLoaded = () => {
         try {
           el.currentTime = seekTo;
           setPosition(seekTo);
         } catch {}
         initialSeekRef.current = null; // only seek once
-        el.removeEventListener("loadedmetadata", onLoaded);
+        if (onLoaded) el.removeEventListener("loadedmetadata", onLoaded);
       };
-      el.addEventListener("loadedmetadata", onLoaded);
+      if (el.readyState >= 1) {
+        onLoaded();
+        onLoaded = null;
+      } else {
+        el.addEventListener("loadedmetadata", onLoaded);
+      }
     } else {
       setPosition(0);
     }
@@ -578,6 +590,9 @@ export function VoiceReader({
     if (playing) {
       el.play().catch((e) => setError(e instanceof Error ? e.message : String(e)));
     }
+    return () => {
+      if (onLoaded) el.removeEventListener("loadedmetadata", onLoaded);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [segIdx]);
 
@@ -589,6 +604,7 @@ export function VoiceReader({
   const togglePlay = useCallback(async () => {
     const el = audioRef.current;
     if (!el) return;
+    hasInteractedRef.current = true;
     if (playing) {
       el.pause();
       setPlaying(false);
@@ -700,6 +716,7 @@ export function VoiceReader({
    */
   const playFromPage = useCallback(
     async (targetPage: number) => {
+      hasInteractedRef.current = true;
       const idx = segmentForPage(segments, targetPage);
       const seg = segments[idx];
       if (!seg) return;

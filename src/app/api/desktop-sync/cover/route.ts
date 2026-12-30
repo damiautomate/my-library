@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
+import { isSafeDocId } from "@/lib/server-auth";
 import { uploadBuffer } from "@/lib/cloudinary-server";
 
 export const dynamic = "force-dynamic";
@@ -13,8 +14,8 @@ async function handleCoverUpload(req: NextRequest) {
   if (verified instanceof NextResponse) return verified;
 
   const bookId = (req.nextUrl.searchParams.get("bookId") ?? "").trim();
-  if (!bookId) {
-    return NextResponse.json({ error: "bookId query parameter is required" }, { status: 400 });
+  if (!isSafeDocId(bookId)) {
+    return NextResponse.json({ error: "Valid bookId query parameter is required" }, { status: 400 });
   }
 
   let imgBuf: Buffer;
@@ -22,6 +23,9 @@ async function handleCoverUpload(req: NextRequest) {
     const ab = await req.arrayBuffer();
     if (!ab || ab.byteLength < 64) {
       return NextResponse.json({ error: "Empty or invalid cover image payload" }, { status: 400 });
+    }
+    if (ab.byteLength > 10 * 1024 * 1024) {
+      return NextResponse.json({ error: "Cover image exceeds 10 MB limit" }, { status: 413 });
     }
     imgBuf = Buffer.from(ab);
   } catch (err) {

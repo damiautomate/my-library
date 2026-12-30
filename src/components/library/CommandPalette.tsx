@@ -72,24 +72,26 @@ export function CommandPalette({
   const router = useRouter();
   const [queryText, setQueryText] = useState("");
   const [books, setBooks] = useState<Book[]>([]);
-  const [loaded, setLoaded] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     setQueryText("");
     setActiveIdx(0);
-    setTimeout(() => inputRef.current?.focus(), 20);
-    if (!loaded) {
-      listBooks({ status: "published" })
-        .then((list) => {
-          setBooks(list);
-          setLoaded(true);
-        })
-        .catch(() => {});
-    }
-  }, [open, loaded]);
+    const focusTimer = setTimeout(() => inputRef.current?.focus(), 20);
+    // Uses user-scoped memory cache so reopening stays fresh across uploads & account switches
+    listBooks({ status: "published" })
+      .then((list) => {
+        if (!cancelled) setBooks(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      clearTimeout(focusTimer);
+    };
+  }, [open]);
 
   const results = useMemo<QuickDestination[]>(() => {
     const q = queryText.trim().toLowerCase();

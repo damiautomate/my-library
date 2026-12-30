@@ -306,6 +306,7 @@ function BookReflectStudio() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const dirtyRef = useRef(false);
+  const draftSeqRef = useRef(0);
   const appliedTsRef = useRef<number>(-1);
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestStateRef = useRef({
@@ -493,7 +494,17 @@ function BookReflectStudio() {
   // Load book, progress & book notes
   useEffect(() => {
     if (!bookId) return;
-    getBook(bookId).then(setBook);
+    let cancelled = false;
+    getBook(bookId)
+      .then((b) => {
+        if (!cancelled) setBook(b);
+      })
+      .catch(() => {
+        if (!cancelled) setBook(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [bookId]);
 
   useEffect(() => {
@@ -563,6 +574,7 @@ function BookReflectStudio() {
       draft_updated_at: Date.now(),
       completed_at: cur.completedAt,
     };
+    const saveSeq = draftSeqRef.current;
     if (hasAnyReflectionText(payload)) {
       writeLocalDraft(userId, bookId, payload);
     }
@@ -574,9 +586,12 @@ function BookReflectStudio() {
           setTimeout(() => reject(new Error("Cloud save timed out — draft kept safely on this device")), 8000),
         ),
       ]);
-      dirtyRef.current = false;
-      setDraftStatus("saved");
-      setLastSavedAt(payload.draft_updated_at ?? Date.now());
+      // Only clear dirtyRef if no newer keystrokes happened while this cloud write was in flight!
+      if (draftSeqRef.current === saveSeq) {
+        dirtyRef.current = false;
+        setDraftStatus("saved");
+        setLastSavedAt(payload.draft_updated_at ?? Date.now());
+      }
       return { ok: true };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -603,11 +618,31 @@ function BookReflectStudio() {
       document.removeEventListener("visibilitychange", onVisChange);
       window.removeEventListener("beforeunload", onBeforeUnload);
       window.removeEventListener("pagehide", onBeforeUnload);
-      if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+      const hadPending = Boolean(draftTimerRef.current);
+      if (draftTimerRef.current) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
       if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      // If the user navigated back within the 1.2s debounce window, flush the unsaved cloud draft immediately
+      if ((dirtyRef.current || hadPending) && userId && bookId) {
+        const cur = latestStateRef.current;
+        const payload: CompletionReflection = {
+          core_thesis: cur.coreThesis,
+          lessons_learned: cur.lessonsLearned,
+          action_commitments: cur.actionCommitments,
+          rating: cur.rating,
+          draft_updated_at: Date.now(),
+          completed_at: cur.completedAt,
+        };
+        if (hasAnyReflectionText(payload)) {
+          writeLocalDraft(userId, bookId, payload);
+        }
+        void saveCompletionReflectionDraft(userId, bookId, payload).catch(() => {});
+      }
     };
-  }, [flushCloudDraft, persistScrollState]);
+  }, [flushCloudDraft, persistScrollState, userId, bookId]);
 
   const scheduleAutoSave = useCallback(
     (next: {
@@ -618,6 +653,7 @@ function BookReflectStudio() {
     }) => {
       if (!userId || !bookId) return;
       dirtyRef.current = true;
+      const mySeq = ++draftSeqRef.current;
       const payload: CompletionReflection = {
         core_thesis: next.coreThesis,
         lessons_learned: next.lessonsLearned,
@@ -633,13 +669,15 @@ function BookReflectStudio() {
         draftTimerRef.current = null;
         void saveCompletionReflectionDraft(userId, bookId, payload)
           .then(() => {
-            dirtyRef.current = false;
-            setDraftStatus("saved");
-            setLastSavedAt(payload.draft_updated_at ?? Date.now());
+            if (draftSeqRef.current === mySeq) {
+              dirtyRef.current = false;
+              setDraftStatus("saved");
+              setLastSavedAt(payload.draft_updated_at ?? Date.now());
+            }
           })
           .catch((err) => {
             console.error("[reflect] auto-save failed:", err);
-            setDraftStatus("error");
+            if (draftSeqRef.current === mySeq) setDraftStatus("error");
           });
       }, 1200);
     },

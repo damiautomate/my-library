@@ -82,7 +82,10 @@ function RoomContent() {
     const req = isChapel
       ? listBooks({ status: "published", forceRefresh })
       : listBooks({ status: "published", room: roomId, forceRefresh });
-    req.then(setBooks).finally(() => setLoading(false));
+    req
+      .then(setBooks)
+      .catch(() => {})
+      .finally(() => setLoading(false));
   }
 
   useEffect(() => {

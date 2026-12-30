@@ -127,6 +127,20 @@ export async function saveLifeProfile(
 // Daily Timetable CRUD
 // ---------------------------------------------------------------------------
 
+function stripUndefinedDeep<T>(val: T): T {
+  if (Array.isArray(val)) {
+    return val.map((v) => stripUndefinedDeep(v)) as unknown as T;
+  }
+  if (val && typeof val === "object" && Object.getPrototypeOf(val) === Object.prototype) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) out[k] = stripUndefinedDeep(v);
+    }
+    return out as T;
+  }
+  return val;
+}
+
 export function watchTimetableSlots(
   userId: string,
   cb: (slots: TimetableSlot[]) => void,
@@ -139,6 +153,9 @@ export function watchTimetableSlots(
       );
       list.sort((a, b) => (a.start_time || "00:00").localeCompare(b.start_time || "00:00"));
       cb(list);
+    },
+    (err) => {
+      console.warn("[planning] watchTimetableSlots error:", err);
     },
   );
 }
@@ -224,6 +241,9 @@ export function watchReadingSprints(
       });
       cb(list);
     },
+    (err) => {
+      console.warn("[planning] watchReadingSprints error:", err);
+    },
   );
 }
 
@@ -237,11 +257,11 @@ export async function createReadingSprint(
     goal_summary: input.goal_summary.trim(),
     source: input.source,
     book_ids: input.book_ids,
-    books_meta: input.books_meta,
+    books_meta: stripUndefinedDeep(input.books_meta),
     start_date: input.start_date,
     end_date: input.end_date,
     status: input.status,
-    blocks: input.blocks,
+    blocks: stripUndefinedDeep(input.blocks),
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   };
@@ -259,7 +279,7 @@ export async function updateReadingSprint(
 ): Promise<void> {
   const clean: Record<string, unknown> = { updated_at: serverTimestamp() };
   for (const [k, v] of Object.entries(patch)) {
-    if (v !== undefined) clean[k] = v;
+    if (v !== undefined) clean[k] = stripUndefinedDeep(v);
   }
   await updateDoc(doc(db, SPRINTS_COL, sprintId), clean);
 }

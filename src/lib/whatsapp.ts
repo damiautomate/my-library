@@ -274,28 +274,36 @@ export async function registerWhatsAppNumber(
     return { ok: false, error: "Missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID" };
   }
   const cleanPin = String(pin).replace(/[^\d]/g, "").slice(0, 6) || "123456";
-  const res = await fetch(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}/register`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(phoneNumberId)}/register`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          pin: cleanPin,
+        }),
+        signal: AbortSignal.timeout(15_000),
       },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        pin: cleanPin,
-      }),
-    },
-  );
-  const data = (await res.json().catch(() => ({}))) as {
-    success?: boolean;
-    error?: { message?: string };
-  };
-  if (!res.ok || !data.success) {
-    return { ok: false, error: data.error?.message || `Register HTTP ${res.status}` };
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: { message?: string };
+    };
+    if (!res.ok || !data.success) {
+      return { ok: false, error: data.error?.message || `Register HTTP ${res.status}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "WhatsApp register request failed",
+    };
   }
-  return { ok: true };
 }
 
 export interface WhatsAppEnvConfig {
@@ -326,6 +334,22 @@ export function normalizePhoneDigits(raw: string | undefined | null): string {
   const digits = String(raw ?? "").replace(/[^\d]/g, "");
   if (digits.startsWith("00") && digits.length > 8) return digits.slice(2);
   return digits;
+}
+
+/**
+ * Compare two phone strings by normalized digits.
+ * Matches exact normalized digits or identical trailing 10 digits (when both have >= 10 digits)
+ * so local vs E.164 formats (e.g. 08012345678 vs +2348012345678) resolve consistently.
+ */
+export function phonesMatch(
+  a: string | undefined | null,
+  b: string | undefined | null,
+): boolean {
+  const da = normalizePhoneDigits(a);
+  const db = normalizePhoneDigits(b);
+  if (da.length < 7 || db.length < 7) return false;
+  if (da === db) return true;
+  return da.length >= 10 && db.length >= 10 && da.slice(-10) === db.slice(-10);
 }
 
 /** Verify Meta X-Hub-Signature-256 HMAC if WHATSAPP_APP_SECRET is set. */
@@ -364,6 +388,7 @@ export async function markWhatsAppMessageRead(messageId: string): Promise<void> 
         status: "read",
         message_id: messageId,
       }),
+      signal: AbortSignal.timeout(8_000),
     });
   } catch {}
 }
@@ -413,34 +438,42 @@ export async function sendWhatsAppText(
   if (to.length < 7) return { ok: false, error: "Invalid WhatsApp recipient phone number." };
 
   const bodyText = formatForWhatsApp(text);
-  const res = await fetch(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to,
+          type: "text",
+          text: { preview_url: false, body: bodyText },
+        }),
+        signal: AbortSignal.timeout(15_000),
       },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to,
-        type: "text",
-        text: { preview_url: false, body: bodyText },
-      }),
-    },
-  );
-  const data = (await res.json().catch(() => ({}))) as {
-    messages?: Array<{ id?: string }>;
-    error?: { message?: string };
-  };
-  if (!res.ok) {
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      messages?: Array<{ id?: string }>;
+      error?: { message?: string };
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error?.message || `Meta WhatsApp API HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, messageId: data.messages?.[0]?.id };
+  } catch (err) {
     return {
       ok: false,
-      error: data.error?.message || `Meta WhatsApp API HTTP ${res.status}`,
+      error: err instanceof Error ? err.message : "WhatsApp text send failed",
     };
   }
-  return { ok: true, messageId: data.messages?.[0]?.id };
 }
 
 /** Upload an MP3 audio buffer to Meta Graph Media API and send it as a playable WhatsApp Voice/Audio message. */
@@ -462,53 +495,62 @@ export async function sendWhatsAppAudio(
   const blob = new Blob([new Uint8Array(mp3Buffer)], { type: "audio/mpeg" });
   form.append("file", blob, filename);
 
-  const upRes = await fetch(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/media`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${accessToken}` },
-      body: form,
-    },
-  );
-  const upData = (await upRes.json().catch(() => ({}))) as {
-    id?: string;
-    error?: { message?: string };
-  };
-  if (!upRes.ok || !upData.id) {
-    return {
-      ok: false,
-      error: upData.error?.message || `Media upload failed (HTTP ${upRes.status})`,
-    };
-  }
-
-  const sendRes = await fetch(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
+  try {
+    const upRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/media`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${accessToken}` },
+        body: form,
+        signal: AbortSignal.timeout(20_000),
       },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to,
-        type: "audio",
-        audio: { id: upData.id },
-      }),
-    },
-  );
-  const sendData = (await sendRes.json().catch(() => ({}))) as {
-    messages?: Array<{ id?: string }>;
-    error?: { message?: string };
-  };
-  if (!sendRes.ok) {
+    );
+    const upData = (await upRes.json().catch(() => ({}))) as {
+      id?: string;
+      error?: { message?: string };
+    };
+    if (!upRes.ok || !upData.id) {
+      return {
+        ok: false,
+        error: upData.error?.message || `Media upload failed (HTTP ${upRes.status})`,
+      };
+    }
+
+    const sendRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to,
+          type: "audio",
+          audio: { id: upData.id },
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const sendData = (await sendRes.json().catch(() => ({}))) as {
+      messages?: Array<{ id?: string }>;
+      error?: { message?: string };
+    };
+    if (!sendRes.ok) {
+      return {
+        ok: false,
+        error: sendData.error?.message || `Audio send failed (HTTP ${sendRes.status})`,
+      };
+    }
+    return { ok: true, messageId: sendData.messages?.[0]?.id };
+  } catch (err) {
     return {
       ok: false,
-      error: sendData.error?.message || `Audio send failed (HTTP ${sendRes.status})`,
+      error: err instanceof Error ? err.message : "WhatsApp audio send failed",
     };
   }
-  return { ok: true, messageId: sendData.messages?.[0]?.id };
 }
 
 /** Download an incoming WhatsApp voice note / audio media binary from Meta Graph API. */
@@ -518,28 +560,34 @@ export async function downloadWhatsAppMedia(
   const { accessToken } = getWhatsAppConfig();
   if (!accessToken || !mediaId) return null;
 
-  const metaRes = await fetch(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${mediaId}`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    },
-  );
-  if (!metaRes.ok) return null;
-  const meta = (await metaRes.json().catch(() => ({}))) as {
-    url?: string;
-    mime_type?: string;
-  };
-  if (!meta.url) return null;
+  try {
+    const metaRes = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(mediaId)}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(12_000),
+      },
+    );
+    if (!metaRes.ok) return null;
+    const meta = (await metaRes.json().catch(() => ({}))) as {
+      url?: string;
+      mime_type?: string;
+    };
+    if (!meta.url) return null;
 
-  const binRes = await fetch(meta.url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
-  if (!binRes.ok) return null;
-  const arrBuf = await binRes.arrayBuffer();
-  return {
-    buffer: Buffer.from(arrBuf),
-    mimeType: meta.mime_type || "audio/ogg",
-  };
+    const binRes = await fetch(meta.url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!binRes.ok) return null;
+    const arrBuf = await binRes.arrayBuffer();
+    return {
+      buffer: Buffer.from(arrBuf),
+      mimeType: meta.mime_type || "audio/ogg",
+    };
+  } catch {
+    return null;
+  }
 }
 
 export const COACH_UTILITY_TEMPLATE_NAME = "library_coach_followup";
@@ -570,43 +618,51 @@ export async function sendWhatsAppTemplate(opts: {
       .slice(0, 120),
   }));
 
-  const res = await fetch(
-    `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to,
-        type: "template",
-        template: {
-          name: opts.templateName || COACH_UTILITY_TEMPLATE_NAME,
-          language: { code: opts.languageCode || "en_US" },
-          components: [
-            {
-              type: "body",
-              parameters: cleanParams,
-            },
-          ],
+  try {
+    const res = await fetch(
+      `https://graph.facebook.com/${GRAPH_VERSION}/${phoneNumberId}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
         },
-      }),
-    },
-  );
-  const data = (await res.json().catch(() => ({}))) as {
-    messages?: Array<{ id?: string }>;
-    error?: { message?: string };
-  };
-  if (!res.ok) {
+        body: JSON.stringify({
+          messaging_product: "whatsapp",
+          recipient_type: "individual",
+          to,
+          type: "template",
+          template: {
+            name: opts.templateName || COACH_UTILITY_TEMPLATE_NAME,
+            language: { code: opts.languageCode || "en_US" },
+            components: [
+              {
+                type: "body",
+                parameters: cleanParams,
+              },
+            ],
+          },
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      messages?: Array<{ id?: string }>;
+      error?: { message?: string };
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: data.error?.message || `Template send failed (HTTP ${res.status})`,
+      };
+    }
+    return { ok: true, messageId: data.messages?.[0]?.id };
+  } catch (err) {
     return {
       ok: false,
-      error: data.error?.message || `Template send failed (HTTP ${res.status})`,
+      error: err instanceof Error ? err.message : "WhatsApp template send failed",
     };
   }
-  return { ok: true, messageId: data.messages?.[0]?.id };
 }
 
 /**

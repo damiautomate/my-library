@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { requireAdminUser } from "@/lib/server-auth";
 import { FieldValue } from "firebase-admin/firestore";
 import { uploadFromUrl } from "@/lib/cloudinary-server";
 import { getGutenbergBook } from "@/lib/gutenberg";
@@ -41,30 +42,6 @@ interface ImportBody {
   title_hint?: string;
   /** Optional author hint. */
   author_hint?: string;
-}
-
-async function requireAdmin(req: NextRequest) {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-  const u = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!u.exists || u.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
 }
 
 function newBookId() {
@@ -178,7 +155,7 @@ async function resolveSource(body: ImportBody): Promise<ResolvedSource> {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   let body: ImportBody;
@@ -344,6 +321,8 @@ export async function POST(req: NextRequest) {
     pairs_with: [],
     parent_books: [],
     child_books: [],
+    added_at: now,
+    added_by: auth.uid,
     created_at: now,
     updated_at: now,
     created_by: auth.uid,

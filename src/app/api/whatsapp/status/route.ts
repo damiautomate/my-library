@@ -13,6 +13,7 @@ import {
   probeWhatsAppNumber,
   registerWhatsAppNumber,
 } from "@/lib/whatsapp";
+import { findUserIdByWhatsAppPhone } from "@/lib/whatsapp-users";
 import { lagosNowInfo, type WhatsAppVoiceMode } from "@/lib/ai/coach-brain";
 import type {
   CoachNudgeMode,
@@ -42,14 +43,23 @@ async function getCoachPublicPhone(): Promise<{ displayPhone: string; digits: st
 async function resolveCaller(
   req: NextRequest,
 ): Promise<{ uid: string; isAdmin: boolean } | NextResponse> {
-  if (req.headers.get("x-sync-token")) {
-    const syncAuth = await verifyDesktopSyncRequest(req);
-    if (syncAuth instanceof NextResponse) return syncAuth;
-    return { uid: syncAuth.ownerUid, isAdmin: true };
+  try {
+    if (req.headers.get("x-sync-token")) {
+      const syncAuth = await verifyDesktopSyncRequest(req);
+      if (syncAuth instanceof NextResponse) return syncAuth;
+      return { uid: syncAuth.ownerUid, isAdmin: true };
+    }
+    const caller = await verifyRequestUser(req);
+    if (caller instanceof NextResponse) return caller;
+    return { uid: caller.uid, isAdmin: caller.isAdmin };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[whatsapp/status] Caller resolution failed:", msg);
+    return NextResponse.json(
+      { error: `Authentication check failed: ${msg}` },
+      { status: 503 },
+    );
   }
-  const caller = await verifyRequestUser(req);
-  if (caller instanceof NextResponse) return caller;
-  return { uid: caller.uid, isAdmin: caller.isAdmin };
 }
 
 export async function GET(req: NextRequest) {
@@ -264,28 +274,50 @@ export async function POST(req: NextRequest) {
     dismissFollowUpId?: string;
   };
   try {
-    body = (await req.json()) as typeof body;
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    body = parsed as typeof body;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
   if (body.action === "register_phone") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
-    const reg = await registerWhatsAppNumber(body.pin || "123456");
-    return NextResponse.json(reg, { status: reg.ok ? 200 : 502 });
+    try {
+      const reg = await registerWhatsAppNumber(body.pin || "123456");
+      return NextResponse.json(reg, { status: reg.ok ? 200 : 502 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[whatsapp/status] register_phone failed:", msg);
+      return NextResponse.json({ ok: false, error: msg }, { status: 502 });
+    }
   }
   if (body.action === "subscribe_waba") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
-    const sub = await inspectWabaSubscription(true, body.businessId);
-    return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
+    try {
+      const sub = await inspectWabaSubscription(true, body.businessId);
+      return NextResponse.json(sub, { status: sub.isSubscribed ? 200 : 502 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[whatsapp/status] subscribe_waba failed:", msg);
+      return NextResponse.json({ error: msg }, { status: 502 });
+    }
   }
   if (body.action === "setup_template") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
-    const tpl = await ensureCoachUtilityTemplate(
-      true,
-      body.businessId || "4080371052176460",
-    );
-    return NextResponse.json(tpl, { status: tpl.ok ? 200 : 502 });
+    try {
+      const tpl = await ensureCoachUtilityTemplate(
+        true,
+        body.businessId || "4080371052176460",
+      );
+      return NextResponse.json(tpl, { status: tpl.ok ? 200 : 502 });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[whatsapp/status] setup_template failed:", msg);
+      return NextResponse.json({ ok: false, error: msg }, { status: 502 });
+    }
   }
   if (body.action === "register_relay_token") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
@@ -293,40 +325,58 @@ export async function POST(req: NextRequest) {
     if (raw.length < 8) {
       return NextResponse.json({ error: "Invalid relay token" }, { status: 400 });
     }
-    const hash = crypto.createHash("sha256").update(raw, "utf8").digest("hex");
-    await adminDb.doc("settings/desktop_sync").set(
-      {
-        nudge_relay_token_hash: hash,
-        updated_at: FieldValue.serverTimestamp(),
-      },
-      { merge: true },
-    );
-    return NextResponse.json({ ok: true, registered: true });
+    try {
+      const hash = crypto.createHash("sha256").update(raw, "utf8").digest("hex");
+      await adminDb.doc("settings/desktop_sync").set(
+        {
+          nudge_relay_token_hash: hash,
+          updated_at: FieldValue.serverTimestamp(),
+        },
+        { merge: true },
+      );
+      return NextResponse.json({ ok: true, registered: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[whatsapp/status] register_relay_token failed:", msg);
+      return NextResponse.json(
+        { error: `Could not register relay token: ${msg}` },
+        { status: 500 },
+      );
+    }
   }
   if (body.action === "dedupe_thread") {
     if (!isAdmin) return NextResponse.json({ error: "Admin only" }, { status: 403 });
-    const ref = adminDb.doc(`accountability_threads/${uid}_coach`);
-    const snap = await ref.get();
-    const msgs = Array.isArray(snap.data()?.messages)
-      ? (snap.data()?.messages as Array<{ role?: string; content?: string; created_at_ms?: number }>)
-      : [];
-    const cleaned: typeof msgs = [];
-    for (let i = 0; i < msgs.length; i++) {
-      const cur = msgs[i];
-      const nextSame =
-        cur.role === "user" &&
-        i + 2 < msgs.length &&
-        msgs[i + 2]?.role === "user" &&
-        String(cur.content || "").trim() === String(msgs[i + 2]?.content || "").trim();
-      if (nextSame) {
-        // Skip duplicate undelivered user+coach pair
-        i += 1;
-        continue;
+    try {
+      const ref = adminDb.doc(`accountability_threads/${uid}_coach`);
+      const snap = await ref.get();
+      const msgs = Array.isArray(snap.data()?.messages)
+        ? (snap.data()?.messages as Array<{ role?: string; content?: string; created_at_ms?: number }>)
+        : [];
+      const cleaned: typeof msgs = [];
+      for (let i = 0; i < msgs.length; i++) {
+        const cur = msgs[i];
+        const nextSame =
+          cur?.role === "user" &&
+          i + 2 < msgs.length &&
+          msgs[i + 2]?.role === "user" &&
+          String(cur?.content || "").trim() === String(msgs[i + 2]?.content || "").trim();
+        if (nextSame) {
+          // Skip duplicate undelivered user+coach pair
+          i += 1;
+          continue;
+        }
+        cleaned.push(cur);
       }
-      cleaned.push(cur);
+      await ref.set({ messages: cleaned, updated_at: FieldValue.serverTimestamp() }, { merge: true });
+      return NextResponse.json({ ok: true, before: msgs.length, after: cleaned.length });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[whatsapp/status] dedupe_thread failed:", msg);
+      return NextResponse.json(
+        { error: `Could not deduplicate thread: ${msg}` },
+        { status: 500 },
+      );
     }
-    await ref.set({ messages: cleaned, updated_at: FieldValue.serverTimestamp() }, { merge: true });
-    return NextResponse.json({ ok: true, before: msgs.length, after: cleaned.length });
   }
 
   const threadPatch: Record<string, unknown> = {
@@ -400,61 +450,65 @@ export async function POST(req: NextRequest) {
     threadPatch.nudge_muted_until_ms = 0;
     threadPatch.unanswered_nudges = 0;
   }
-  if (typeof body.dismissFollowUpId === "string" && body.dismissFollowUpId.trim()) {
-    const targetId = body.dismissFollowUpId.trim();
-    const snap = await adminDb.doc(`accountability_threads/${uid}_coach`).get();
-    const cur = Array.isArray(snap.data()?.pending_followups)
-      ? (snap.data()?.pending_followups as PendingCoachFollowUp[])
-      : [];
-    threadPatch.pending_followups = cur.map((f) =>
-      f.id === targetId ? { ...f, status: "dismissed" as const } : f,
-    );
-  }
+  const dismissFollowUpId =
+    typeof body.dismissFollowUpId === "string" ? body.dismissFollowUpId.trim() : "";
 
-  const writes: Promise<unknown>[] = [
-    adminDb
-      .doc(`accountability_threads/${uid}_coach`)
-      .set(threadPatch, { merge: true }),
-  ];
-
-  if (body.whatsappPhone !== undefined) {
-    savedPhone = String(body.whatsappPhone).trim().slice(0, 32);
-    const digits = normalizePhoneDigits(savedPhone);
-    if (digits.length >= 7) {
-      // Prevent one member from claiming another member's linked WhatsApp number!
-      const usersSnap = await adminDb.collection("users").limit(200).get();
-      for (const uDoc of usersSnap.docs) {
-        if (uDoc.id === uid) continue;
-        const otherDigits = normalizePhoneDigits(
-          (uDoc.data()?.life_profile as { whatsapp_phone?: string } | undefined)?.whatsapp_phone,
+  try {
+    if (body.whatsappPhone !== undefined) {
+      savedPhone = String(body.whatsappPhone).trim().slice(0, 32);
+      // Validate uniqueness across all linked accounts (paginated) BEFORE firing any
+      // Firestore writes so 409 never partially mutates state or misses users > 200.
+      const existingOwnerUid = await findUserIdByWhatsAppPhone(savedPhone, {
+        excludeUid: uid,
+      });
+      if (existingOwnerUid) {
+        return NextResponse.json(
+          { error: "This WhatsApp number is already linked to another member's account." },
+          { status: 409 },
         );
-        if (
-          otherDigits.length >= 7 &&
-          (otherDigits === digits ||
-            (otherDigits.length >= 9 && digits.length >= 9 && otherDigits.slice(-10) === digits.slice(-10)))
-        ) {
-          return NextResponse.json(
-            { error: "This WhatsApp number is already linked to another member's account." },
-            { status: 409 },
-          );
-        }
       }
     }
-    writes.push(
-      adminDb.doc(`users/${uid}`).set(
-        {
-          life_profile: {
-            whatsapp_phone: savedPhone,
-            updated_at_ms: Date.now(),
+
+    if (dismissFollowUpId) {
+      const snap = await adminDb.doc(`accountability_threads/${uid}_coach`).get();
+      const cur = Array.isArray(snap.data()?.pending_followups)
+        ? (snap.data()?.pending_followups as PendingCoachFollowUp[])
+        : [];
+      threadPatch.pending_followups = cur.map((f) =>
+        f && f.id === dismissFollowUpId ? { ...f, status: "dismissed" as const } : f,
+      );
+    }
+
+    const writes: Promise<unknown>[] = [
+      adminDb
+        .doc(`accountability_threads/${uid}_coach`)
+        .set(threadPatch, { merge: true }),
+    ];
+
+    if (savedPhone !== undefined) {
+      writes.push(
+        adminDb.doc(`users/${uid}`).set(
+          {
+            life_profile: {
+              whatsapp_phone: savedPhone,
+              updated_at_ms: Date.now(),
+            },
+            updated_at: FieldValue.serverTimestamp(),
           },
-          updated_at: FieldValue.serverTimestamp(),
-        },
-        { merge: true },
-      ),
+          { merge: true },
+        ),
+      );
+    }
+
+    await Promise.all(writes);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[whatsapp/status] POST save failed:", msg);
+    return NextResponse.json(
+      { error: `Could not save WhatsApp settings: ${msg}` },
+      { status: 500 },
     );
   }
-
-  await Promise.all(writes);
 
   return NextResponse.json({
     ok: true,

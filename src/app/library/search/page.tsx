@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Header } from "@/components/library/Header";
 import { AuthGuard } from "@/components/library/AuthGuard";
@@ -13,7 +13,15 @@ export default function SearchPage() {
   return (
     <AuthGuard>
       <Header />
-      <SearchContent />
+      <Suspense
+        fallback={
+          <main className="mx-auto max-w-7xl px-4 py-12 text-sm text-ink-500">
+            Loading search…
+          </main>
+        }
+      >
+        <SearchContent />
+      </Suspense>
     </AuthGuard>
   );
 }
@@ -30,6 +38,7 @@ function SearchContent() {
   useEffect(() => {
     listBooks({ status: "published" })
       .then(setBooks)
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, []);
 

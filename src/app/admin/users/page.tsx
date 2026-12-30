@@ -36,11 +36,17 @@ function UsersContent() {
 
   const load = useCallback(async () => {
     setLoading(true);
-    const snap = await getDocs(
-      query(collection(db, "users"), orderBy("joined_at", "desc")),
-    );
-    setUsers(snap.docs.map((d) => d.data() as UserDoc));
-    setLoading(false);
+    setError(null);
+    try {
+      const snap = await getDocs(
+        query(collection(db, "users"), orderBy("joined_at", "desc")),
+      );
+      setUsers(snap.docs.map((d) => d.data() as UserDoc));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load members.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {

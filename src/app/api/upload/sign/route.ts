@@ -42,9 +42,39 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  let folder = (body.folder ?? "my-library").trim();
+  let folder = (body.folder ?? "my-library").trim().replace(/\\/g, "/");
   const publicId = body.public_id?.trim();
-  const resourceType: ResourceType = body.resource_type ?? "image";
+  const rawResourceType = body.resource_type ?? "image";
+  if (
+    rawResourceType !== "image" &&
+    rawResourceType !== "raw" &&
+    rawResourceType !== "video"
+  ) {
+    return NextResponse.json(
+      { error: "Invalid resource_type" },
+      { status: 400 },
+    );
+  }
+  const resourceType: ResourceType = rawResourceType;
+
+  // Reject path traversal segments in folder or public_id
+  const folderSegments = folder.split("/").filter(Boolean);
+  if (
+    folderSegments.some((seg) => seg === "." || seg === ".." || !/^[A-Za-z0-9._-]+$/.test(seg))
+  ) {
+    return NextResponse.json({ error: "Invalid upload folder" }, { status: 400 });
+  }
+  folder = folderSegments.join("/") || "my-library";
+
+  if (
+    publicId &&
+    (publicId.includes("/") ||
+      publicId.includes("\\") ||
+      publicId.includes("..") ||
+      !/^[A-Za-z0-9._-]{1,180}$/.test(publicId))
+  ) {
+    return NextResponse.json({ error: "Invalid public_id" }, { status: 400 });
+  }
 
   // Non-admin members are strictly sandboxed to their own Cloudinary folder prefix
   if (!caller.isAdmin) {

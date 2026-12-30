@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { complete } from "@/lib/ai/provider";
 import { verifyDesktopSyncRequest } from "@/lib/desktop-sync-auth";
@@ -5,7 +6,7 @@ import { verifyRequestUser } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 export type PodcastStyle = "deep_dive" | "quick_recap" | "debate" | "coach";
 export type PodcastScope =
@@ -369,12 +370,15 @@ function parseAiJson(raw: string): Record<string, unknown> {
 }
 
 export async function POST(req: NextRequest) {
+  let callerUid = "";
   if (req.headers.get("x-sync-token")) {
     const verified = await verifyDesktopSyncRequest(req);
     if (verified instanceof NextResponse) return verified;
+    callerUid = verified.ownerUid;
   } else {
     const caller = await verifyRequestUser(req);
     if (caller instanceof NextResponse) return caller;
+    callerUid = caller.uid;
   }
 
   let body: {
@@ -466,12 +470,20 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const excerptHash = crypto
+    .createHash("sha256")
+    .update(excerpt)
+    .digest("hex")
+    .slice(0, 16);
+
   const cacheKey = [
-    "v4",
+    "v5",
+    scope === "highlights" ? `user:${callerUid}` : "shared",
     bookTitle.toLowerCase(),
     scope,
     scopeLabel.toLowerCase(),
     scope === "section" ? String(Math.floor((page - 1) / 3)) : "0",
+    excerptHash,
     depth,
     quality,
     style,

@@ -13,7 +13,7 @@ import {
   Star,
   X,
 } from "lucide-react";
-import { createNote, emptyAnchor, watchBookNotes } from "@/lib/notes";
+import { createNote, emptyAnchor, normalizeHighlightHex, watchBookNotes } from "@/lib/notes";
 import { saveCompletionReflectionDraft, submitCompletionReflection } from "@/lib/progress";
 import type {
   Book,
@@ -104,8 +104,27 @@ export function BookCompletionModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const dirtyRef = useRef(false);
+  const draftSeqRef = useRef(0);
   const appliedTimestampRef = useRef<number>(-1);
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestDraftRef = useRef({
+    coreThesis,
+    lessonsLearned,
+    actionCommitments,
+    rating,
+    completedAt: progress?.completion_reflection?.completed_at ?? null,
+    userId,
+    bookId: book.id,
+  });
+  latestDraftRef.current = {
+    coreThesis,
+    lessonsLearned,
+    actionCommitments,
+    rating,
+    completedAt: progress?.completion_reflection?.completed_at ?? null,
+    userId,
+    bookId: book.id,
+  };
 
   // Subscribe to all highlights, boxes, notes & action items for this book while modal is open
   useEffect(() => {
@@ -182,6 +201,7 @@ export function BookCompletionModal({
     rating: number | null;
   }) => {
     dirtyRef.current = true;
+    const mySeq = ++draftSeqRef.current;
     const payload = buildDraftPayload(next);
     writeLocalDraft(userId, book.id, payload);
     if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
@@ -190,12 +210,17 @@ export function BookCompletionModal({
       draftTimerRef.current = null;
       void saveCompletionReflectionDraft(userId, book.id, payload)
         .then(() => {
-          setDraftStatus("saved");
+          if (draftSeqRef.current === mySeq) {
+            dirtyRef.current = false;
+            setDraftStatus("saved");
+          }
           onDraftSaved?.(payload);
         })
         .catch((err) => {
           console.error("[reflection] draft auto-save failed:", err);
-          setDraftStatus("error");
+          if (draftSeqRef.current === mySeq) {
+            setDraftStatus("error");
+          }
         });
     }, 1200);
   };
@@ -214,6 +239,7 @@ export function BookCompletionModal({
       onClose();
       return;
     }
+    const saveSeq = draftSeqRef.current;
     const payload = buildDraftPayload({
       coreThesis,
       lessonsLearned,
@@ -225,7 +251,10 @@ export function BookCompletionModal({
     setDraftStatus("saving");
     try {
       await saveCompletionReflectionDraft(userId, book.id, payload);
-      setDraftStatus("saved");
+      if (draftSeqRef.current === saveSeq) {
+        dirtyRef.current = false;
+        setDraftStatus("saved");
+      }
       onDraftSaved?.(payload);
       onClose();
     } catch (err) {
@@ -241,7 +270,28 @@ export function BookCompletionModal({
 
   useEffect(() => {
     return () => {
-      if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+      const hadPending = Boolean(draftTimerRef.current);
+      if (draftTimerRef.current) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      if (dirtyRef.current || hadPending) {
+        const cur = latestDraftRef.current;
+        if (cur.userId && cur.bookId) {
+          const payload: CompletionReflection = {
+            core_thesis: cur.coreThesis,
+            lessons_learned: cur.lessonsLearned,
+            action_commitments: cur.actionCommitments,
+            rating: cur.rating,
+            draft_updated_at: Date.now(),
+            completed_at: cur.completedAt,
+          };
+          if (hasAnyReflectionText(payload)) {
+            writeLocalDraft(cur.userId, cur.bookId, payload);
+          }
+          void saveCompletionReflectionDraft(cur.userId, cur.bookId, payload).catch(() => {});
+        }
+      }
     };
   }, []);
 
@@ -508,7 +558,7 @@ export function BookCompletionModal({
                         <div className="flex items-center gap-1.5">
                           <span
                             className="h-2.5 w-2.5 rounded-full"
-                            style={{ backgroundColor: n.color || "#E8C766" }}
+                            style={{ backgroundColor: normalizeHighlightHex(n.color, "#E8C766") }}
                           />
                           <span className="font-mono text-[10px] font-semibold uppercase text-ink-500">
                             {n.box ? "Box" : n.underline ? "Underline" : n.type}

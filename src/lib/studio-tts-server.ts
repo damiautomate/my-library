@@ -64,27 +64,22 @@ export async function synthesizeWithFallback(opts: {
   const speed = Math.max(0.5, Math.min(2.25, Number(opts.speed || 1.0)));
 
   // 1. Primary: Free Microsoft Edge Neural TTS (13 accents incl. Ezinne & Abeo + exact WordBoundary)
-  // Give Edge Neural one extra clean cooldown pass for long-form reading, OR fast 1-shot failover for WhatsApp voice notes
-  const passes = opts.fastFailover ? 1 : 2;
+  // Keep Edge strictly within a fast total budget (~10s normal / ~6s fastFailover) so Google TTS
+  // and AWS Polly fallbacks actually execute well before the client's 15-18s request timeout!
   let edgeErrMsg = "";
-  for (let pass = 0; pass < passes; pass++) {
-    try {
-      const res = await synthesizeStudioNeural({
-        text: opts.text,
-        voiceId: voiceInfo.id,
-        speed,
-        maxAttempts: opts.fastFailover ? 1 : 4,
-        timeoutMs: opts.fastFailover ? 6_500 : 9_500,
-      });
-      return { ...res, engine: "edge" };
-    } catch (err) {
-      edgeErrMsg = err instanceof Error ? err.message : String(err);
-      if (pass < passes - 1) {
-        await new Promise((r) => setTimeout(r, 450));
-      } else {
-        console.warn("[studio-tts] Edge Neural failed, checking fallbacks:", edgeErrMsg);
-      }
-    }
+  try {
+    const res = await synthesizeStudioNeural({
+      text: opts.text,
+      voiceId: voiceInfo.id,
+      speed,
+      maxAttempts: opts.fastFailover ? 1 : 2,
+      timeoutMs: opts.fastFailover ? 5_500 : 6_000,
+      totalBudgetMs: opts.fastFailover ? 6_000 : 10_500,
+    });
+    return { ...res, engine: "edge" };
+  } catch (err) {
+    edgeErrMsg = err instanceof Error ? err.message : String(err);
+    console.warn("[studio-tts] Edge Neural failed, checking fallbacks:", edgeErrMsg);
   }
 
   const { displayWords, spokenText } = cleanSpokenTokens(opts.text);
@@ -110,6 +105,7 @@ export async function synthesizeWithFallback(opts: {
               speakingRate: Math.max(0.5, Math.min(2.0, speed)),
             },
           }),
+          signal: AbortSignal.timeout(8_000),
         },
       );
       const gData = (await gRes.json()) as {

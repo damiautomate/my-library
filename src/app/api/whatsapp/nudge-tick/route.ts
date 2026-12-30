@@ -51,10 +51,20 @@ function hasValidCronSecret(req: NextRequest): boolean {
 
 async function runSweep(opts: { dryRun?: boolean }): Promise<NextResponse> {
   // Scan accountability_threads (both proactive-opted-in members AND anyone with an explicit user-scheduled check-in due!)
-  const snap = await adminDb
-    .collection("accountability_threads")
-    .limit(120)
-    .get();
+  let snap;
+  try {
+    snap = await adminDb
+      .collection("accountability_threads")
+      .limit(120)
+      .get();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[nudge-tick] Firestore scan failed:", msg);
+    return NextResponse.json(
+      { ok: false, error: `Sweep failed: ${msg}` },
+      { status: 503 },
+    );
+  }
 
   const now = Date.now();
   const eligibleDocs = snap.docs.filter((docSnap) => {

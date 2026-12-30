@@ -2,7 +2,7 @@ import "server-only";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { complete, type AiImageInput } from "@/lib/ai/provider";
-import { normalizePhoneDigits } from "@/lib/whatsapp";
+import { findUserIdByWhatsAppPhone } from "@/lib/whatsapp-users";
 import {
   ROOMS,
   ROOM_KEYS,
@@ -222,27 +222,9 @@ function tsToMs(v: unknown): number {
 
 /** Resolve which My Library user owns an incoming WhatsApp phone number. */
 export async function findUserByWhatsAppPhone(senderDigits: string): Promise<string | null> {
-  const target = normalizePhoneDigits(senderDigits);
-  if (!target || target.length < 7) return null;
-
-  const snap = await adminDb.collection("users").limit(200).get();
-  for (const docSnap of snap.docs) {
-    const d = docSnap.data() ?? {};
-    if (d.disabled === true) continue;
-    const saved = normalizePhoneDigits(
-      (d.life_profile as { whatsapp_phone?: string } | undefined)?.whatsapp_phone,
-    );
-    if (!saved || saved.length < 7) continue;
-    if (
-      saved === target ||
-      (saved.length >= 9 && target.length >= 9 && saved.slice(-10) === target.slice(-10))
-    ) {
-      return docSnap.id;
-    }
-  }
   // CRITICAL MULTI-USER SECURITY: NEVER fall back to an admin/other user's UID!
   // Unregistered senders receive a friendly prompt to link their phone inside their own account.
-  return null;
+  return findUserIdByWhatsAppPhone(senderDigits, { skipDisabled: true });
 }
 
 /**
@@ -1629,12 +1611,25 @@ export async function applyCoachActionsAndPersist(opts: {
         book_id: matched.bookId,
         user_book: `${ctx.uid}_${matched.bookId}`,
         type: "action",
+        color: null,
+        quote: "",
         body: structured.newActionItem.body,
         done: false,
         starred: false,
         due_date: structured.newActionItem.dueDate ?? null,
         order: now,
-        anchor: { source: sourceChannel, page: null, chapter_title: null },
+        anchor: {
+          medium: "manual",
+          source: sourceChannel,
+          chapter_index: null,
+          chapter_title: null,
+          page: null,
+          paragraph_index: null,
+          cfi: null,
+          cfi_range: null,
+          audio_seconds: null,
+          rects: null,
+        },
         created_at: FieldValue.serverTimestamp(),
         updated_at: FieldValue.serverTimestamp(),
       }),
@@ -1699,13 +1694,24 @@ export async function applyCoachActionsAndPersist(opts: {
         book_id: matched.bookId,
         user_book: `${ctx.uid}_${matched.bookId}`,
         type: structured.saveNote.quote ? "highlight" : "insight",
-        color: "#f59e0b",
+        color: "#E8C766",
         quote: structured.saveNote.quote || "",
         body: structured.saveNote.body || `Saved via ${sourceChannel === "whatsapp" ? "WhatsApp" : "Coach"}`,
         done: null,
         starred: false,
         order: now,
-        anchor: { source: sourceChannel, page: null, chapter_title: null },
+        anchor: {
+          medium: "manual",
+          source: sourceChannel,
+          chapter_index: null,
+          chapter_title: null,
+          page: null,
+          paragraph_index: null,
+          cfi: null,
+          cfi_range: null,
+          audio_seconds: null,
+          rects: null,
+        },
         created_at: FieldValue.serverTimestamp(),
         updated_at: FieldValue.serverTimestamp(),
       }),

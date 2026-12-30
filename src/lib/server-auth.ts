@@ -191,8 +191,12 @@ export async function verifyRequestUser(
     } catch (err) {
       const e = err as { code?: number | string; message?: string; details?: string } | null;
       const msg = `${e?.message ?? ""} ${e?.details ?? ""}`;
-      // If Firestore quota is transiently exhausted, NEVER break voice/PDF access for a valid Firebase Auth user!
+      // If Firestore quota is transiently exhausted, NEVER break voice/PDF access for a valid Firebase Auth user
+      // — unless we already know from cache that this account is suspended.
       if (e?.code === 8 || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(msg)) {
+        if (cached?.disabled) {
+          return NextResponse.json({ error: "Account suspended" }, { status: 403 });
+        }
         return {
           uid: decoded.uid,
           email: decoded.email,
@@ -209,7 +213,14 @@ export async function verifyRequestUser(
     }
   }
 
-  // Local dev fallback when Admin SDK private key resides only in Vercel
+  // Local dev fallback when Admin SDK private key resides only in Vercel.
+  // NEVER grant admin fallback in production if Admin SDK credentials are missing!
+  if (process.env.NODE_ENV === "production") {
+    return NextResponse.json(
+      { error: "Server authentication service is not configured." },
+      { status: 503 },
+    );
+  }
   try {
     const verified = await verifyIdTokenWithPublicCerts(idToken);
     return {
@@ -226,6 +237,46 @@ export async function verifyRequestUser(
       { error: `Invalid token: ${msg}` },
       { status: 401 },
     );
+  }
+}
+
+/**
+ * Require an active (non-disabled) admin caller.
+ * Always verifies fresh member/disabled status via `verifyRequestUser`.
+ */
+export async function requireAdminUser(
+  req: NextRequest,
+): Promise<VerifiedCaller | NextResponse> {
+  const caller = await verifyRequestUser(req);
+  if (caller instanceof NextResponse) return caller;
+  if (!caller.isAdmin) {
+    return NextResponse.json({ error: "Admin only" }, { status: 403 });
+  }
+  return caller;
+}
+
+/** Reject Firestore document IDs that could traverse subcollections or paths. */
+export function isSafeDocId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    id.length > 0 &&
+    id.length <= 200 &&
+    !id.includes("/") &&
+    !id.includes("\\") &&
+    id !== "." &&
+    id !== ".."
+  );
+}
+
+/** Validate that a remote media/PDF URL belongs to our trusted Cloudinary host (prevents SSRF). */
+export function isTrustedCloudinaryUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== "https:") return false;
+    const host = u.hostname.toLowerCase();
+    return host === "res.cloudinary.com";
+  } catch {
+    return false;
   }
 }
 

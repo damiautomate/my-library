@@ -62,16 +62,26 @@ function ShelfContent() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200);
   }
 
-  // Live progress updates for this user
+  // Load book catalogue once + watch live reading progress cleanly
   useEffect(() => {
     if (!firebaseUser) return;
+    let cancelled = false;
     setLoading(true);
-    return watchUserProgress(firebaseUser.uid, async (docs) => {
-      setProgressDocs(docs);
-      const all = await listBooks({ status: "published" });
-      setBooks(new Map(all.map((b) => [b.id, b])));
-      setLoading(false);
+    listBooks({ status: "published" })
+      .then((all) => {
+        if (!cancelled) setBooks(new Map(all.map((b) => [b.id, b])));
+      })
+      .catch(() => {});
+    const unsub = watchUserProgress(firebaseUser.uid, (docs) => {
+      if (!cancelled) {
+        setProgressDocs(docs);
+        setLoading(false);
+      }
     });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [firebaseUser]);
 
   // Close action menu on outside click

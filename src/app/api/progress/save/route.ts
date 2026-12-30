@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { isSafeDocId, verifyRequestUser } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -22,17 +23,9 @@ function clampFloat(val: unknown, min: number, max: number): number | undefined 
  */
 export async function POST(req: NextRequest) {
   try {
-    const authHeader = req.headers.get("authorization") ?? "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-    if (!token) {
-      return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-    }
-
-    const decoded = await adminAuth.verifyIdToken(token);
-    const uid = decoded.uid;
-    if (!uid) {
-      return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
-    }
+    const caller = await verifyRequestUser(req);
+    if (caller instanceof NextResponse) return caller;
+    const uid = caller.uid;
 
     const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
     if (!body || typeof body !== "object") {
@@ -40,7 +33,7 @@ export async function POST(req: NextRequest) {
     }
 
     const bookId = typeof body.bookId === "string" ? body.bookId.trim() : "";
-    if (!bookId || bookId.length > 200 || bookId.includes("/")) {
+    if (!isSafeDocId(bookId)) {
       return NextResponse.json({ ok: false, error: "Invalid bookId" }, { status: 400 });
     }
 
@@ -148,12 +141,12 @@ export async function POST(req: NextRequest) {
 
     await ref.set(patch, { merge: true });
 
-    // Stamp today's reading_days cleanly on users/{uid}
+    // Stamp today's reading_days cleanly on existing users/{uid} (never creates orphan user docs)
     const today = new Date().toISOString().slice(0, 10);
     await adminDb
       .collection("users")
       .doc(uid)
-      .set({ reading_days: FieldValue.arrayUnion(today) }, { merge: true })
+      .update({ reading_days: FieldValue.arrayUnion(today) })
       .catch(() => {});
 
     return NextResponse.json({

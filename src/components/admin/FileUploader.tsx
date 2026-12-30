@@ -134,6 +134,35 @@ export function FileUploader({
 
   // ---- Render -------------------------------------------------------------
 
+  if (progress !== null) {
+    return (
+      <div className="rounded-sm border border-oxblood-600/30 bg-oxblood-50/50 p-4">
+        <div className="mb-2 flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm text-ink-700">
+            <Loader2 size={14} className="animate-spin text-oxblood-700" />
+            Uploading {meta.label}…
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="font-mono text-xs text-ink-700">{progress}%</span>
+            <button
+              type="button"
+              onClick={() => abortRef.current?.abort()}
+              className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-oxblood-700 hover:underline"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+        <div className="h-1.5 overflow-hidden rounded-full bg-parchment-200">
+          <div
+            className="h-full bg-oxblood-600 transition-[width] duration-150"
+            style={{ width: `${progress}%` }}
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (url) {
     return (
       <div className="flex items-center justify-between gap-3 rounded-sm border border-forest-600/30 bg-forest-50 px-4 py-3">
@@ -175,35 +204,6 @@ export function FileUploader({
             accept={meta.accept}
             className="hidden"
             onChange={(e) => handleFile(e.target.files?.[0])}
-          />
-        </div>
-      </div>
-    );
-  }
-
-  if (progress !== null) {
-    return (
-      <div className="rounded-sm border border-oxblood-600/30 bg-oxblood-50/50 p-4">
-        <div className="mb-2 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-sm text-ink-700">
-            <Loader2 size={14} className="animate-spin text-oxblood-700" />
-            Uploading {meta.label}…
-          </div>
-          <div className="flex items-center gap-3">
-            <span className="font-mono text-xs text-ink-700">{progress}%</span>
-            <button
-              type="button"
-              onClick={() => abortRef.current?.abort()}
-              className="font-mono text-[0.65rem] uppercase tracking-[0.15em] text-oxblood-700 hover:underline"
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-        <div className="h-1.5 overflow-hidden rounded-full bg-parchment-200">
-          <div
-            className="h-full bg-oxblood-600 transition-[width] duration-150"
-            style={{ width: `${progress}%` }}
           />
         </div>
       </div>

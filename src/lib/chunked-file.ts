@@ -1,4 +1,5 @@
 import "server-only";
+import { isTrustedCloudinaryUrl } from "@/lib/server-auth";
 
 export interface ChunkedFilePart {
   url: string;
@@ -13,6 +14,9 @@ export interface ChunkedFileManifest {
   chunks: ChunkedFilePart[];
 }
 
+const MAX_MANIFEST_CHUNKS = 100;
+const MAX_MANIFEST_TOTAL_BYTES = 250 * 1024 * 1024;
+
 export function isChunkedManifestUrl(url?: string | null): boolean {
   if (!url) return false;
   const clean = url.split("?")[0].toLowerCase();
@@ -23,11 +27,17 @@ const MANIFEST_CACHE = new Map<string, { at: number; data: ChunkedFileManifest }
 const MANIFEST_TTL_MS = 30 * 60 * 1000;
 
 export async function fetchChunkedManifest(url: string): Promise<ChunkedFileManifest> {
+  if (!isTrustedCloudinaryUrl(url)) {
+    throw new Error("Untrusted chunked file manifest URL");
+  }
   const hit = MANIFEST_CACHE.get(url);
   if (hit && Date.now() - hit.at < MANIFEST_TTL_MS) {
     return hit.data;
   }
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetch(url, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(20_000),
+  });
   if (!res.ok) {
     throw new Error(`Could not fetch chunk manifest (HTTP ${res.status})`);
   }
@@ -37,10 +47,29 @@ export async function fetchChunkedManifest(url: string): Promise<ChunkedFileMani
     parsed.type !== "ml-chunked-v1" ||
     !Array.isArray(parsed.chunks) ||
     parsed.chunks.length === 0 ||
+    parsed.chunks.length > MAX_MANIFEST_CHUNKS ||
     !Number.isFinite(parsed.totalSize) ||
-    parsed.totalSize <= 0
+    parsed.totalSize <= 0 ||
+    parsed.totalSize > MAX_MANIFEST_TOTAL_BYTES
   ) {
     throw new Error("Invalid chunked file manifest");
+  }
+  let declaredSum = 0;
+  for (const part of parsed.chunks) {
+    if (
+      !part ||
+      typeof part.url !== "string" ||
+      !isTrustedCloudinaryUrl(part.url) ||
+      typeof part.size !== "number" ||
+      !Number.isFinite(part.size) ||
+      part.size <= 0
+    ) {
+      throw new Error("Invalid or untrusted chunk part in manifest");
+    }
+    declaredSum += part.size;
+  }
+  if (declaredSum <= 0 || declaredSum > MAX_MANIFEST_TOTAL_BYTES) {
+    throw new Error("Chunk manifest total size out of bounds");
   }
   MANIFEST_CACHE.set(url, { at: Date.now(), data: parsed });
   return parsed;
@@ -54,10 +83,28 @@ export async function fetchBookBytes(
   fileUrl: string,
   maxBytes = 150 * 1024 * 1024,
 ): Promise<Uint8Array> {
+  if (!isTrustedCloudinaryUrl(fileUrl)) {
+    throw new Error("Untrusted book file URL");
+  }
   if (!isChunkedManifestUrl(fileUrl)) {
-    const res = await fetch(fileUrl, { cache: "no-store" });
+    const res = await fetch(fileUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(60_000),
+    });
     if (!res.ok) throw new Error(`Fetch failed: HTTP ${res.status}`);
-    return new Uint8Array(await res.arrayBuffer());
+    const cl = Number(res.headers.get("content-length") ?? 0);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      throw new Error(
+        `File (${Math.round(cl / (1024 * 1024))} MB) exceeds server extraction ceiling`,
+      );
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(
+        `File (${Math.round(bytes.byteLength / (1024 * 1024))} MB) exceeds server extraction ceiling`,
+      );
+    }
+    return bytes;
   }
 
   const manifest = await fetchChunkedManifest(fileUrl);
@@ -67,15 +114,30 @@ export async function fetchBookBytes(
     );
   }
 
-  const buffers = await Promise.all(
-    manifest.chunks.map(async (part) => {
-      const r = await fetch(part.url, { cache: "no-store" });
-      if (!r.ok) throw new Error(`Chunk fetch failed: HTTP ${r.status}`);
-      return new Uint8Array(await r.arrayBuffer());
-    }),
-  );
+  const buffers: Uint8Array[] = [];
+  let total = 0;
+  for (const part of manifest.chunks) {
+    const r = await fetch(part.url, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!r.ok) throw new Error(`Chunk fetch failed: HTTP ${r.status}`);
+    const cl = Number(r.headers.get("content-length") ?? 0);
+    if (Number.isFinite(cl) && total + cl > maxBytes) {
+      throw new Error(
+        `Chunked file exceeds server extraction ceiling (${Math.round(maxBytes / (1024 * 1024))} MB)`,
+      );
+    }
+    const buf = new Uint8Array(await r.arrayBuffer());
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new Error(
+        `Chunked file exceeds server extraction ceiling (${Math.round(maxBytes / (1024 * 1024))} MB)`,
+      );
+    }
+    buffers.push(buf);
+  }
 
-  const total = buffers.reduce((sum, b) => sum + b.byteLength, 0);
   const out = new Uint8Array(total);
   let offset = 0;
   for (const buf of buffers) {

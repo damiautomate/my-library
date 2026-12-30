@@ -277,9 +277,13 @@ function CoachHubWorkspace() {
       watchReadingSprints(firebaseUser.uid, setSprints),
       watchAccountabilityLogs(firebaseUser.uid, setLogs),
       watchCoachThread(firebaseUser.uid, setThread),
-      onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
-        if (snap.exists()) setLiveUser(snap.data() as UserDoc);
-      }),
+      onSnapshot(
+        doc(db, "users", firebaseUser.uid),
+        (snap) => {
+          if (snap.exists()) setLiveUser(snap.data() as UserDoc);
+        },
+        (err) => console.warn("[coach] user snapshot error:", err),
+      ),
     ];
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser]);
@@ -344,12 +348,14 @@ function CoachHubWorkspace() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4000);
   }
 
-  // Stop Coach TTS audio on unmount
+  // Stop Coach TTS audio & SpeechRecognition mic on unmount
   useEffect(() => {
     return () => {
       try {
         coachAudioRef.current?.pause();
         if (coachBlobUrlRef.current) URL.revokeObjectURL(coachBlobUrlRef.current);
+        coachRecogRef.current?.stop?.();
+        coachRecogRef.current = null;
       } catch {}
     };
   }, []);

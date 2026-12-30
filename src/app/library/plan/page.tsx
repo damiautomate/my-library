@@ -238,9 +238,13 @@ function ReadingPlanWorkspace() {
       watchReadingSprints(firebaseUser.uid, setSprints),
       watchUserWishlist(firebaseUser.uid, setWishlist),
       watchGrowthAssessment(firebaseUser.uid, setGrowthAssessment),
-      onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
-        if (snap.exists()) setLiveUser(snap.data() as UserDoc);
-      }),
+      onSnapshot(
+        doc(db, "users", firebaseUser.uid),
+        (snap) => {
+          if (snap.exists()) setLiveUser(snap.data() as UserDoc);
+        },
+        (err) => console.warn("[plan] user snapshot error:", err),
+      ),
     ];
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser]);
@@ -586,15 +590,16 @@ function ReadingPlanWorkspace() {
     sprint: ReadingSprint,
     blockId: string,
   ) {
-    const nextBlocks = sprint.blocks.map((b) =>
-      b.id === blockId
-        ? {
-            ...b,
-            completed: !b.completed,
-            completed_at_ms: !b.completed ? Date.now() : undefined,
-          }
-        : b,
-    );
+    const nextBlocks = sprint.blocks.map((b) => {
+      if (b.id !== blockId) return b;
+      const nextCompleted = !b.completed;
+      if (nextCompleted) {
+        return { ...b, completed: true, completed_at_ms: Date.now() };
+      }
+      const { completed_at_ms: _removed, ...rest } = b;
+      void _removed;
+      return { ...rest, completed: false };
+    });
     const allDone = nextBlocks.every((b) => b.completed);
     await updateReadingSprint(sprint.id, {
       blocks: nextBlocks,

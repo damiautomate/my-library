@@ -40,6 +40,9 @@ export function watchAccountabilityLogs(
       });
       cb(list);
     },
+    (err) => {
+      console.warn("[accountability] watchAccountabilityLogs error:", err);
+    },
   );
 }
 
@@ -48,13 +51,19 @@ export function watchCoachThread(
   cb: (thread: AccountabilityThreadDoc | null) => void,
 ): Unsubscribe {
   const ref = doc(db, THREADS_COL, `${userId}_coach`);
-  return onSnapshot(ref, (snap) => {
-    if (!snap.exists()) {
-      cb(null);
-      return;
-    }
-    cb(snap.data() as AccountabilityThreadDoc);
-  });
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+        return;
+      }
+      cb(snap.data() as AccountabilityThreadDoc);
+    },
+    (err) => {
+      console.warn("[accountability] watchCoachThread error:", err);
+    },
+  );
 }
 
 export async function saveCoachThread(

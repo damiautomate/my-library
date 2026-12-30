@@ -51,6 +51,7 @@ export function NoteEditor({
   const [color, setColor] = useState<string | null>(null);
   const [done, setDone] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [preview, setPreview] = useState(false);
   const bodyRef = useRef<HTMLTextAreaElement>(null);
 
@@ -89,6 +90,7 @@ export function NoteEditor({
   useEffect(() => {
     if (!open) return;
     setPreview(false);
+    setSaveError(null);
     if (editing) {
       setType(editing.type);
       setChapterKey(editing.anchor.chapter_index == null ? "" : String(editing.anchor.chapter_index));
@@ -118,13 +120,14 @@ export function NoteEditor({
   async function handleSave() {
     if (!canSave || saving) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const chapterIndex = chapterKey === "" ? null : Number(chapterKey);
       const chapterTitle =
         chapterIndex == null
           ? null
           : (options.find((o) => o.index === chapterIndex)?.title ?? null);
-      const isExercise = type === "exercise";
+      const isCheckable = type === "exercise" || type === "action";
 
       if (editing) {
         await updateNote(editing.id, {
@@ -132,7 +135,7 @@ export function NoteEditor({
           body: body.trim(),
           quote: quote.trim(),
           color,
-          done: isExercise ? done : null,
+          done: isCheckable ? done : null,
           anchor: {
             ...editing.anchor,
             chapter_index: chapterIndex,
@@ -146,7 +149,7 @@ export function NoteEditor({
           body: body.trim(),
           quote: quote.trim(),
           color,
-          done: isExercise ? done : null,
+          done: isCheckable ? done : null,
           anchor: {
             ...baseAnchor,
             chapter_index: chapterIndex,
@@ -155,6 +158,8 @@ export function NoteEditor({
         });
       }
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : "Could not save note — please try again.");
     } finally {
       setSaving(false);
     }
@@ -304,8 +309,8 @@ export function NoteEditor({
           )}
         </div>
 
-        {/* Exercise done */}
-        {type === "exercise" && (
+        {/* Exercise / Action done */}
+        {(type === "exercise" || type === "action") && (
           <label className="flex items-center gap-2 text-sm text-ink-700">
             <input
               type="checkbox"
@@ -315,6 +320,12 @@ export function NoteEditor({
             />
             Already completed
           </label>
+        )}
+
+        {saveError && (
+          <p className="rounded-sm border border-oxblood-600/40 bg-oxblood-50 px-3 py-2 text-xs text-oxblood-700">
+            {saveError}
+          </p>
         )}
 
         <div className="flex items-center justify-end gap-2 border-t ml-hairline pt-4">

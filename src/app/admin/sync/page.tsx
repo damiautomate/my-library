@@ -33,11 +33,11 @@ function DesktopSyncSetup() {
   const [rotating, setRotating] = useState(false);
   const [copied, setCopied] = useState<"url" | "token" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [spaceUrl, setSpaceUrl] = useState("https://my-library-gold.vercel.app");
 
-  const spaceUrl =
-    typeof window !== "undefined"
-      ? window.location.origin
-      : "https://my-library-gold.vercel.app";
+  useEffect(() => {
+    setSpaceUrl(window.location.origin);
+  }, []);
 
   useEffect(() => {
     if (!firebaseUser) return;

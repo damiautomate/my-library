@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { requireAdminUser } from "@/lib/server-auth";
 import {
   DEFAULT_AI_SETTINGS,
   complete,
@@ -72,34 +73,8 @@ async function fetchOpenRouterUsage(): Promise<OpenRouterUsageSnapshot | null> {
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-async function requireAdmin(req: NextRequest) {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-
-  const u = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!u.exists || u.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
-
 export async function GET(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const [settings, openrouterUsage] = await Promise.all([
@@ -118,7 +93,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const body = (await req.json().catch(() => ({}))) as {
@@ -213,7 +188,7 @@ export async function PUT(req: NextRequest) {
 
 /** POST /api/admin/ai-settings — run a live connection test against the active AI provider. */
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const t0 = Date.now();

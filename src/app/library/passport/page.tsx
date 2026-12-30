@@ -39,9 +39,13 @@ function PassportContent() {
   // Subscribe to the user's own doc so reading_days updates live
   useEffect(() => {
     if (!firebaseUser) return;
-    return onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
-      if (snap.exists()) setLiveUser(snap.data() as UserDoc);
-    });
+    return onSnapshot(
+      doc(db, "users", firebaseUser.uid),
+      (snap) => {
+        if (snap.exists()) setLiveUser(snap.data() as UserDoc);
+      },
+      (err) => console.warn("[passport] user snapshot error:", err),
+    );
   }, [firebaseUser]);
 
   // Watch progress + load book catalogue once for lookup
@@ -50,7 +54,7 @@ function PassportContent() {
     let cancelled = false;
     let unsub: (() => void) | null = null;
     (async () => {
-      const all = await listBooks({ status: "published" });
+      const all = await listBooks({ status: "published" }).catch(() => [] as Book[]);
       if (cancelled) return;
       setBooks(new Map(all.map((b) => [b.id, b])));
       unsub = watchUserProgress(firebaseUser.uid, (docs) => {

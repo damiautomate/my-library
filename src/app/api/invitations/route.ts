@@ -1,39 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { isSafeDocId, requireAdminUser } from "@/lib/server-auth";
 
 // This route reads request headers (Authorization) and Firestore admin data,
 // so it must run dynamically — never statically rendered at build time.
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-/** Require a valid admin user. Returns the UID, or a NextResponse on failure. */
-async function requireAdmin(
-  req: NextRequest,
-): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch {
-    return NextResponse.json({ error: "Invalid auth token" }, { status: 401 });
-  }
-  const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!userSnap.exists || userSnap.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
-
 // GET — list all invitations (admin only)
 export async function GET(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const snap = await adminDb
@@ -46,7 +23,7 @@ export async function GET(req: NextRequest) {
 
 // POST — create a new invitation
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   let body: {
@@ -105,13 +82,20 @@ export async function POST(req: NextRequest) {
 
 // DELETE — revoke an invitation by ID (passed as ?id=)
 export async function DELETE(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const id = req.nextUrl.searchParams.get("id");
-  if (!id)
-    return NextResponse.json({ error: "Missing id" }, { status: 400 });
+  if (!isSafeDocId(id)) {
+    return NextResponse.json({ error: "Invalid id" }, { status: 400 });
+  }
 
-  await adminDb.collection("invitations").doc(id).update({ status: "revoked" });
+  const ref = adminDb.collection("invitations").doc(id);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    return NextResponse.json({ error: "Invitation not found" }, { status: 404 });
+  }
+
+  await ref.update({ status: "revoked" });
   return NextResponse.json({ ok: true });
 }

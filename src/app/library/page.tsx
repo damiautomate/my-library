@@ -173,6 +173,7 @@ function TodayDeskWorkspace() {
     if (!firebaseUser) return;
     listBooks({ status: "published", forceRefresh: true })
       .then(setBooks)
+      .catch(() => {})
       .finally(() => setLoading(false));
   }, [firebaseUser, canSeeLibrary]);
 
@@ -210,9 +211,13 @@ function TodayDeskWorkspace() {
           );
         } catch {}
       }),
-      onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
-        if (snap.exists()) setLiveUser(snap.data() as UserDoc);
-      }),
+      onSnapshot(
+        doc(db, "users", firebaseUser.uid),
+        (snap) => {
+          if (snap.exists()) setLiveUser(snap.data() as UserDoc);
+        },
+        (err) => console.warn("[library] user snapshot error:", err),
+      ),
     ];
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser]);

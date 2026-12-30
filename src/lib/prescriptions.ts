@@ -43,6 +43,9 @@ export function watchUserPrescriptions(
       });
       cb(list);
     },
+    (err) => {
+      console.warn("[prescriptions] watchUserPrescriptions error:", err);
+    },
   );
 }
 
@@ -117,6 +120,9 @@ export function watchUserWishlist(
         return (pri[a.priority] ?? 2) - (pri[b.priority] ?? 2);
       });
       cb(list);
+    },
+    (err) => {
+      console.warn("[prescriptions] watchUserWishlist error:", err);
     },
   );
 }

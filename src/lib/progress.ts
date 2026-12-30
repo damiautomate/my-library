@@ -75,6 +75,7 @@ export async function getProgress(
   userId: string,
   bookId: string,
 ): Promise<ReadingProgressDoc | null> {
+  if (!userId || !bookId || userId === GUEST_USER_ID) return null;
   const snap = await getDoc(doc(db, COL, progressId(userId, bookId)));
   return snap.exists() ? (snap.data() as ReadingProgressDoc) : null;
 }
@@ -84,9 +85,19 @@ export function watchProgress(
   bookId: string,
   cb: (p: ReadingProgressDoc | null) => void,
 ): Unsubscribe {
-  return onSnapshot(doc(db, COL, progressId(userId, bookId)), (snap) => {
-    cb(snap.exists() ? (snap.data() as ReadingProgressDoc) : null);
-  });
+  if (!userId || !bookId || userId === GUEST_USER_ID) {
+    cb(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, COL, progressId(userId, bookId)),
+    (snap) => {
+      cb(snap.exists() ? (snap.data() as ReadingProgressDoc) : null);
+    },
+    (err) => {
+      console.warn("[progress] watchProgress error:", err);
+    },
+  );
 }
 
 export interface SavePayload {
@@ -285,13 +296,13 @@ export async function saveProgress(
   if (minutes_delta && minutes_delta > 0) {
     next.total_minutes_spent = increment(minutes_delta);
   }
-  if (meta.status === "want_to_read") {
+  if (meta.status === "want_to_read" || !meta.status) {
     next.status = "currently_reading";
     meta.status = "currently_reading";
-    if (!meta.hasStartedAt) {
-      next.started_at = serverTimestamp();
-      meta.hasStartedAt = true;
-    }
+  }
+  if (!meta.hasStartedAt && touchesReadingLocation) {
+    next.started_at = serverTimestamp();
+    meta.hasStartedAt = true;
   }
   if ((restPayload.completion_reflection as CompletionReflection | undefined)?.completed_at) {
     meta.hasCompletedReflection = true;
@@ -330,6 +341,9 @@ export async function saveCompletionReflectionDraft(
         ? reflection.completed_at
         : null,
   };
+  if (reflection.favorite_quotes !== undefined) {
+    cleanReflection.favorite_quotes = String(reflection.favorite_quotes).slice(0, 50000);
+  }
   await setDoc(
     ref,
     {
@@ -348,6 +362,7 @@ export async function submitCompletionReflection(
   bookId: string,
   reflection: CompletionReflection,
 ): Promise<void> {
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
   const nowMs = Date.now();
   const finalReflection: CompletionReflection = {
     ...reflection,
@@ -391,13 +406,16 @@ export async function setStatus(
   bookId: string,
   status: ReadingStatus,
 ): Promise<void> {
-  const ref = doc(db, COL, progressId(userId, bookId));
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
+  const docKey = progressId(userId, bookId);
+  const ref = doc(db, COL, docKey);
   const patch: Partial<ReadingProgressDoc> = {
     user_id: userId,
     book_id: bookId,
     status,
     last_read_at: serverTimestamp() as unknown as ReadingProgressDoc["last_read_at"],
   };
+  let hasStartedAt = knownProgressMeta.get(docKey)?.hasStartedAt ?? false;
   if (status === "finished") {
     patch.finished_at = serverTimestamp() as unknown as ReadingProgressDoc["finished_at"];
     patch.current_percent = 100;
@@ -407,8 +425,17 @@ export async function setStatus(
     if (!existing.exists() || !existing.data()?.started_at) {
       patch.started_at = serverTimestamp() as unknown as ReadingProgressDoc["started_at"];
     }
+    hasStartedAt = true;
   }
   await setDoc(ref, patch, { merge: true });
+  const prev = knownProgressMeta.get(docKey);
+  knownProgressMeta.set(docKey, {
+    exists: true,
+    maxPage: prev?.maxPage ?? 1,
+    status,
+    hasStartedAt,
+    hasCompletedReflection: prev?.hasCompletedReflection ?? false,
+  });
 }
 
 /** Remove a book completely from the user's personal shelf (deletes their reading_progress doc). */
@@ -416,7 +443,20 @@ export async function removeFromShelf(
   userId: string,
   bookId: string,
 ): Promise<void> {
-  await deleteDoc(doc(db, COL, progressId(userId, bookId)));
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
+  const docKey = progressId(userId, bookId);
+  const active = activePositions.get(docKey);
+  if (active?.timer) clearTimeout(active.timer);
+  activePositions.delete(docKey);
+  knownProgressMeta.delete(docKey);
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.removeItem(posKey(userId, bookId));
+      window.localStorage.removeItem(`ml.resume.${userId}.${bookId}`);
+      window.localStorage.removeItem(`ml.voiceCursor.${userId}.${bookId}`);
+    } catch {}
+  }
+  await deleteDoc(doc(db, COL, docKey));
 }
 
 export async function setRatingAndNotes(
@@ -425,9 +465,14 @@ export async function setRatingAndNotes(
   rating: number | null,
   notes: string | null,
 ): Promise<void> {
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
   const ref = doc(db, COL, progressId(userId, bookId));
-  const patch: Partial<ReadingProgressDoc> = {};
-  if (rating !== null) patch.rating = rating;
+  const patch: Record<string, unknown> = {
+    user_id: userId,
+    book_id: bookId,
+    updated_at: serverTimestamp(),
+  };
+  if (rating !== null) patch.rating = Math.max(0, Math.min(5, rating));
   if (notes !== null) patch.notes = notes;
   await setDoc(ref, patch, { merge: true });
 }
@@ -514,6 +559,9 @@ export interface UnifiedReadingPosition {
   preferredVoice?: string;
   source: "manual" | "voice" | "jump";
   updatedAt: number;
+  syncedAt?: number;
+  /** Timestamp when a `keepalive: true` POST was dispatched on exit/background. */
+  keepaliveDispatchedAt?: number;
   dirty: boolean;
 }
 
@@ -548,6 +596,16 @@ function ensureAuthTokenCache(): void {
         cachedAuthToken = tok;
       }).catch(() => {});
     }
+    // Proactively refresh the cached ID token every 45 min while visible so
+    // `keepalive: true` saves on mobile tab-close after >1h idle never hit 401!
+    window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (auth.currentUser) {
+        void auth.currentUser.getIdToken(true).then((tok) => {
+          cachedAuthToken = tok;
+        }).catch(() => {});
+      }
+    }, 45 * 60 * 1000);
   } catch {}
 }
 
@@ -599,6 +657,11 @@ export function readLocalPosition(
           preferredVoice: typeof p.preferredVoice === "string" ? p.preferredVoice : undefined,
           source: p.source === "voice" || p.source === "jump" ? p.source : "manual",
           updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : 0,
+          syncedAt: typeof p.syncedAt === "number" ? p.syncedAt : undefined,
+          keepaliveDispatchedAt:
+            typeof p.keepaliveDispatchedAt === "number"
+              ? p.keepaliveDispatchedAt
+              : undefined,
           dirty: Boolean(p.dirty),
         };
       }
@@ -710,16 +773,26 @@ async function sendViaKeepaliveApi(
     ...(pos.preferredVoice ? { preferred_voice: pos.preferredVoice } : {}),
     ...(minutesDelta > 0 ? { minutes_delta: Number(minutesDelta.toFixed(2)) } : {}),
   });
-  try {
-    const res = await fetch("/api/progress/save", {
+  const doPost = (tok: string) =>
+    fetch("/api/progress/save", {
       method: "POST",
       keepalive: useKeepalive,
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${tok}`,
       },
       body,
     });
+  try {
+    let res = await doPost(token);
+    // If cached JWT expired after >1h idle on a non-keepalive request, force-refresh once and retry.
+    if (res.status === 401 && !useKeepalive && auth.currentUser) {
+      const fresh = await auth.currentUser.getIdToken(true).catch(() => null);
+      if (fresh) {
+        cachedAuthToken = fresh;
+        res = await doPost(fresh);
+      }
+    }
     return res.ok;
   } catch {
     return false;
@@ -780,6 +853,8 @@ async function commitPositionEntry(entry: ActivePositionEntry): Promise<void> {
     entry.retryCount = 0;
     if (entry.pos.updatedAt === snapshotTs) {
       entry.pos.dirty = false;
+      entry.pos.syncedAt = Date.now();
+      delete entry.pos.keepaliveDispatchedAt;
       writeLocalPosition(entry.userId, entry.bookId, entry.pos);
       emitSyncStatus({
         bookId: entry.bookId,
@@ -922,16 +997,56 @@ export function flushReadingPositionKeepalive(
   const local = entry?.pos ?? readLocalPosition(userId, bookId);
   if (!local || !local.dirty) return;
 
-  const minDelta = entry?.pendingMinutesDelta ?? 0;
-  // Synchronous keepalive dispatch survives iOS Safari & Android Chrome tab close / app kill!
-  void sendViaKeepaliveApi(bookId, local, minDelta, true).then((ok) => {
-    if (ok && entry && entry.pos.updatedAt === local.updatedAt) {
-      entry.pos.dirty = false;
-      entry.pendingMinutesDelta = Math.max(0, entry.pendingMinutesDelta - minDelta);
-      writeLocalPosition(userId, bookId, entry.pos);
+  if (entry?.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+
+  // If we have a cached token, send ONE authoritative keepalive POST that claims
+  // pendingMinutesDelta atomically — preventing double-counting & concurrent races.
+  if (cachedAuthToken) {
+    const minDelta = entry && !entry.inFlight ? entry.pendingMinutesDelta : 0;
+    if (entry && minDelta > 0) {
+      entry.pendingMinutesDelta = 0;
     }
-  });
-  // Also kick normal Firestore write if page stays alive (e.g., quick tab switch)
+    const dispatchedAt = Date.now();
+    const snapshotTs = local.updatedAt;
+    // Stamp keepaliveDispatchedAt synchronously BEFORE the tab dies so if the keepalive
+    // succeeds on the server after JS teardown, reopening later after reading on another
+    // device won't treat this old local entry as an unsynced override!
+    local.keepaliveDispatchedAt = dispatchedAt;
+    if (entry) entry.pos.keepaliveDispatchedAt = dispatchedAt;
+    writeLocalPosition(userId, bookId, local);
+
+    void sendViaKeepaliveApi(bookId, local, minDelta, true).then((ok) => {
+      if (ok) {
+        if (entry && entry.pos.updatedAt === snapshotTs) {
+          entry.pos.dirty = false;
+          entry.pos.syncedAt = Date.now();
+          delete entry.pos.keepaliveDispatchedAt;
+          writeLocalPosition(userId, bookId, entry.pos);
+          emitSyncStatus({
+            bookId,
+            state: "saved",
+            page: entry.pos.page,
+            updatedAt: entry.pos.updatedAt,
+          });
+        }
+      } else if (entry) {
+        if (minDelta > 0) entry.pendingMinutesDelta += minDelta;
+        if (entry.pos.updatedAt === snapshotTs) {
+          delete entry.pos.keepaliveDispatchedAt;
+          writeLocalPosition(userId, bookId, entry.pos);
+        }
+        if (!entry.inFlight && entry.pos.dirty) {
+          void commitPositionEntry(entry);
+        }
+      }
+    });
+    return;
+  }
+
+  // No cached token yet -> fall back to standard Firestore/API commit path
   if (entry && !entry.inFlight) {
     void commitPositionEntry(entry);
   }
@@ -964,9 +1079,51 @@ export function resolveAuthoritativePosition(
       ? Math.round(cloudProgress.current_page)
       : null;
 
-  // 1. If local has an unsynced dirty save OR is strictly newer than Firestore (>1.5s), local wins!
-  if (local && (local.dirty || local.updatedAt > cloudMs + 1500 || cloudPage === null)) {
-    if (local.dirty && userId !== GUEST_USER_ID) {
+  // Only let a clean (!dirty) local entry override cloud during a short 10s write-echo grace window
+  // so clock skew between devices can NEVER block newer progress read on another device!
+  const cleanWithinEchoGrace = Boolean(
+    local &&
+      !local.dirty &&
+      Date.now() - (local.syncedAt ?? local.updatedAt) < 10_000 &&
+      local.updatedAt > cloudMs + 1500,
+  );
+
+  // If a keepalive POST was dispatched right before tab-kill and EITHER:
+  //   (a) another device recorded a strictly newer session (>5s after dispatch), OR
+  //   (b) cloud already reflects the exact same page within the dispatch window (keepalive landed!)
+  // do NOT let the stale `dirty: true` marker regress newer cross-device cloud progress —
+  // while still preserving an offline rapid-page-turn whose keepalive genuinely failed!
+  const keepaliveAlreadySuperseded = Boolean(
+    local &&
+      local.dirty &&
+      local.keepaliveDispatchedAt &&
+      cloudPage !== null &&
+      (cloudMs > local.keepaliveDispatchedAt + 5_000 ||
+        (cloudPage === local.page && cloudMs >= local.keepaliveDispatchedAt - 5_000)),
+  );
+
+  // Even for an offline dirty save without keepalive, if another device recorded progress
+  // >60s newer than this local save, cloud is clearly the fresher session.
+  const dirtySupersededByNewerDevice = Boolean(
+    local &&
+      local.dirty &&
+      !local.keepaliveDispatchedAt &&
+      cloudPage !== null &&
+      local.updatedAt > 0 &&
+      cloudMs > local.updatedAt + 60_000,
+  );
+
+  const localDirtyWins = Boolean(
+    local &&
+      local.dirty &&
+      !keepaliveAlreadySuperseded &&
+      !dirtySupersededByNewerDevice,
+  );
+
+  // 1. If local has an unsynced dirty save that wasn't superseded, cloud has no page yet,
+  //    or we're in our own write-echo window -> local wins!
+  if (local && (localDirtyWins || cloudPage === null || cleanWithinEchoGrace)) {
+    if (localDirtyWins && userId !== GUEST_USER_ID) {
       // Replay unsynced offline/killed-tab progress to Firestore immediately!
       const key = progressId(userId, bookId);
       const entry: ActivePositionEntry = activePositions.get(key) ?? {
@@ -1047,6 +1204,7 @@ export function resolveAuthoritativePosition(
 export async function listUserProgress(
   userId: string,
 ): Promise<ReadingProgressDoc[]> {
+  if (!userId || userId === GUEST_USER_ID) return [];
   const snap = await getDocs(
     query(collection(db, COL), where("user_id", "==", userId)),
   );
@@ -1070,6 +1228,10 @@ export function watchUserProgress(
   userId: string,
   cb: (docs: ReadingProgressDoc[]) => void,
 ): Unsubscribe {
+  if (!userId || userId === GUEST_USER_ID) {
+    cb([]);
+    return () => {};
+  }
   let entry = sharedUserProgress.get(userId);
   if (!entry) {
     const listeners = new Set<(docs: ReadingProgressDoc[]) => void>();
@@ -1082,6 +1244,9 @@ export function watchUserProgress(
           cur.latest = list;
           cur.listeners.forEach((fn) => fn(list));
         }
+      },
+      (err) => {
+        console.warn("[progress] watchUserProgress error:", err);
       },
     );
     entry = { unsub, listeners, latest: null, lingerTimer: null };
@@ -1117,6 +1282,7 @@ export async function saveNotes(
   bookId: string,
   notes: string,
 ): Promise<void> {
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
   await setDoc(
     doc(db, COL, `${userId}_${bookId}`),
     {
@@ -1149,13 +1315,14 @@ export async function addHighlight(
 ): Promise<Highlight> {
   const newH: Highlight = {
     id: highlightId(),
-    page: h.page,
-    cfi: h.cfi,
     text: h.text,
-    note: h.note,
     color: h.color ?? "yellow",
     created_at: Timestamp.now(),
+    ...(h.page !== undefined ? { page: h.page } : {}),
+    ...(h.cfi !== undefined ? { cfi: h.cfi } : {}),
+    ...(h.note !== undefined ? { note: h.note } : {}),
   };
+  if (userId === GUEST_USER_ID) return newH;
   await setDoc(
     doc(db, COL, `${userId}_${bookId}`),
     {
@@ -1174,6 +1341,7 @@ export async function removeHighlight(
   bookId: string,
   highlight: Highlight,
 ): Promise<void> {
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
   await setDoc(
     doc(db, COL, `${userId}_${bookId}`),
     {

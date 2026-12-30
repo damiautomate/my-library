@@ -48,7 +48,7 @@ function stripUndefinedDeep<T>(val: T): T {
   if (Array.isArray(val)) {
     return val.map((v) => stripUndefinedDeep(v)) as unknown as T;
   }
-  if (val && typeof val === "object") {
+  if (val && typeof val === "object" && Object.getPrototypeOf(val) === Object.prototype) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
       if (v !== undefined) {

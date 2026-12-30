@@ -159,7 +159,13 @@ export default function LoginPage() {
         </div>
 
         <div className="ml-card p-6">
-          <div className="flex flex-col gap-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleEmailSubmit();
+            }}
+            className="flex flex-col gap-4"
+          >
             {invitedBanner && (
               <div className="flex items-center gap-2 rounded-xl border border-forest-600/25 bg-forest-50 px-3.5 py-2.5 text-xs font-medium text-forest-700">
                 <Sparkles size={14} className="shrink-0" />
@@ -204,7 +210,7 @@ export default function LoginPage() {
               </div>
             )}
 
-            <Button onClick={handleEmailSubmit} disabled={busy}>
+            <Button type="submit" disabled={busy}>
               {busy
                 ? "Working…"
                 : mode === "signup"
@@ -220,11 +226,11 @@ export default function LoginPage() {
               <div className="h-px flex-1 bg-ink-500/20" />
             </div>
 
-            <Button variant="outline" onClick={handleGoogle} disabled={busy}>
+            <Button type="button" variant="outline" onClick={handleGoogle} disabled={busy}>
               <Mail size={14} />
               Continue with Google
             </Button>
-          </div>
+          </form>
         </div>
 
         <div className="flex items-center justify-between text-xs text-ink-600">

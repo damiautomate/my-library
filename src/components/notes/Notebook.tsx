@@ -207,8 +207,8 @@ export function Notebook({ book, userId }: { book: Book; userId: string }) {
         )}
       </header>
 
-      {/* Listen-while-you-annotate (books with narration) */}
-      {(book.voice_segments?.length ?? 0) > 0 && (
+      {/* Listen-while-you-annotate (books with narration or Studio Neural Voice) */}
+      {((book.voice_segments?.length ?? 0) > 0 || Boolean(book.pdf_url)) && (
         <div className="mt-5">
           <NotebookAudio onNoteThisMoment={openSeeded} />
         </div>

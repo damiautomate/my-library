@@ -270,6 +270,10 @@ export function StudioNeuralPlayer({
   const continuousChapterRef = useRef(continuousChapter);
   const sleepEndChapterRef = useRef(sleepEndChapter);
   const activePlayStartMsRef = useRef<number | null>(null);
+  const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sampleBlobUrlRef = useRef<string | null>(null);
+  const modelBlobUrlRef = useRef<string | null>(null);
+  const handleRef = useRef<StudioNeuralHandle | null>(null);
 
   curPageRef.current = curPage;
   curSentIdxRef.current = curSentIdx;
@@ -332,7 +336,10 @@ export function StudioNeuralPlayer({
       try {
         setErrorMessage(null);
         let srcUrl = await getOfflineBookBlobUrl(book.id, "pdf");
-        if (!srcUrl) {
+        if (srcUrl) {
+          if (modelBlobUrlRef.current) URL.revokeObjectURL(modelBlobUrlRef.current);
+          modelBlobUrlRef.current = srcUrl;
+        } else {
           srcUrl = await proxyFileUrl(book.id, "pdf");
         }
         const loadingTask = pdfjs.getDocument({
@@ -560,6 +567,7 @@ export function StudioNeuralPlayer({
 
   const stopPlayback = useCallback(
     (preserveExactPosition = true) => {
+      const wasPlaying = playingRef.current;
       jobGenRef.current += 1;
       playingRef.current = false;
       setPlaying(false);
@@ -599,6 +607,7 @@ export function StudioNeuralPlayer({
         curWordIdxRef.current = null;
         pausedTimeSecRef.current = 0;
         loadedClipKeyRef.current = null;
+        activeChunkRef.current = null;
       }
 
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
@@ -607,7 +616,10 @@ export function StudioNeuralPlayer({
         } catch {}
       }
 
-      // Immediately flush exact page + sentence + word + timestamp so pausing or exiting ALWAYS resumes at the exact word!
+      // ONLY persist voice cursor if voice was actively playing — calling stop() while
+      // idle/already paused (e.g. launching an AI Podcast) must NEVER clobber manual page progress!
+      if (!wasPlaying) return;
+
       const m = modelRef.current;
       const pct = m
         ? Math.min(95, Math.round(((curPageRef.current - 1) / Math.max(1, m.numPages - 1)) * 100))
@@ -1677,11 +1689,14 @@ export function StudioNeuralPlayer({
       const ambOn = getStudioAmbienceEngine().getPlaying();
       navigator.mediaSession.playbackState = playing || ambOn ? "playing" : "paused";
       navigator.mediaSession.setActionHandler("play", () => {
-        void playCursor(curPageRef.current, curSentIdxRef.current);
+        if (!playingRef.current) {
+          void handleRef.current?.togglePlay();
+        }
       });
       navigator.mediaSession.setActionHandler("pause", () => {
         if (playingRef.current) {
-          stopPlayback();
+          setHasPausedSession(true);
+          stopPlayback(true);
         } else if (getStudioAmbienceEngine().getPlaying()) {
           getStudioAmbienceEngine().stop(300);
         }
@@ -1756,6 +1771,91 @@ export function StudioNeuralPlayer({
             activePlayStartMsRef.current = Date.now();
           }
           el.muted = false;
+          const resumeGen = jobGenRef.current;
+          // Rebuild advanceAfterFinish bound to current `resumeGen` & matching `"deep"` prefetch tier!
+          // (Without this, `stopPlayback` incremented `jobGenRef` so the old closure would see
+          // `myGen !== jobGenRef.current` and silently freeze at the end of the resumed chunk!)
+          const resumeAdvance = async () => {
+            if (resumeGen !== jobGenRef.current || !playingRef.current) return;
+            const nxt = activeChunk.nextCursor;
+            if (!nxt) {
+              stopPlayback(false);
+              return;
+            }
+            const mNow = modelRef.current;
+            const chEndNow = mNow
+              ? getChapterEndPage(activeChunk.startPage, mNow.numPages)
+              : Infinity;
+            if (nxt.page >= chEndNow) {
+              if (sleepEndChapterRef.current) {
+                setSleepEndChapter(false);
+                stopPlayback(false);
+                return;
+              }
+              if (!continuousChapterRef.current) {
+                stopPlayback(false);
+                return;
+              }
+            }
+            pausedTimeSecRef.current = 0;
+            loadedClipKeyRef.current = null;
+            await playCursor(nxt.page, nxt.sent, {
+              isSequentialAdvance: true,
+              chunkTier: "deep",
+            });
+          };
+          advanceAfterFinishRef.current = resumeAdvance;
+
+          // Re-attach native timeupdate + stalled handlers (cleared by stopPlayback) so
+          // background cursor tracking, page progress saves, and stall recovery survive Pause -> Resume!
+          el.ontimeupdate = () => {
+            if (resumeGen !== jobGenRef.current || !playingRef.current) return;
+            const tNow = el.currentTime || 0;
+            if (Math.abs(tNow - lastAudioTimeRef.current.t) > 0.01) {
+              lastAudioTimeRef.current = { t: tNow, at: Date.now() };
+            }
+            if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+              const st = activeStartsRef.current;
+              const mp = chunkWordMapRef.current;
+              if (st.length > 0 && mp.length > 0) {
+                let ci = 0;
+                for (let i = 0; i < st.length; i++) {
+                  if (tNow + 0.095 >= st[i]) ci = i;
+                  else break;
+                }
+                const tgt = mp[Math.min(mp.length - 1, ci)];
+                if (tgt) {
+                  if (tgt.page !== curPageRef.current) {
+                    curPageRef.current = tgt.page;
+                    setCurPage(tgt.page);
+                    const ps = chunkPagesRef.current.get(tgt.page);
+                    if (ps) setPageSentences(ps);
+                    const mBg = modelRef.current;
+                    const pctBg = mBg
+                      ? Math.min(
+                          95,
+                          Math.round(((tgt.page - 1) / Math.max(1, mBg.numPages - 1)) * 100),
+                        )
+                      : undefined;
+                    recordReadingPosition(userId, book.id, {
+                      page: tgt.page,
+                      percent: pctBg,
+                      sentence: tgt.sent,
+                      word: tgt.wordIdx,
+                      voiceSeconds: Number(tNow.toFixed(2)),
+                      source: "voice",
+                      immediate: true,
+                    });
+                  }
+                  if (tgt.sent !== curSentIdxRef.current) {
+                    curSentIdxRef.current = tgt.sent;
+                    setCurSentIdx(tgt.sent);
+                  }
+                  curWordIdxRef.current = tgt.wordIdx;
+                }
+              }
+            }
+          };
           el.onended = () => {
             pausedTimeSecRef.current = 0;
             loadedClipKeyRef.current = null;
@@ -1765,6 +1865,12 @@ export function StudioNeuralPlayer({
             setErrorMessage("Audio playback interrupted. Tap Retry.");
             stopPlayback(true);
           };
+          el.onstalled = () => {
+            if (resumeGen === jobGenRef.current && playingRef.current && el.paused) {
+              void el.play().catch(() => {});
+            }
+          };
+          lastAudioTimeRef.current = { t: el.currentTime || 0, at: Date.now() };
           try {
             await el.play();
             const m = modelRef.current;
@@ -2248,8 +2354,24 @@ export function StudioNeuralPlayer({
       },
       async sampleVoice(overrideVoiceId?: string) {
         unlockAudio();
+        // Stop any previous voice sample & revoke its blob URL cleanly so samples never overlap or leak memory
+        if (sampleAudioRef.current) {
+          try {
+            sampleAudioRef.current.onended = null;
+            sampleAudioRef.current.onerror = null;
+            sampleAudioRef.current.pause();
+          } catch {}
+          sampleAudioRef.current = null;
+        }
+        if (sampleBlobUrlRef.current) {
+          try {
+            URL.revokeObjectURL(sampleBlobUrlRef.current);
+          } catch {}
+          sampleBlobUrlRef.current = null;
+        }
         setSamplingVoice(true);
         setErrorMessage(null);
+        let sampleUrl: string | null = null;
         try {
           const idTok = await idTokenGetter();
           const info = normalizeStudioVoice(overrideVoiceId || voiceIdRef.current);
@@ -2260,11 +2382,27 @@ export function StudioNeuralPlayer({
             idToken: idTok,
             bookId: book.id,
           });
-          const sampleUrl = URL.createObjectURL(clip.audioBlob);
+          sampleUrl = URL.createObjectURL(clip.audioBlob);
+          sampleBlobUrlRef.current = sampleUrl;
           const sampleAudio = new Audio(sampleUrl);
-          sampleAudio.onended = () => URL.revokeObjectURL(sampleUrl);
+          sampleAudioRef.current = sampleAudio;
+          const cleanupSample = () => {
+            if (sampleBlobUrlRef.current === sampleUrl && sampleUrl) {
+              URL.revokeObjectURL(sampleUrl);
+              sampleBlobUrlRef.current = null;
+            }
+            if (sampleAudioRef.current === sampleAudio) {
+              sampleAudioRef.current = null;
+            }
+          };
+          sampleAudio.onended = cleanupSample;
+          sampleAudio.onerror = cleanupSample;
           await sampleAudio.play();
         } catch (err) {
+          if (sampleUrl && sampleBlobUrlRef.current === sampleUrl) {
+            URL.revokeObjectURL(sampleUrl);
+            sampleBlobUrlRef.current = null;
+          }
           setErrorMessage(
             err instanceof Error ? err.message : "Could not preview voice",
           );
@@ -2292,30 +2430,68 @@ export function StudioNeuralPlayer({
         const m = await ensureModel();
         if (!m) return;
         setPrecaching(true);
-        setPrecacheMsg("Caching neural audio for offline listening…");
+        setPrecacheMsg("Caching neural audio chunks for offline listening…");
         try {
-          const idTok = await idTokenGetter();
+          let idTok = await idTokenGetter(false);
           const startPg = curPageRef.current;
           const endPg = Math.min(m.numPages, startPg + 7);
-          let cachedCount = 0;
-          for (let p = startPg; p <= endPg; p++) {
-            const sents = await m.getPageSentences(p);
-            for (const s of sents) {
+          const soloVoice = voiceIdRef.current;
+          const activeDuo = duoConfigRef.current;
+          const activeSpeed = speedRef.current;
+          let cursor: { page: number; sent: number } | null = {
+            page: startPg,
+            sent: curSentIdxRef.current,
+          };
+          let cachedChunks = 0;
+          let cachedSents = 0;
+          let lastPage = startPg;
+
+          // Pack chunks in the EXACT cold -> warm -> deep cadence that playCursor uses
+          // so offline playback hits 100% of cached entries!
+          while (cursor && cursor.page <= endPg && cachedChunks < 60) {
+            const tier: "cold" | "warm" | "deep" =
+              cachedChunks === 0 ? "cold" : cachedChunks === 1 ? "warm" : "deep";
+            const packed = await packWebChunk(
+              m,
+              cursor.page,
+              cursor.sent,
+              soloVoice,
+              activeDuo,
+              tier,
+            );
+            if (!packed) break;
+            try {
               await fetchOrCacheStudioTts({
-                text: s.text,
-                voice: voiceIdRef.current,
-                speed: speedRef.current,
+                text: packed.text,
+                voice: packed.voice,
+                speed: activeSpeed,
                 idToken: idTok,
                 bookId: book.id,
               });
-              cachedCount += 1;
-              setPrecacheMsg(
-                `Cached ${cachedCount} sentences (pp. ${startPg}–${p})…`,
-              );
+            } catch (err) {
+              if ((err as { status?: number })?.status === 401) {
+                idTok = await idTokenGetter(true);
+                await fetchOrCacheStudioTts({
+                  text: packed.text,
+                  voice: packed.voice,
+                  speed: activeSpeed,
+                  idToken: idTok,
+                  bookId: book.id,
+                });
+              } else {
+                throw err;
+              }
             }
+            cachedChunks += 1;
+            cachedSents += packed.sentenceCount;
+            lastPage = packed.startPage;
+            setPrecacheMsg(
+              `Cached ${cachedChunks} chunks / ${cachedSents} sentences (pp. ${startPg}–${lastPage})…`,
+            );
+            cursor = packed.nextCursor;
           }
           setPrecacheMsg(
-            `Ready offline: ${cachedCount} sentences cached (pp. ${startPg}–${endPg}).`,
+            `Ready offline: ${cachedChunks} chunks (${cachedSents} sentences, pp. ${startPg}–${lastPage}).`,
           );
         } catch (err) {
           setPrecacheMsg(
@@ -2339,6 +2515,8 @@ export function StudioNeuralPlayer({
       playCursor,
       ensureModel,
       resolveAdjacentCursor,
+      getChapterEndPage,
+      packWebChunk,
       saver,
       idTokenGetter,
       book.id,
@@ -2351,8 +2529,12 @@ export function StudioNeuralPlayer({
 
   // Register controls via callback prop (immune to next/dynamic ref stripping!)
   useEffect(() => {
+    handleRef.current = handle;
     onControlsReady(handle);
-    return () => onControlsReady(null);
+    return () => {
+      handleRef.current = null;
+      onControlsReady(null);
+    };
   }, [handle, onControlsReady]);
 
   // Flush exact voice cursor on pagehide, tab switch, and unmount — ONLY when voice is ACTIVELY playing!
@@ -2402,6 +2584,20 @@ export function StudioNeuralPlayer({
       }
       if (standbyReadyRef.current) {
         URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+      }
+      if (sampleAudioRef.current) {
+        try {
+          sampleAudioRef.current.pause();
+        } catch {}
+        sampleAudioRef.current = null;
+      }
+      if (sampleBlobUrlRef.current) {
+        URL.revokeObjectURL(sampleBlobUrlRef.current);
+        sampleBlobUrlRef.current = null;
+      }
+      if (modelBlobUrlRef.current) {
+        URL.revokeObjectURL(modelBlobUrlRef.current);
+        modelBlobUrlRef.current = null;
       }
     };
   }, [saver, userId, book.id]);

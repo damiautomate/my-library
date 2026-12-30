@@ -324,7 +324,7 @@ export function ImmersiveListeningModal({
       try {
         await createNote(userId, book.id, {
           type: "highlight",
-          color: "gold",
+          color: "#E8C766",
           quote: text.trim(),
           body: "",
           anchor: {

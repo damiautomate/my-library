@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/admin";
-import { verifyRequestUser, verifyShareGrant } from "@/lib/server-auth";
+import { isSafeDocId, verifyRequestUser, verifyShareGrant } from "@/lib/server-auth";
 import {
   isChunkedManifestUrl,
   streamChunkedBookResponse,
@@ -25,13 +25,13 @@ const URL_FIELDS: Record<Kind, string> = {
   audio: "audio_summary_url",
 };
 
-// In-memory book file metadata cache (30 min TTL) so PDF.js byte-range requests
-// hit Firestore ZERO times after the initial request!
+// In-memory book file metadata cache (3 min TTL) so PDF.js byte-range requests
+// avoid repeated Firestore hits while newly shared/re-uploaded books propagate quickly!
 const BOOK_FILE_CACHE = new Map<
   string,
   { at: number; data: Record<string, unknown> }
 >();
-const BOOK_FILE_TTL_MS = 30 * 60 * 1000;
+const BOOK_FILE_TTL_MS = 3 * 60 * 1000;
 
 function isFirestoreQuotaErr(err: unknown): boolean {
   const e = err as { code?: number | string; message?: string; details?: string } | null;
@@ -41,21 +41,25 @@ function isFirestoreQuotaErr(err: unknown): boolean {
 
 async function getBookMetaCached(
   bookId: string,
-): Promise<Record<string, unknown> | null> {
+  forceRefresh = false,
+): Promise<{ data: Record<string, unknown>; fromCache: boolean } | null> {
   const hit = BOOK_FILE_CACHE.get(bookId);
-  if (hit && Date.now() - hit.at < BOOK_FILE_TTL_MS) {
-    return hit.data;
+  if (!forceRefresh && hit && Date.now() - hit.at < BOOK_FILE_TTL_MS) {
+    return { data: hit.data, fromCache: true };
   }
   try {
     const snap = await adminDb.collection("books").doc(bookId).get();
-    if (!snap.exists) return null;
+    if (!snap.exists) {
+      BOOK_FILE_CACHE.delete(bookId);
+      return null;
+    }
     const data = (snap.data() ?? {}) as Record<string, unknown>;
     BOOK_FILE_CACHE.set(bookId, { at: Date.now(), data });
-    return data;
+    return { data, fromCache: false };
   } catch (err) {
     if (hit && isFirestoreQuotaErr(err)) {
       // Serve slightly stale cached URL during transient Firestore Spark quota exhaustion
-      return hit.data;
+      return { data: hit.data, fromCache: true };
     }
     throw err;
   }
@@ -65,6 +69,9 @@ export async function GET(
   req: NextRequest,
   { params }: { params: { bookId: string; kind: string } },
 ) {
+  if (!isSafeDocId(params.bookId)) {
+    return NextResponse.json({ error: "Invalid bookId" }, { status: 400 });
+  }
   const shareToken = req.nextUrl.searchParams.get("share");
   const viaShare = await verifyShareGrant(params.bookId, shareToken);
 
@@ -84,9 +91,10 @@ export async function GET(
     return NextResponse.json({ error: "Invalid kind" }, { status: 400 });
   }
 
-  let book: Record<string, unknown> | null = null;
+  const forceRefresh = Boolean(req.nextUrl.searchParams.get("r"));
+  let metaRes: { data: Record<string, unknown>; fromCache: boolean } | null = null;
   try {
-    book = await getBookMetaCached(params.bookId);
+    metaRes = await getBookMetaCached(params.bookId, forceRefresh);
   } catch (err) {
     if (isFirestoreQuotaErr(err)) {
       return NextResponse.json(
@@ -101,19 +109,37 @@ export async function GET(
     return NextResponse.json({ error: `Book lookup failed: ${msg}` }, { status: 503 });
   }
 
-  if (!book) {
+  if (!metaRes) {
     return NextResponse.json({ error: "Book not found" }, { status: 404 });
   }
 
-  const isOwner = Boolean(callerUid && book.owner_uid === callerUid);
-  const isSharedRecipient = Boolean(
-    callerUid &&
-      Array.isArray(book.shared_with) &&
-      (book.shared_with as unknown[]).includes(callerUid),
-  );
-  const canReadViaLibrary = book.status === "published" && canSeeLibrary;
+  const canAccessBook = (b: Record<string, unknown>): boolean => {
+    const isOwner = Boolean(callerUid && b.owner_uid === callerUid);
+    const isSharedRecipient = Boolean(
+      callerUid &&
+        Array.isArray(b.shared_with) &&
+        (b.shared_with as unknown[]).includes(callerUid),
+    );
+    const canReadViaLibrary = b.status === "published" && canSeeLibrary;
+    return viaShare || isAdmin || isOwner || isSharedRecipient || canReadViaLibrary;
+  };
 
-  if (!viaShare && !isAdmin && !isOwner && !isSharedRecipient && !canReadViaLibrary) {
+  let book = metaRes.data;
+  // If a cached entry rejects access or is missing the requested file URL, re-check Firestore once
+  // so newly shared or freshly uploaded files work immediately without waiting for cache expiry.
+  if (metaRes.fromCache && (!canAccessBook(book) || !book[URL_FIELDS[kind]])) {
+    try {
+      const fresh = await getBookMetaCached(params.bookId, true);
+      if (!fresh) {
+        return NextResponse.json({ error: "Book not found" }, { status: 404 });
+      }
+      book = fresh.data;
+    } catch {
+      // Keep cached record if Firestore is transiently unreachable
+    }
+  }
+
+  if (!canAccessBook(book)) {
     return NextResponse.json({ error: "Not available" }, { status: 403 });
   }
 
@@ -153,10 +179,19 @@ export async function GET(
   const upstreamHeaders: Record<string, string> = {};
   if (range) upstreamHeaders.Range = range;
 
-  const upstream = await fetch(fileUrl, {
-    headers: upstreamHeaders,
-    cache: "no-store",
-  });
+  let upstream: Response;
+  try {
+    upstream = await fetch(fileUrl, {
+      headers: upstreamHeaders,
+      cache: "no-store",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return NextResponse.json(
+      { error: `Upstream file fetch failed: ${msg}` },
+      { status: 502 },
+    );
+  }
 
   if (!upstream.ok && upstream.status !== 206) {
     return NextResponse.json(

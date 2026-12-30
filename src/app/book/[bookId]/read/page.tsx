@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter, useSearchParams, notFound } from "next/navigation";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -68,6 +68,11 @@ const AudioPlayer = dynamic(
   { ssr: false, loading: () => <ReaderSkeleton kind="audio summary" /> },
 );
 
+const VoiceReader = dynamic(
+  () => import("@/components/readers/VoiceReader").then((m) => m.VoiceReader),
+  { ssr: false, loading: () => <ReaderSkeleton kind="voice narration" /> },
+);
+
 function ReaderSkeleton({ kind }: { kind: string }) {
   return (
     <div className="flex h-[65vh] flex-col items-center justify-center gap-3 text-ink-500">
@@ -77,12 +82,14 @@ function ReaderSkeleton({ kind }: { kind: string }) {
   );
 }
 
-type Mode = "pdf" | "epub" | "audio";
+type Mode = "pdf" | "epub" | "audio" | "voice";
 
 export default function ReadPage() {
   return (
     <AuthGuard>
-      <ReadContent />
+      <Suspense fallback={<ReaderSkeleton kind="Studio" />}>
+        <ReadContent />
+      </Suspense>
     </AuthGuard>
   );
 }
@@ -129,6 +136,8 @@ function ReadContent() {
 
   const audio = useBookAudio();
   const [proxyUrls, setProxyUrls] = useState<Partial<Record<Mode, string>>>({});
+  const ownedBlobUrlsRef = useRef<string[]>([]);
+  const splitOwnedBlobUrlRef = useRef<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [fileReloadNonce, setFileReloadNonce] = useState(0);
   const [zenMode, setZenMode] = useState(false);
@@ -165,6 +174,15 @@ function ReadContent() {
     setPaperTint(getAppPaperTint());
   }, []);
 
+  // Honor ?voice=1 deep-links by expanding the Studio Voice Dock on entry
+  const requestedVoice = search.get("voice") === "1";
+  const setAudioDockMinimized = audio.setDockMinimized;
+  useEffect(() => {
+    if (requestedVoice) {
+      setAudioDockMinimized(false);
+    }
+  }, [requestedVoice, setAudioDockMinimized]);
+
   // Study Block Timer countdown
   useEffect(() => {
     if (!timerRunning) return;
@@ -181,11 +199,19 @@ function ReadContent() {
     return () => window.clearInterval(id);
   }, [timerRunning]);
 
-  // Offline-first file resolution (supports forced token refresh retry on transient network failure!)
+  // Offline-first file resolution (depends on stable URL fields, never recreates blob URLs on metadata refresh!)
+  const bookDocId = book?.id ?? null;
+  const bookPdfUrl = book?.pdf_url ?? null;
+  const bookEpubUrl = book?.epub_url ?? null;
+  const bookAudioUrl = book?.audio_summary_url ?? null;
+  const uid = firebaseUser?.uid ?? null;
+
   useEffect(() => {
-    if (!book || !firebaseUser) return;
+    if (!bookDocId || !uid || !firebaseUser) return;
     let cancelled = false;
     setFileError(null);
+    const createdBlobs: string[] = [];
+
     (async () => {
       if (fileReloadNonce > 0) {
         try {
@@ -194,21 +220,36 @@ function ReadContent() {
       }
       const next: Partial<Record<Mode, string>> = {};
       const bust = fileReloadNonce > 0 ? `&r=${fileReloadNonce}` : "";
-      if (book.pdf_url) {
-        const offlinePdf = await getOfflineBookBlobUrl(book.id, "pdf");
+      if (bookPdfUrl) {
+        const offlinePdf = await getOfflineBookBlobUrl(bookDocId, "pdf");
+        if (offlinePdf) createdBlobs.push(offlinePdf);
         next.pdf =
-          offlinePdf ?? ((await proxyFileUrl(book.id, "pdf")) + bust);
+          offlinePdf ?? ((await proxyFileUrl(bookDocId, "pdf")) + bust);
       }
-      if (book.epub_url) {
-        const offlineEpub = await getOfflineBookBlobUrl(book.id, "epub");
+      if (bookEpubUrl) {
+        const offlineEpub = await getOfflineBookBlobUrl(bookDocId, "epub");
+        if (offlineEpub) createdBlobs.push(offlineEpub);
         next.epub =
-          offlineEpub ?? ((await proxyFileUrl(book.id, "epub")) + bust);
+          offlineEpub ?? ((await proxyFileUrl(bookDocId, "epub")) + bust);
       }
-      if (book.audio_summary_url) {
-        next.audio = (await proxyFileUrl(book.id, "audio")) + bust;
+      if (bookAudioUrl) {
+        next.audio = (await proxyFileUrl(bookDocId, "audio")) + bust;
       }
-      if (!cancelled) setProxyUrls(next);
+      if (cancelled) {
+        for (const u of createdBlobs) URL.revokeObjectURL(u);
+        return;
+      }
+      // Revoke prior blob URLs only once replacement URLs are ready
+      const prevBlobs = ownedBlobUrlsRef.current;
+      ownedBlobUrlsRef.current = createdBlobs;
+      setProxyUrls(next);
+      if (prevBlobs.length > 0) {
+        setTimeout(() => {
+          for (const u of prevBlobs) URL.revokeObjectURL(u);
+        }, 1500);
+      }
     })().catch((err) => {
+      for (const u of createdBlobs) URL.revokeObjectURL(u);
       if (!cancelled) {
         setFileError(
           err instanceof Error ? err.message : "Could not open book file.",
@@ -218,7 +259,19 @@ function ReadContent() {
     return () => {
       cancelled = true;
     };
-  }, [book, firebaseUser, fileReloadNonce]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookDocId, bookPdfUrl, bookEpubUrl, bookAudioUrl, uid, fileReloadNonce]);
+
+  useEffect(() => {
+    return () => {
+      for (const u of ownedBlobUrlsRef.current) URL.revokeObjectURL(u);
+      ownedBlobUrlsRef.current = [];
+      if (splitOwnedBlobUrlRef.current) {
+        URL.revokeObjectURL(splitOwnedBlobUrlRef.current);
+        splitOwnedBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const handleRetryFileLoad = useCallback(() => {
     setFileReloadNonce((n) => n + 1);
@@ -235,22 +288,35 @@ function ReadContent() {
   }, [splitOpen, allBooks.length]);
 
   useEffect(() => {
-    if (!splitOpen || !book) return;
-    const targetId = splitBookId || book.id;
+    if (!splitOpen || !bookDocId) return;
+    const targetId = splitBookId || bookDocId;
     let cancelled = false;
+    let newBlob: string | null = null;
     (async () => {
-      if (targetId === book.id && proxyUrls.pdf) {
+      if (targetId === bookDocId && proxyUrls.pdf) {
         setSplitUrl(proxyUrls.pdf);
         return;
       }
       const offline = await getOfflineBookBlobUrl(targetId, "pdf");
+      if (offline) newBlob = offline;
       const url = offline ?? (await proxyFileUrl(targetId, "pdf"));
-      if (!cancelled) setSplitUrl(url);
-    })().catch(() => {});
+      if (cancelled) {
+        if (newBlob) URL.revokeObjectURL(newBlob);
+        return;
+      }
+      const prev = splitOwnedBlobUrlRef.current;
+      splitOwnedBlobUrlRef.current = newBlob;
+      setSplitUrl(url);
+      if (prev && prev !== newBlob) {
+        setTimeout(() => URL.revokeObjectURL(prev), 1500);
+      }
+    })().catch(() => {
+      if (newBlob) URL.revokeObjectURL(newBlob);
+    });
     return () => {
       cancelled = true;
     };
-  }, [splitOpen, splitBookId, book, proxyUrls.pdf]);
+  }, [splitOpen, splitBookId, bookDocId, proxyUrls.pdf]);
 
   // Toggle True Full-Screen Pure Book Mode (hides all chrome + enters native Fullscreen without stopping sound)
   const setFullBookMode = useCallback(
@@ -317,10 +383,19 @@ function ReadContent() {
 
   useEffect(() => {
     if (!bookId) return;
-    getBook(bookId).then((b) => {
-      setBook(b);
-      if (b) setSplitBookId(b.id);
-    });
+    let cancelled = false;
+    getBook(bookId)
+      .then((b) => {
+        if (cancelled) return;
+        setBook(b);
+        if (b) setSplitBookId(b.id);
+      })
+      .catch(() => {
+        if (!cancelled) setBook(null);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [bookId]);
 
   useEffect(() => {
@@ -395,6 +470,13 @@ function ReadContent() {
   if (book.pdf_url) available.push("pdf");
   if (book.epub_url) available.push("epub");
   if (book.audio_summary_url) available.push("audio");
+  if (
+    available.length === 0 &&
+    book.voice_segments &&
+    book.voice_segments.length > 0
+  ) {
+    available.push("voice");
+  }
 
   if (available.length === 0) {
     return (
@@ -412,8 +494,15 @@ function ReadContent() {
     );
   }
 
-  // Legacy ?mode=voice links cleanly open PDF (where Studio Voice Dock lives) or EPUB
-  const normalizedRequested = rawMode === "voice" ? "pdf" : (rawMode as Mode | null);
+  // Legacy ?mode=voice links cleanly open PDF (where Studio Voice Dock lives), EPUB, or standalone VoiceReader
+  const normalizedRequested: Mode | null =
+    rawMode === "voice"
+      ? available.includes("pdf")
+        ? "pdf"
+        : available.includes("voice")
+          ? "voice"
+          : null
+      : (rawMode as Mode | null);
   const mode: Mode =
     normalizedRequested && available.includes(normalizedRequested)
       ? normalizedRequested
@@ -693,8 +782,8 @@ function ReadContent() {
       </header>
       )}
 
-      {/* Mobile Format Switcher (only if multiple formats exist) */}
-      {available.length > 1 && (
+      {/* Mobile Format Switcher (only if multiple formats exist & not in Zen Mode) */}
+      {!zenMode && available.length > 1 && (
         <div className="flex items-center justify-center gap-1.5 border-b ml-hairline bg-surface px-3 py-1.5 md:hidden">
           {available.map((m) => (
             <button
@@ -817,9 +906,30 @@ function ReadContent() {
             </div>
           )}
 
-          {!fileError && (!proxyUrls[mode] || !progressLoaded) && (
-            <ReaderSkeleton kind={mode.toUpperCase()} />
+          {mode === "voice" && book.voice_segments && book.voice_segments.length > 0 && progressLoaded && (
+            <div className="mx-auto max-w-3xl px-4 py-8">
+              <VoiceReader
+                segments={book.voice_segments}
+                userId={firebaseUser.uid}
+                bookId={book.id}
+                initialPage={livePage ?? 1}
+                totalPages={book.page_count}
+                initialSegmentIndex={progress?.current_voice_segment_index}
+                initialSeconds={progress?.current_voice_seconds}
+                onPercentChange={setLivePct}
+                onPageChange={setLivePage}
+                chapterMap={book.epub_chapter_map}
+                bookTitle={book.title}
+                bookAuthors={book.authors}
+                coverUrl={book.cover_url}
+              />
+            </div>
           )}
+
+          {!fileError &&
+            ((mode !== "voice" && !proxyUrls[mode]) || !progressLoaded) && (
+              <ReaderSkeleton kind={mode.toUpperCase()} />
+            )}
         </div>
 
         {/* Optional Split-View Secondary Pane (Desktop) */}

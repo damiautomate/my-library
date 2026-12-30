@@ -13,5 +13,11 @@ export default function BookLayout({
   children: React.ReactNode;
   params: { bookId: string };
 }) {
-  return <BookAudioProvider bookId={params.bookId}>{children}</BookAudioProvider>;
+  // Key by bookId so switching to a DIFFERENT book resets audio/ambience/resume cleanly,
+  // while navigating within the SAME book (/book/X <-> /read <-> /notes <-> /reflect) preserves playback!
+  return (
+    <BookAudioProvider key={params.bookId} bookId={params.bookId}>
+      {children}
+    </BookAudioProvider>
+  );
 }

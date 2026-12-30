@@ -212,10 +212,9 @@ export function ChapterPodcastStage({
   const [joinListening, setJoinListening] = useState(false);
   const joinRecogRef = useRef<{ stop?: () => void } | null>(null);
 
-  const audioARef = useRef<HTMLAudioElement | null>(null);
-  const audioBRef = useRef<HTMLAudioElement | null>(null);
-  const activeSlotRef = useRef<0 | 1>(0);
-  const blobUrlsRef = useRef<[string | null, string | null]>([null, null]);
+  // Single persistent <audio> element keeps iOS Safari & Android Chrome lock-screen podcast playback alive across turns!
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
   const startsRef = useRef<number[]>([]);
   // Separate episode buffer gen from per-turn play gen so advancing turns NEVER kills prefetch!
   const episodeGenRef = useRef(0);
@@ -270,21 +269,20 @@ export function ChapterPodcastStage({
     try {
       getStudioAmbienceEngine().ensureContext();
     } catch {}
-    for (const el of [audioARef.current, audioBRef.current]) {
-      if (!el) continue;
-      try {
-        el.muted = true;
-        el.src = SILENT_WAV;
-        void el
-          .play()
-          .then(() => {
-            if (el.src === SILENT_WAV) el.muted = false;
-          })
-          .catch(() => {
-            el.muted = false;
-          });
-      } catch {}
-    }
+    const el = audioRef.current;
+    if (!el) return;
+    try {
+      el.muted = true;
+      el.src = SILENT_WAV;
+      void el
+        .play()
+        .then(() => {
+          if (el.src === SILENT_WAV) el.muted = false;
+        })
+        .catch(() => {
+          el.muted = false;
+        });
+    } catch {}
   }, []);
 
   const stopAudio = useCallback(
@@ -294,8 +292,8 @@ export function ChapterPodcastStage({
       playingRef.current = false;
       setPlaying(false);
       setLoadingTurn(false);
-      for (const el of [audioARef.current, audioBRef.current]) {
-        if (!el) continue;
+      const el = audioRef.current;
+      if (el) {
         el.onended = null;
         el.onerror = null;
         el.pause();
@@ -387,10 +385,12 @@ export function ChapterPodcastStage({
       updateCount();
 
       const claimed = new Set<number>();
+      const failCounts = new Map<number, number>();
+      const MAX_BG_FAILS_PER_TURN = 2;
       const pickNextIdx = () => {
         const cur = Math.max(0, Math.min(ep.turns.length - 1, turnIdxRef.current || 0));
         for (let i = cur; i < ep.turns.length; i++) {
-          if (claimed.has(i)) continue;
+          if (claimed.has(i) || (failCounts.get(i) ?? 0) >= MAX_BG_FAILS_PER_TURN) continue;
           const t = ep.turns[i];
           if (!peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) {
             claimed.add(i);
@@ -398,7 +398,7 @@ export function ChapterPodcastStage({
           }
         }
         for (let i = 0; i < cur; i++) {
-          if (claimed.has(i)) continue;
+          if (claimed.has(i) || (failCounts.get(i) ?? 0) >= MAX_BG_FAILS_PER_TURN) continue;
           const t = ep.turns[i];
           if (!peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) {
             claimed.add(i);
@@ -419,7 +419,12 @@ export function ChapterPodcastStage({
             await fetchTurnClip(turn.text, v, spd, 2);
             updateCount();
           } catch {
-            claimed.delete(idx);
+            const fails = (failCounts.get(idx) ?? 0) + 1;
+            failCounts.set(idx, fails);
+            if (fails < MAX_BG_FAILS_PER_TURN) {
+              claimed.delete(idx);
+              await new Promise((r) => setTimeout(r, 1200));
+            }
           }
         }
       };
@@ -483,29 +488,23 @@ export function ChapterPodcastStage({
       setBufferedTurns(readyNow);
       startsRef.current = clip.wordStarts;
 
-      const nextSlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
-      const prevEl = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
-      const nextEl = nextSlot === 0 ? audioARef.current : audioBRef.current;
-      if (prevEl) {
-        prevEl.onended = null;
-        prevEl.onerror = null;
-        prevEl.pause();
-      }
-      if (!nextEl) return;
-      if (blobUrlsRef.current[nextSlot]) {
+      const el = audioRef.current;
+      if (!el) return;
+      el.onended = null;
+      el.onerror = null;
+      const prevUrl = blobUrlRef.current;
+      const objUrl = URL.createObjectURL(clip.audioBlob);
+      blobUrlRef.current = objUrl;
+
+      el.muted = false;
+      el.src = objUrl;
+      el.playbackRate = clip.engine === "polly" ? spd : 1.0;
+      if (prevUrl && prevUrl !== objUrl) {
         try {
-          URL.revokeObjectURL(blobUrlsRef.current[nextSlot]!);
+          URL.revokeObjectURL(prevUrl);
         } catch {}
       }
-      const objUrl = URL.createObjectURL(clip.audioBlob);
-      blobUrlsRef.current[nextSlot] = objUrl;
-      activeSlotRef.current = nextSlot;
-
-      nextEl.muted = false;
-      nextEl.src = objUrl;
-      nextEl.load();
-      nextEl.playbackRate = clip.engine === "polly" ? spd : 1.0;
-      nextEl.onended = () => {
+      el.onended = () => {
         if (myGen !== genRef.current || !playingRef.current) return;
         if (idx + 1 < ep.turns.length) {
           void playTurn(idx + 1, ep);
@@ -514,7 +513,7 @@ export function ChapterPodcastStage({
           onToast("🎙️ Podcast episode finished!");
         }
       };
-      nextEl.onerror = () => {
+      el.onerror = () => {
         if (myGen === genRef.current && playingRef.current) {
           setPlaying(false);
           playingRef.current = false;
@@ -524,7 +523,7 @@ export function ChapterPodcastStage({
       };
 
       try {
-        await nextEl.play();
+        await el.play();
       } catch (playErr) {
         setPlaying(false);
         playingRef.current = false;
@@ -575,7 +574,7 @@ export function ChapterPodcastStage({
     if (!playing) return;
     let raf = 0;
     const loop = () => {
-      const el = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
+      const el = audioRef.current;
       const starts = startsRef.current;
       if (el && !el.paused && starts.length > 0) {
         const t = el.currentTime;
@@ -608,16 +607,20 @@ export function ChapterPodcastStage({
     return () => {
       episodeGenRef.current += 1;
       genRef.current += 1;
-      for (const el of [audioARef.current, audioBRef.current]) {
-        if (el) {
-          el.onended = null;
-          el.onerror = null;
-          el.pause();
-        }
+      const el = audioRef.current;
+      if (el) {
+        el.onended = null;
+        el.onerror = null;
+        el.pause();
       }
-      for (const u of blobUrlsRef.current) {
-        if (u) URL.revokeObjectURL(u);
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
       }
+      try {
+        joinRecogRef.current?.stop?.();
+      } catch {}
+      joinRecogRef.current = null;
     };
   }, []);
 
@@ -843,7 +846,7 @@ export function ChapterPodcastStage({
   );
 
   const handleTogglePlay = useCallback(() => {
-    const el = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
+    const el = audioRef.current;
     if (playingRef.current) {
       playingRef.current = false;
       setPlaying(false);
@@ -865,6 +868,39 @@ export function ChapterPodcastStage({
     }
   }, [onRuntimeChange, playTurn]);
 
+  // Lock-screen & Bluetooth MediaSession controls while an AI Podcast episode is active
+  useEffect(() => {
+    if (!episode || typeof navigator === "undefined" || !("mediaSession" in navigator)) {
+      return;
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: episode.episodeTitle || book?.title || "AI Chapter Podcast",
+        artist: `${duoConfig.hostA} & ${duoConfig.hostB} · My Library Podcast`,
+        album: book?.title || episode.scopeLabel || "Podcast",
+        artwork: book?.cover_url
+          ? [{ src: book.cover_url, sizes: "512x512", type: "image/jpeg" }]
+          : [],
+      });
+      navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+      navigator.mediaSession.setActionHandler("play", () => {
+        if (!playingRef.current) handleTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler("pause", () => {
+        if (playingRef.current) handleTogglePlay();
+      });
+      navigator.mediaSession.setActionHandler("previoustrack", () => {
+        if (turnIdxRef.current > 0) void playTurn(turnIdxRef.current - 1);
+      });
+      navigator.mediaSession.setActionHandler("nexttrack", () => {
+        const ep = episodeRef.current;
+        if (ep && turnIdxRef.current + 1 < ep.turns.length) {
+          void playTurn(turnIdxRef.current + 1, ep);
+        }
+      });
+    } catch {}
+  }, [episode, book?.title, book?.cover_url, duoConfig.hostA, duoConfig.hostB, playing, handleTogglePlay, playTurn]);
+
   const handleSaveTurnQuote = useCallback(
     async (idx: number) => {
       const turn = episodeRef.current?.turns[idx];
@@ -874,7 +910,7 @@ export function ChapterPodcastStage({
       try {
         await createNote(userId, book.id, {
           type: "highlight",
-          color: "gold",
+          color: "#E8C766",
           quote: turn.text,
           body: `🎙️ AI Podcast (${hostName} · ${episodeRef.current?.scopeLabel ?? chapterTitle})`,
           anchor: {
@@ -1051,8 +1087,7 @@ export function ChapterPodcastStage({
 
   return (
     <div className="grid h-full max-h-full w-full max-w-5xl grid-cols-1 gap-3.5 md:grid-cols-12">
-      <audio ref={audioARef} preload="auto" playsInline className="hidden" />
-      <audio ref={audioBRef} preload="auto" playsInline className="hidden" />
+      <audio ref={audioRef} preload="auto" playsInline className="hidden" />
 
       {/* LEFT CARD: Either Studio Episode Builder OR Active On-Air Desk */}
       <div className="flex min-h-0 flex-col justify-between gap-2.5 overflow-y-auto rounded-2xl border border-white/14 bg-slate-950/78 p-4 backdrop-blur-xl md:col-span-5">

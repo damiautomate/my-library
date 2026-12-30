@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomBytes } from "node:crypto";
 import { FieldValue } from "firebase-admin/firestore";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { requireAdminUser } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -20,32 +21,6 @@ export const runtime = "nodejs";
  * without discarding the token (re-enable returns the same link).
  */
 
-async function requireAdmin(
-  req: NextRequest,
-): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-  const userSnap = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!userSnap.exists || userSnap.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
-
 /** 24-char URL-safe token. 18 random bytes → 24 base64url chars, ~10^43
  * keyspace — not brute-forceable. */
 function newToken(): string {
@@ -56,7 +31,7 @@ export async function POST(
   req: NextRequest,
   { params }: { params: { bookId: string } },
 ) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const bookRef = adminDb.collection("books").doc(params.bookId);
@@ -90,7 +65,7 @@ export async function DELETE(
   req: NextRequest,
   { params }: { params: { bookId: string } },
 ) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const bookRef = adminDb.collection("books").doc(params.bookId);

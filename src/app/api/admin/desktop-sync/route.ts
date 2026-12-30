@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { requireAdminUser } from "@/lib/server-auth";
 import {
   getDesktopSyncConfig,
   rotateDesktopSyncToken,
@@ -8,31 +8,8 @@ import {
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-async function requireAdmin(
-  req: NextRequest,
-): Promise<{ uid: string } | NextResponse> {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken) {
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  }
-  try {
-    const decoded = await adminAuth.verifyIdToken(idToken);
-    const u = await adminDb.collection("users").doc(decoded.uid).get();
-    if (!u.exists || u.data()?.role !== "admin") {
-      return NextResponse.json({ error: "Admin only" }, { status: 403 });
-    }
-    return { uid: decoded.uid };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json({ error: `Invalid auth token: ${msg}` }, { status: 401 });
-  }
-}
-
 export async function GET(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const cfg = await getDesktopSyncConfig();
@@ -45,7 +22,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const token = await rotateDesktopSyncToken(auth.uid);

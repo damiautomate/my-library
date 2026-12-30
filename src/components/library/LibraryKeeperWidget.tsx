@@ -123,6 +123,7 @@ export function LibraryKeeperWidget() {
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const loadedUidRef = useRef<string | null>(null);
+  const lastSummaryFetchRef = useRef<{ uid: string; at: number } | null>(null);
 
   const isActiveMember = Boolean(
     !loading && firebaseUser && userDoc && !userDoc.disabled,
@@ -165,31 +166,46 @@ export function LibraryKeeperWidget() {
     } catch {}
   }, [storageChatKey, messages]);
 
-  const fetchSummary = useCallback(async () => {
-    if (!firebaseUser) return null;
-    setSummaryLoading(true);
-    try {
-      const token = await firebaseUser.getIdToken();
-      const res = await fetch("/api/ai/library-keeper", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as {
-        ok?: boolean;
-        summary?: KeeperOnboardingSummary;
-      };
-      if (data.ok && data.summary) {
-        setSummary(data.summary);
-        return data.summary;
+  const fetchSummary = useCallback(
+    async (opts?: { force?: boolean; minAgeMs?: number }) => {
+      if (!firebaseUser) return null;
+      const minAgeMs = opts?.minAgeMs ?? 10 * 60 * 1000;
+      const last = lastSummaryFetchRef.current;
+      if (
+        !opts?.force &&
+        last &&
+        last.uid === firebaseUser.uid &&
+        Date.now() - last.at < minAgeMs
+      ) {
+        return summary;
       }
-    } catch {
-    } finally {
-      setSummaryLoading(false);
-    }
-    return null;
-  }, [firebaseUser]);
+      setSummaryLoading(true);
+      try {
+        const token = await firebaseUser.getIdToken();
+        const res = await fetch("/api/ai/library-keeper", {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          summary?: KeeperOnboardingSummary;
+        };
+        if (data.ok && data.summary) {
+          lastSummaryFetchRef.current = { uid: firebaseUser.uid, at: Date.now() };
+          setSummary(data.summary);
+          return data.summary;
+        }
+      } catch {
+      } finally {
+        setSummaryLoading(false);
+      }
+      return null;
+    },
+    [firebaseUser, summary],
+  );
 
-  // Proactive first-time welcome check when active member enters the studio
+  // Proactive first-time welcome check ONLY when needed (once per 10-min session window,
+  // NEVER re-fetching 13 Firestore queries on every route navigation!)
   useEffect(() => {
     if (!isActiveMember || !uid || !storageWelcomeKey || hidden) return;
     let cancelled = false;
@@ -203,14 +219,14 @@ export function LibraryKeeperWidget() {
       }
     })();
 
-    void fetchSummary().then((sum) => {
+    // If user was already welcomed, defer summary fetch until they actually open the Guide tab!
+    if (alreadyWelcomed || pathname !== "/library") return;
+
+    void fetchSummary({ minAgeMs: 10 * 60 * 1000 }).then((sum) => {
       if (cancelled || !sum) return;
-      // Proactively reach out once to brand-new members (or first visit on /library)
-      if (!alreadyWelcomed && pathname === "/library") {
-        timer = setTimeout(() => {
-          if (!cancelled) setShowWelcomeCard(true);
-        }, 1100);
-      }
+      timer = setTimeout(() => {
+        if (!cancelled) setShowWelcomeCard(true);
+      }, 1100);
     });
 
     return () => {
@@ -219,10 +235,10 @@ export function LibraryKeeperWidget() {
     };
   }, [isActiveMember, uid, storageWelcomeKey, hidden, pathname, fetchSummary]);
 
-  // Refresh live checklist whenever the user opens the Guide tab
+  // Refresh live checklist whenever the user opens the Guide tab (throttled to 60s)
   useEffect(() => {
     if (open && tab === "guide" && isActiveMember) {
-      void fetchSummary();
+      void fetchSummary({ minAgeMs: 60 * 1000 });
     }
   }, [open, tab, isActiveMember, fetchSummary]);
 

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/admin";
 import { complete } from "@/lib/ai/provider";
-import { verifyRequestUser } from "@/lib/server-auth";
+import { isSafeDocId, verifyRequestUser } from "@/lib/server-auth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -45,7 +45,7 @@ export async function POST(req: NextRequest) {
 
   // Pull the reader's personal Reflection / Synthesis writing for this book (draft or completed!)
   let readerReflectionBlock: string | null = null;
-  if (body.bookId && typeof body.bookId === "string") {
+  if (isSafeDocId(body.bookId)) {
     try {
       const pSnap = await adminDb
         .doc(`reading_progress/${caller.uid}_${body.bookId}`)

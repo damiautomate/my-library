@@ -31,11 +31,17 @@ export async function GET(
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
 
-  const q = await adminDb
-    .collection("books")
-    .where("share_token", "==", token)
-    .limit(1)
-    .get();
+  let q;
+  try {
+    q = await adminDb
+      .collection("books")
+      .where("share_token", "==", token)
+      .limit(1)
+      .get();
+  } catch (err) {
+    console.error("[api/share] lookup failed:", err);
+    return NextResponse.json({ error: "Service unavailable" }, { status: 503 });
+  }
 
   if (q.empty) {
     return NextResponse.json({ error: "Not found" }, { status: 404 });

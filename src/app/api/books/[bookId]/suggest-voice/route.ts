@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminAuth, adminDb } from "@/lib/firebase/admin";
+import { adminDb } from "@/lib/firebase/admin";
+import { requireAdminUser } from "@/lib/server-auth";
 import { complete, stripFences } from "@/lib/ai/provider";
 import {
   VOICE_CATALOG,
@@ -37,30 +38,6 @@ export const maxDuration = 30;
  *
  * Auth: admin only (same pattern as the other book routes).
  */
-
-async function requireAdmin(req: NextRequest) {
-  const authHeader = req.headers.get("authorization") ?? "";
-  const idToken = authHeader.startsWith("Bearer ")
-    ? authHeader.slice("Bearer ".length)
-    : null;
-  if (!idToken)
-    return NextResponse.json({ error: "Missing auth token" }, { status: 401 });
-  let decoded;
-  try {
-    decoded = await adminAuth.verifyIdToken(idToken);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return NextResponse.json(
-      { error: `Invalid auth token: ${msg}` },
-      { status: 401 },
-    );
-  }
-  const u = await adminDb.collection("users").doc(decoded.uid).get();
-  if (!u.exists || u.data()?.role !== "admin") {
-    return NextResponse.json({ error: "Admin only" }, { status: 403 });
-  }
-  return { uid: decoded.uid };
-}
 
 /** Pull the first ~800 chars of substantive text from the cached PDF
  * extraction. Helps the AI ground its tone judgment in the actual writing
@@ -137,7 +114,7 @@ export async function POST(
   req: NextRequest,
   ctx: { params: Promise<{ bookId: string }> },
 ) {
-  const auth = await requireAdmin(req);
+  const auth = await requireAdminUser(req);
   if (auth instanceof NextResponse) return auth;
 
   const { bookId } = await ctx.params;

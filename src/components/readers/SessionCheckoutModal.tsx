@@ -33,14 +33,17 @@ export function SessionCheckoutModal({
   const [takeaway, setTakeaway] = useState("");
   const [actionItem, setActionItem] = useState("");
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const pagesCovered = Math.max(1, Math.abs(currentPage - startPage) + 1);
-  const mins = Math.max(1, Math.round(elapsedMinutes || 15));
+  // Firestore rules enforce minutes_read <= 1440 (24h cap)
+  const mins = Math.max(1, Math.min(1440, Math.round(elapsedMinutes || 15)));
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (saving) return;
     setSaving(true);
+    setError(null);
     const chap = chapterForPageIndex(book.epub_chapter_map, currentPage);
 
     try {
@@ -103,6 +106,11 @@ export function SessionCheckoutModal({
       onClose();
     } catch (err) {
       console.error("[checkout] failed to save session check-out", err);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Couldn't log your check-out right now. Please try again.",
+      );
     } finally {
       setSaving(false);
     }
@@ -149,6 +157,12 @@ export function SessionCheckoutModal({
             className="mt-1.5 w-full rounded-sm border border-ink-500/30 bg-parchment-50 px-3 py-2 text-sm text-ink-900"
           />
         </div>
+
+        {error && (
+          <div className="rounded-sm border border-oxblood-600/40 bg-oxblood-50 px-3 py-2 text-xs text-oxblood-700">
+            {error}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2 pt-2">
           <Button type="button" variant="outline" onClick={onClose}>

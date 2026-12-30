@@ -8,7 +8,7 @@ import {
   useState,
 } from "react";
 import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
-import { doc, onSnapshot } from "firebase/firestore";
+import { doc, getDoc, onSnapshot } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase/client";
 import { setBooksViewerContext } from "@/lib/books";
 import type { UserDoc } from "@/lib/types";
@@ -49,14 +49,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!u) {
         setUserDoc(null);
         setBooksViewerContext({ uid: null, isAdmin: false, canSeeLibrary: false });
+      } else {
+        // Reset to loading (undefined) while switching from signed-out -> signed-in
+        // so AuthGuard NEVER mistakes stale `null` for a missing Firestore member doc!
+        setUserDoc(undefined);
       }
     });
   }, []);
 
   useEffect(() => {
     if (!firebaseUser) return;
-    const unsub = onSnapshot(doc(db, "users", firebaseUser.uid), (snap) => {
-      const next = snap.exists() ? (snap.data() as UserDoc) : null;
+    let active = true;
+    const applyDoc = (next: UserDoc | null) => {
+      if (!active) return;
       setUserDoc(next);
       const admin = next?.role === "admin";
       setBooksViewerContext({
@@ -64,8 +69,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         isAdmin: admin,
         canSeeLibrary: admin || next?.can_see_library !== false,
       });
-    });
-    return unsub;
+    };
+    const userRef = doc(db, "users", firebaseUser.uid);
+    const unsub = onSnapshot(
+      userRef,
+      (snap) => {
+        applyDoc(snap.exists() ? (snap.data() as UserDoc) : null);
+      },
+      (err) => {
+        console.warn("[auth] users/{uid} snapshot error, trying one-shot getDoc:", err);
+        void getDoc(userRef)
+          .then((snap) => applyDoc(snap.exists() ? (snap.data() as UserDoc) : null))
+          .catch(() => {
+            // Leave existing state intact if offline; AuthGuard won't falsely sign out
+          });
+      },
+    );
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [firebaseUser]);
 
   const loading = firebaseUser === undefined || (firebaseUser !== null && userDoc === undefined);

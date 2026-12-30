@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
-import { verifyRequestUser } from "@/lib/server-auth";
+import {
+  isSafeDocId,
+  isTrustedCloudinaryUrl,
+  verifyRequestUser,
+} from "@/lib/server-auth";
 import { classifyBook } from "@/lib/ai/classify";
 import { fetchBookBytes } from "@/lib/chunked-file";
 import { extractPdfMetaFromBuffer } from "@/lib/pdf-extract";
@@ -129,6 +133,18 @@ export async function POST(req: NextRequest) {
       { status: 400 },
     );
   }
+  if (pdfUrl && !isTrustedCloudinaryUrl(pdfUrl)) {
+    return NextResponse.json(
+      { error: "PDF URL must be uploaded through My Library storage." },
+      { status: 400 },
+    );
+  }
+  if (epubUrl && !isTrustedCloudinaryUrl(epubUrl)) {
+    return NextResponse.json(
+      { error: "EPUB URL must be uploaded through My Library storage." },
+      { status: 400 },
+    );
+  }
 
   const authors = (Array.isArray(body.authors) ? body.authors : [])
     .map((a) => String(a || "").trim().slice(0, 120))
@@ -196,6 +212,24 @@ export async function POST(req: NextRequest) {
       ? adminDb.collection("books").doc(body.bookId)
       : adminDb.collection("books").doc();
 
+  // Prevent arbitrary book overwrite: if the requested bookId already exists,
+  // only an admin or the personal book's existing owner may overwrite it.
+  if (body.bookId) {
+    const existingSnap = await bookRef.get();
+    if (existingSnap.exists) {
+      const existingData = existingSnap.data() ?? {};
+      const ownsPersonal =
+        existingData.owner_uid === caller.uid &&
+        existingData.status === "personal";
+      if (!caller.isAdmin && !ownsPersonal) {
+        return NextResponse.json(
+          { error: "A book with this ID already exists." },
+          { status: 409 },
+        );
+      }
+    }
+  }
+
   // Base classification from client (if already AI-filled or user-selected)
   const initialRooms = filterKeys<Room>(
     body.rooms?.length ? body.rooms : body.room ? [body.room] : [],
@@ -217,7 +251,10 @@ export async function POST(req: NextRequest) {
     why_this_book: String(body.why_this_book ?? "").trim().slice(0, 5000) || undefined,
     publisher: String(body.publisher ?? "").trim().slice(0, 200) || undefined,
     publication_year:
-      body.publication_year && Number(body.publication_year) > 0
+      body.publication_year &&
+      Number.isFinite(Number(body.publication_year)) &&
+      Number(body.publication_year) >= 0 &&
+      Number(body.publication_year) <= 3000
         ? Math.round(Number(body.publication_year))
         : undefined,
     isbn_10: body.isbn_10 ? cleanIsbn(body.isbn_10) || undefined : undefined,
@@ -420,8 +457,8 @@ export async function DELETE(req: NextRequest) {
   if (caller instanceof NextResponse) return caller;
 
   const bookId = (req.nextUrl.searchParams.get("bookId") ?? "").trim();
-  if (!bookId) {
-    return NextResponse.json({ error: "Missing bookId" }, { status: 400 });
+  if (!isSafeDocId(bookId)) {
+    return NextResponse.json({ error: "Invalid bookId" }, { status: 400 });
   }
 
   const ref = adminDb.collection("books").doc(bookId);
