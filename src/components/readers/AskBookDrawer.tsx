@@ -92,6 +92,7 @@ export function AskBookDrawer({
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
+          bookId: book.id,
           bookTitle: book.title,
           authors: book.authors,
           chapterTitle: chap.title ?? undefined,

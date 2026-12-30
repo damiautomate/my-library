@@ -14,7 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { createNote, emptyAnchor, watchBookNotes } from "@/lib/notes";
-import { saveProgress, submitCompletionReflection } from "@/lib/progress";
+import { saveCompletionReflectionDraft, submitCompletionReflection } from "@/lib/progress";
 import type {
   Book,
   CompletionReflection,
@@ -188,7 +188,7 @@ export function BookCompletionModal({
     setDraftStatus("saving");
     draftTimerRef.current = setTimeout(() => {
       draftTimerRef.current = null;
-      void saveProgress(userId, book.id, { completion_reflection: payload })
+      void saveCompletionReflectionDraft(userId, book.id, payload)
         .then(() => {
           setDraftStatus("saved");
           onDraftSaved?.(payload);
@@ -224,7 +224,7 @@ export function BookCompletionModal({
     setClosingDraft(true);
     setDraftStatus("saving");
     try {
-      await saveProgress(userId, book.id, { completion_reflection: payload });
+      await saveCompletionReflectionDraft(userId, book.id, payload);
       setDraftStatus("saved");
       onDraftSaved?.(payload);
       onClose();

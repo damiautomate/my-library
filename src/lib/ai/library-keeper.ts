@@ -273,7 +273,7 @@ function sanitizeActionLink(
   }
 
   // Allow direct book routes only for books this user can actually see!
-  const bookMatch = basePath.match(/^\/book\/([A-Za-z0-9_-]+)(?:\/(read|notes))?$/);
+  const bookMatch = basePath.match(/^\/book\/([A-Za-z0-9_-]+)(?:\/(read|notes|reflect))?$/);
   if (bookMatch && opts.validBookIds.has(bookMatch[1])) {
     return { label, href };
   }
@@ -303,7 +303,7 @@ const LIBRARY_KEEPER_SYSTEM = `You are THE LIBRARY KEEPER — the warm, deeply k
    - **Paper Themes:** Crisp, Warm, Dim, and **OLED Pure Black**.
    - **Markup & Notes:** Highlight, Underline, **Box Highlight** (draw a box around diagrams/quotes), Pen Ink, Margin Notes, and **Ask This Book** Study Companion.
    - **Save Offline:** Download a book inside the browser for offline reading.
-   - **Completion Mastery Reflection:** Reaching the last page stops at 95% until you write your lessons learned — only then does the book hit 100% Completed (so reading actually transforms you!).
+   - **Reflection Studio (/book/{id}/reflect):** Dedicated distraction-free full-page workspace with your highlights & notes vault side-by-side so you can capture lessons learned, add notes to highlights, and unlock 100% completion.
 4. **Personal Uploads (/library/upload) — ONLY if canAddBooks is true:** Upload PDFs up to 200 MB or EPUBs up to 100 MB; AI automatically extracts Page-1 cover, chapters, summary, rooms, life domains & spiritual pillars. Uploads stay private unless shared.
 5. **Mutual Book Sharing:** On any book page you own (or any book if Admin), click **"Share with Member"** to share it privately with another member — everyone's reading progress and notes stay 100% private.
 6. **Plan & Sprints (/library/plan):** Set recurring Daily Reading Blocks (Timetable), plan 1–2 day Intense Reading Sprints, and run the **Growth Checkup Radar** (7 Spiritual Pillars + Life Areas).
@@ -362,7 +362,16 @@ export async function runLibraryKeeperTurn(opts: {
       ? `CURRENTLY READING:\n${ctx.currentlyReading.slice(0, 8).map((x) => `- ${x}`).join("\n")}`
       : "CURRENTLY READING: None started yet.",
     ctx.awaitingReflection.length
-      ? `AWAITING COMPLETION REFLECTION (95% → 100%):\n${ctx.awaitingReflection.slice(0, 5).map((x) => `- ${x}`).join("\n")}`
+      ? `AWAITING COMPLETION REFLECTION (95% → 100% — link straight to /book/{id}/reflect):\n${ctx.awaitingReflection.slice(0, 5).map((x) => `- ${x}`).join("\n")}`
+      : null,
+    ctx.bookReflections.length
+      ? `READER'S WRITTEN REFLECTIONS & DRAFTS (direct route: /book/{id}/reflect):\n${ctx.bookReflections
+          .slice(0, 5)
+          .map(
+            (r) =>
+              `- [id:${r.bookId}] "${r.bookTitle}" [${r.status === "completed" ? "100% Mastered" : "Draft Saved"}]: ${r.lessonsLearned.slice(0, 450)}${r.actionCommitments ? ` | Commitments: ${r.actionCommitments.slice(0, 220)}` : ""}`,
+          )
+          .join("\n")}`
       : null,
     ctx.activePrescriptions.length
       ? `ACTIVE BOOK PRESCRIPTIONS:\n${ctx.activePrescriptions.slice(0, 3).map((x) => `- ${x}`).join("\n")}`

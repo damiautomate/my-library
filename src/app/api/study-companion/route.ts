@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { adminDb } from "@/lib/firebase/admin";
 import { complete } from "@/lib/ai/provider";
 import { verifyRequestUser } from "@/lib/server-auth";
 
@@ -22,6 +23,7 @@ export async function POST(req: NextRequest) {
   if (caller instanceof NextResponse) return caller;
 
   let body: {
+    bookId?: string;
     bookTitle?: string;
     authors?: string[];
     chapterTitle?: string;
@@ -41,6 +43,29 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Question is required" }, { status: 400 });
   }
 
+  // Pull the reader's personal Reflection / Synthesis writing for this book (draft or completed!)
+  let readerReflectionBlock: string | null = null;
+  if (body.bookId && typeof body.bookId === "string") {
+    try {
+      const pSnap = await adminDb
+        .doc(`reading_progress/${caller.uid}_${body.bookId}`)
+        .get();
+      if (pSnap.exists) {
+        const pd = pSnap.data() ?? {};
+        const cr = (pd.completion_reflection ?? null) as Record<string, unknown> | null;
+        const parts = [
+          cr?.core_thesis ? `Core Thesis: ${String(cr.core_thesis).trim().slice(0, 400)}` : null,
+          cr?.lessons_learned ? `Lessons & Reflections:\n${String(cr.lessons_learned).trim().slice(0, 1400)}` : null,
+          cr?.action_commitments ? `Action Commitments:\n${String(cr.action_commitments).trim().slice(0, 500)}` : null,
+          !cr?.lessons_learned && pd.notes ? `Reader Notes:\n${String(pd.notes).trim().slice(0, 900)}` : null,
+        ].filter(Boolean);
+        if (parts.length > 0) {
+          readerReflectionBlock = `Reader's Own Reflections & Notes on This Book:\n${parts.join("\n")}`;
+        }
+      }
+    } catch {}
+  }
+
   const contextHeader = [
     `Book: "${body.bookTitle ?? "Untitled"}" by ${(body.authors ?? []).join(", ") || "Unknown"}`,
     body.chapterTitle ? `Chapter: ${body.chapterTitle}` : null,
@@ -48,6 +73,7 @@ export async function POST(req: NextRequest) {
     body.selectedPassage
       ? `Selected Passage:\n"""\n${body.selectedPassage.slice(0, 2200)}\n"""`
       : null,
+    readerReflectionBlock,
   ]
     .filter(Boolean)
     .join("\n");

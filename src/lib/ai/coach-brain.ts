@@ -52,6 +52,17 @@ export interface VaultHighlightRef {
   ageDays: number;
 }
 
+export interface BookReflectionEntry {
+  bookId: string;
+  bookTitle: string;
+  status: "completed" | "draft";
+  coreThesis: string;
+  lessonsLearned: string;
+  actionCommitments: string;
+  rating: number | null;
+  updatedAtMs: number;
+}
+
 export interface CoachContextSnapshot {
   uid: string;
   displayName: string;
@@ -77,6 +88,7 @@ export interface CoachContextSnapshot {
   currentlyReading: string[];
   awaitingReflection: string[];
   recentlyFinished: string[];
+  bookReflections: BookReflectionEntry[];
   wantToRead: string[];
   todaySlots: string[];
   todaySlotRefs: TodaySlotRef[];
@@ -306,6 +318,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
   let currentlyReadingCount = 0;
   const awaitingReflection: string[] = [];
   const recentlyFinished: string[] = [];
+  const bookReflections: BookReflectionEntry[] = [];
   const wantToRead: string[] = [];
 
   for (const p of progRows) {
@@ -320,7 +333,29 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     const status = String(p.status || "");
     const refl = (p.completion_reflection ?? null) as Record<string, unknown> | null;
     const reflDone = Boolean(refl?.completed_at);
+    const reflThesis = String(refl?.core_thesis || "").trim();
+    const reflLessons = String(refl?.lessons_learned || "").trim();
+    const reflActions = String(refl?.action_commitments || "").trim();
+    const hasReflWriting = Boolean(reflThesis || reflLessons || reflActions);
     const lastMs = tsToMs(p.last_read_at);
+
+    if (hasReflWriting) {
+      bookReflections.push({
+        bookId: bid,
+        bookTitle: title,
+        status: reflDone ? "completed" : "draft",
+        coreThesis: reflThesis.slice(0, 600),
+        lessonsLearned: reflLessons.slice(0, 2200),
+        actionCommitments: reflActions.slice(0, 800),
+        rating: typeof refl?.rating === "number" ? refl.rating : null,
+        updatedAtMs: Math.max(
+          Number(refl?.draft_updated_at || 0),
+          Number(refl?.completed_at || 0),
+          lastMs,
+        ),
+      });
+    }
+
     const lastAgo =
       lastMs > 0
         ? (() => {
@@ -333,8 +368,8 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
 
     if (status === "finished" || reflDone) {
       if (recentlyFinished.length < 6) {
-        const lessons = String(refl?.lessons_learned || refl?.core_thesis || "").trim().slice(0, 140);
-        const commits = String(refl?.action_commitments || "").trim().slice(0, 120);
+        const lessons = (reflLessons || reflThesis).slice(0, 200);
+        const commits = reflActions.slice(0, 160);
         recentlyFinished.push(
           `"${title}"${authors}${reflDone ? " [Mastery Reflection Done]" : ""}${lessons ? ` — Key lesson: ${lessons}` : ""}${commits ? ` | Committed to: ${commits}` : ""}`,
         );
@@ -343,19 +378,20 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
       currentlyReadingCount += 1;
       if (pct >= 88 && !reflDone) {
         awaitingReflection.push(
-          `"${title}" (${pct}%, p.${pg}${totalPg ? `/${totalPg}` : ""} — close to finishing, Completion Mastery Reflection not yet written!)`,
+          `"${title}" (${pct}%, p.${pg}${totalPg ? `/${totalPg}` : ""} — ${hasReflWriting ? "Reflection DRAFT started, not yet finalized to 100%" : "close to finishing, Completion Mastery Reflection not yet written!"})`,
         );
       }
       if (currentlyReading.length < 18) {
         const studiedCnt = Array.isArray(p.studied_chapters) ? p.studied_chapters.length : 0;
         currentlyReading.push(
-          `"${title}"${authors} — p.${pg}${totalPg ? `/${totalPg}` : ""} (${pct}%${mins ? `, ${mins}m spent` : ""}${studiedCnt ? `, ${studiedCnt} ch. studied` : ""}${lastAgo ? `, last read ${lastAgo}` : ""})`,
+          `"${title}"${authors} — p.${pg}${totalPg ? `/${totalPg}` : ""} (${pct}%${mins ? `, ${mins}m spent` : ""}${studiedCnt ? `, ${studiedCnt} ch. studied` : ""}${hasReflWriting ? ", reflection draft saved" : ""}${lastAgo ? `, last read ${lastAgo}` : ""})`,
         );
       }
     } else if (status === "want_to_read" && wantToRead.length < 8) {
       wantToRead.push(`"${title}"${authors}`);
     }
   }
+  bookReflections.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 
   // 3. ALL Book Notes, Box Highlights, Reflections & Action Board (with exact Book Titles & Overdue flags!)
   const rawNotes = notesSnap.docs
@@ -781,6 +817,7 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
     currentlyReading,
     awaitingReflection,
     recentlyFinished,
+    bookReflections,
     wantToRead,
     todaySlots,
     todaySlotRefs,
@@ -1162,6 +1199,23 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
   }
   if (ctx.recentlyFinished.length) {
     sections.push(`RECENTLY FINISHED & REFLECTIONS:\n${ctx.recentlyFinished.map((x) => `- ${x}`).join("\n")}`);
+  }
+  if (ctx.bookReflections.length) {
+    sections.push(
+      `READER'S WRITTEN BOOK REFLECTIONS & DRAFTS (${ctx.bookReflections.length} books — YOU CAN READ EVERY WORD THEY WROTE HERE!):\n` +
+        ctx.bookReflections
+          .slice(0, 6)
+          .map((r) => {
+            const parts = [
+              `=== "${r.bookTitle}" [${r.status === "completed" ? "COMPLETED 100%" : "IN-PROGRESS DRAFT"}] ===`,
+              r.coreThesis ? `Core Thesis: ${r.coreThesis}` : null,
+              r.lessonsLearned ? `Lessons & Reflections Written:\n${r.lessonsLearned.slice(0, 1500)}` : null,
+              r.actionCommitments ? `Action Commitments Written:\n${r.actionCommitments.slice(0, 500)}` : null,
+            ].filter(Boolean);
+            return parts.join("\n");
+          })
+          .join("\n\n"),
+    );
   }
   if (ctx.openActions.length) {
     sections.push(

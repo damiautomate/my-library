@@ -895,6 +895,16 @@ export async function composeProactiveNudge(opts: {
     ctx.awaitingReflection.length
       ? `NEAR FINISH (NEEDS REFLECTION):\n- ${ctx.awaitingReflection.slice(0, 3).join("\n- ")}`
       : null,
+    ctx.bookReflections.length
+      ? `READER'S OWN WRITTEN REFLECTIONS & DRAFTS (reference thoughtfully when relevant!):\n` +
+        ctx.bookReflections
+          .slice(0, 3)
+          .map(
+            (r) =>
+              `- "${r.bookTitle}" [${r.status}]: ${r.lessonsLearned.slice(0, 600)}${r.actionCommitments ? ` | Commitments: ${r.actionCommitments.slice(0, 260)}` : ""}`,
+          )
+          .join("\n")
+      : null,
     openActionsText ? `OPEN ACTIONS:\n- ${openActionsText}` : null,
     ctx.recentlyCompletedActions.length
       ? `RECENTLY COMPLETED ACTIONS:\n- ${ctx.recentlyCompletedActions.slice(0, 3).join("\n- ")}`

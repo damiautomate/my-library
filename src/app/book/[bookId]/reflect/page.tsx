@@ -1,31 +1,39 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Link from "next/link";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useParams, useRouter, notFound } from "next/navigation";
 import {
   ArrowLeft,
   Award,
   BookOpen,
-  Bookmark,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
-  FileText,
   Highlighter,
-  Lightbulb,
+  List,
   Loader2,
+  MessageSquarePlus,
+  Minus,
   PanelLeftClose,
   PanelLeftOpen,
   PenLine,
   Plus,
+  Quote,
   Save,
   Search,
   Sparkles,
   Star,
   Target,
+  X,
 } from "lucide-react";
 import { AuthGuard } from "@/components/library/AuthGuard";
 import { BookCover } from "@/components/library/BookCover";
@@ -38,7 +46,7 @@ import {
   watchBookNotes,
 } from "@/lib/notes";
 import {
-  saveProgress,
+  saveCompletionReflectionDraft,
   submitCompletionReflection,
   watchProgress,
 } from "@/lib/progress";
@@ -46,6 +54,7 @@ import { ROOMS } from "@/lib/taxonomy";
 import type {
   Book,
   CompletionReflection,
+  Highlight,
   Note,
   ReadingProgressDoc,
 } from "@/lib/types";
@@ -53,11 +62,26 @@ import type {
 const MIN_LESSONS_CHARS = 40;
 
 const REFLECTION_STARTERS = [
-  { label: "Key Truth", insert: "\n\nKey truth that stood out:\n" },
-  { label: "What Challenged Me", insert: "\n\nWhat challenged my thinking:\n" },
-  { label: "What Shifted", insert: "\n\nWhat shifted in me:\n" },
-  { label: "Scripture / Quote", insert: "\n\nQuote / passage I want to remember:\n" },
-  { label: "Open Question", insert: "\n\nQuestion I'm still pondering:\n" },
+  {
+    label: "Key Truth",
+    prompt: "Key truth that stood out:",
+  },
+  {
+    label: "What Challenged Me",
+    prompt: "What challenged my thinking:",
+  },
+  {
+    label: "What Shifted In Me",
+    prompt: "What shifted in me:",
+  },
+  {
+    label: "Don't Forget",
+    prompt: "Truth I must not forget:",
+  },
+  {
+    label: "Open Question",
+    prompt: "Question I'm still pondering:",
+  },
 ];
 
 function localDraftKey(userId: string, bookId: string): string {
@@ -115,37 +139,48 @@ function hasAnyReflectionText(r?: CompletionReflection | null): boolean {
   );
 }
 
-/** Auto-growing editorial textarea — smooth, distraction-free writing without trapped inner scrollbars. */
-function AutoTextarea({
+/**
+ * Zero-scroll-jump auto-expanding editorial textarea.
+ * Uses a CSS Grid invisible mirror in the exact same grid cell so height grows
+ * natively without EVER resetting `style.height = "auto"` (which causes browser
+ * scroll containers to jump upward while typing!).
+ */
+function EditorialTextarea({
+  id,
   value,
   onChange,
-  minHeight = 100,
+  placeholder,
+  minHeight = 120,
   textareaRef,
-  ...rest
-}: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "onChange"> & {
+  className = "",
+}: {
+  id?: string;
   value: string;
   onChange: (value: string) => void;
+  placeholder?: string;
   minHeight?: number;
   textareaRef?: React.RefObject<HTMLTextAreaElement>;
+  className?: string;
 }) {
-  const internalRef = useRef<HTMLTextAreaElement>(null);
-  const ref = textareaRef ?? internalRef;
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.max(minHeight, el.scrollHeight + 2)}px`;
-  }, [value, minHeight, ref]);
-
   return (
-    <textarea
-      ref={ref}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      style={{ minHeight }}
-      {...rest}
-    />
+    <div className="grid w-full">
+      <div
+        aria-hidden="true"
+        style={{ minHeight }}
+        className={`pointer-events-none invisible col-start-1 row-start-1 whitespace-pre-wrap break-words ${className}`}
+      >
+        {value ? `${value}\n ` : `${placeholder ?? ""}\n `}
+      </div>
+      <textarea
+        id={id}
+        ref={textareaRef}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        style={{ minHeight }}
+        className={`col-start-1 row-start-1 w-full resize-none overflow-hidden ${className}`}
+      />
+    </div>
   );
 }
 
@@ -170,11 +205,17 @@ function BookReflectStudio() {
   const [progress, setProgress] = useState<ReadingProgressDoc | null>(null);
   const [notes, setNotes] = useState<Note[]>([]);
 
-  // Studio layout state
+  // Studio layout & preserved independent scroll positions
   const [mobileTab, setMobileTab] = useState<"write" | "vault">("write");
   const [desktopVaultOpen, setDesktopVaultOpen] = useState(true);
+  const [promptsOpen, setPromptsOpen] = useState(false);
 
-  // Vault search, filter & sort
+  const writeScrollContainerRef = useRef<HTMLDivElement>(null);
+  const vaultScrollContainerRef = useRef<HTMLDivElement>(null);
+  const savedWriteScrollRef = useRef<number>(0);
+  const savedVaultScrollRef = useRef<number>(0);
+
+  // Vault controls
   const [search, setSearch] = useState("");
   const [filterKind, setFilterKind] = useState<
     "all" | "starred" | "highlights" | "box" | "notes" | "actions"
@@ -182,6 +223,20 @@ function BookReflectStudio() {
   const [sortOrder, setSortOrder] = useState<"page" | "newest">("page");
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
+
+  // Inline note editing on ANY highlight card in Vault!
+  const [editingCardKey, setEditingCardKey] = useState<string | null>(null);
+  const [editingCardDraft, setEditingCardDraft] = useState("");
+  const [savingCardNote, setSavingCardNote] = useState(false);
+
+  // Standalone quick note creator inside Vault
+  const [newVaultNoteOpen, setNewVaultNoteOpen] = useState(false);
+  const [newVaultNoteBody, setNewVaultNoteBody] = useState("");
+  const [newVaultNotePage, setNewVaultNotePage] = useState("");
+  const [savingNewVaultNote, setSavingNewVaultNote] = useState(false);
+
+  // Quick-add single action commitment input
+  const [quickActionLine, setQuickActionLine] = useState("");
 
   // Reflection fields
   const [coreThesis, setCoreThesis] = useState("");
@@ -196,6 +251,8 @@ function BookReflectStudio() {
   >("idle");
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
   const [savingExplicit, setSavingExplicit] = useState(false);
+  const [justSavedFlash, setJustSavedFlash] = useState(false);
+  const [exitingHref, setExitingHref] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [copiedAll, setCopiedAll] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -216,7 +273,6 @@ function BookReflectStudio() {
   const lessonsRef = useRef<HTMLTextAreaElement>(null);
   const actionsRef = useRef<HTMLTextAreaElement>(null);
 
-  // Keep latestStateRef updated for reliable pagehide/visibilitychange flush
   useEffect(() => {
     latestStateRef.current = {
       coreThesis,
@@ -239,6 +295,34 @@ function BookReflectStudio() {
       setToast((cur) => (cur === msg ? null : cur));
     }, 2600);
   }, []);
+
+  // Switch mobile tabs while preserving EXACT scroll position in BOTH panes!
+  const switchMobileTab = useCallback(
+    (next: "write" | "vault") => {
+      if (next === mobileTab) return;
+      if (mobileTab === "write" && writeScrollContainerRef.current) {
+        savedWriteScrollRef.current = writeScrollContainerRef.current.scrollTop;
+      } else if (mobileTab === "vault" && vaultScrollContainerRef.current) {
+        savedVaultScrollRef.current = vaultScrollContainerRef.current.scrollTop;
+      }
+      setMobileTab(next);
+    },
+    [mobileTab],
+  );
+
+  // Restore scrollTop synchronously before paint whenever mobileTab changes!
+  useLayoutEffect(() => {
+    const restore = () => {
+      if (mobileTab === "write" && writeScrollContainerRef.current) {
+        writeScrollContainerRef.current.scrollTop = savedWriteScrollRef.current;
+      } else if (mobileTab === "vault" && vaultScrollContainerRef.current) {
+        vaultScrollContainerRef.current.scrollTop = savedVaultScrollRef.current;
+      }
+    };
+    restore();
+    const raf = requestAnimationFrame(restore);
+    return () => cancelAnimationFrame(raf);
+  }, [mobileTab]);
 
   // Load book, progress & book notes
   useEffect(() => {
@@ -298,8 +382,8 @@ function BookReflectStudio() {
     }
   }, [progress, userId, bookId]);
 
-  const flushCloudDraft = useCallback(async () => {
-    if (!userId || !bookId) return;
+  const flushCloudDraft = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!userId || !bookId) return { ok: false, error: "Not signed in" };
     if (draftTimerRef.current) {
       clearTimeout(draftTimerRef.current);
       draftTimerRef.current = null;
@@ -318,18 +402,24 @@ function BookReflectStudio() {
     }
     setDraftStatus("saving");
     try {
-      await saveProgress(userId, bookId, { completion_reflection: payload });
+      await Promise.race([
+        saveCompletionReflectionDraft(userId, bookId, payload),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Cloud save timed out — draft kept safely on this device")), 8000),
+        ),
+      ]);
+      dirtyRef.current = false;
       setDraftStatus("saved");
       setLastSavedAt(payload.draft_updated_at ?? Date.now());
-      return true;
+      return { ok: true };
     } catch (err) {
-      console.error("[reflect] cloud save failed:", err);
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[reflect] cloud save failed:", msg);
       setDraftStatus("error");
-      return false;
+      return { ok: false, error: msg };
     }
   }, [userId, bookId]);
 
-  // Flush pending draft automatically if user switches apps/tabs on phone!
   useEffect(() => {
     const onVisChange = () => {
       if (document.visibilityState === "hidden" && dirtyRef.current) {
@@ -365,8 +455,9 @@ function BookReflectStudio() {
       setDraftStatus("saving");
       draftTimerRef.current = setTimeout(() => {
         draftTimerRef.current = null;
-        void saveProgress(userId, bookId, { completion_reflection: payload })
+        void saveCompletionReflectionDraft(userId, bookId, payload)
           .then(() => {
+            dirtyRef.current = false;
             setDraftStatus("saved");
             setLastSavedAt(payload.draft_updated_at ?? Date.now());
           })
@@ -379,7 +470,7 @@ function BookReflectStudio() {
     [userId, bookId],
   );
 
-  // Unified vault items (Book Notes + legacy reading_progress.highlights)
+  // Unified vault data
   const legacyHighlights = useMemo(
     () => progress?.highlights ?? [],
     [progress?.highlights],
@@ -423,7 +514,6 @@ function BookReflectStudio() {
       });
   }, [notes, search, filterKind, sortOrder]);
 
-  // Detect which vault items have already been woven into the user's reflection!
   const combinedReflectionLower = useMemo(
     () =>
       `${coreThesis}\n${lessonsLearned}\n${actionCommitments}`.toLowerCase(),
@@ -432,8 +522,12 @@ function BookReflectStudio() {
 
   const isTextCaptured = useCallback(
     (quote?: string | null, body?: string | null) => {
-      const probe = (quote?.trim() || body?.trim() || "").slice(0, 36).toLowerCase();
-      return probe.length >= 12 && combinedReflectionLower.includes(probe);
+      const qProbe = (quote?.trim() || "").slice(0, 32).toLowerCase();
+      const bProbe = (body?.trim() || "").slice(0, 32).toLowerCase();
+      return (
+        (qProbe.length >= 12 && combinedReflectionLower.includes(qProbe)) ||
+        (bProbe.length >= 12 && combinedReflectionLower.includes(bProbe))
+      );
     },
     [combinedReflectionLower],
   );
@@ -450,86 +544,102 @@ function BookReflectStudio() {
     return c;
   }, [notes, legacyHighlights, isTextCaptured]);
 
-  const highlightCount = useMemo(
-    () =>
-      notes.filter(
-        (n) =>
-          n.type === "highlight" ||
-          n.box ||
-          n.underline ||
-          Boolean(n.quote?.trim()),
-      ).length + legacyHighlights.length,
-    [notes, legacyHighlights.length],
-  );
-  const personalNoteCount = useMemo(
-    () => notes.filter((n) => Boolean(n.body?.trim())).length,
-    [notes],
-  );
-
   const totalChars = lessonsLearned.trim().length;
   const wordCount = lessonsLearned.trim()
     ? lessonsLearned.trim().split(/\s+/).length
     : 0;
-  const unlockPct = Math.min(100, Math.round((totalChars / MIN_LESSONS_CHARS) * 100));
+  const unlockPct = Math.min(
+    100,
+    Math.round((totalChars / MIN_LESSONS_CHARS) * 100),
+  );
   const isAlreadyCompleted = Boolean(progress?.completion_reflection?.completed_at);
   const canSubmit = totalChars >= MIN_LESSONS_CHARS;
   const totalMinutes = Math.round(progress?.total_minutes_spent ?? 0);
 
-  // Quick-capture helpers from Vault -> Write Canvas
-  const captureToSection = (
-    target: "thesis" | "lessons" | "actions",
-    text: string,
-    page?: number | null,
-  ) => {
-    const cleaned = text.trim();
-    if (!cleaned) return;
-    const prefix = page ? `[p.${page}] ` : "";
-    if (target === "thesis") {
-      const next = coreThesis.trim()
-        ? `${coreThesis.trim()}\n${cleaned}`
-        : cleaned;
-      setCoreThesis(next);
-      scheduleAutoSave({
-        coreThesis: next,
-        lessonsLearned,
-        actionCommitments,
-        rating,
-      });
-      showToast("Added to Core Thesis ✓");
-    } else if (target === "actions") {
-      const line = `• ${cleaned}`;
-      const next = actionCommitments.trim()
-        ? `${actionCommitments.trim()}\n${line}`
-        : line;
-      setActionCommitments(next);
-      scheduleAutoSave({
-        coreThesis,
-        lessonsLearned,
-        actionCommitments: next,
-        rating,
-      });
-      showToast("Added to Action Commitments ✓");
-    } else {
-      const line = `• ${prefix}${cleaned}`;
+  // Capture text cleanly from Vault -> Writing Canvas
+  const captureToSection = useCallback(
+    (
+      target: "thesis" | "lessons" | "actions",
+      text: string,
+      page?: number | null,
+      toastOverride?: string,
+    ) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+      const prefix = page ? `[p.${page}] ` : "";
+      if (target === "thesis") {
+        const next = coreThesis.trim()
+          ? `${coreThesis.trim()}\n${cleaned}`
+          : cleaned;
+        setCoreThesis(next);
+        scheduleAutoSave({
+          coreThesis: next,
+          lessonsLearned,
+          actionCommitments,
+          rating,
+        });
+        showToast(toastOverride ?? "Added to Core Idea ✓");
+      } else if (target === "actions") {
+        const line = `• ${cleaned}`;
+        const next = actionCommitments.trim()
+          ? `${actionCommitments.trim()}\n${line}`
+          : line;
+        setActionCommitments(next);
+        scheduleAutoSave({
+          coreThesis,
+          lessonsLearned,
+          actionCommitments: next,
+          rating,
+        });
+        showToast(toastOverride ?? "Added to Action Commitments ✓");
+      } else {
+        const block = `${prefix}${cleaned}`;
+        const next = lessonsLearned.trim()
+          ? `${lessonsLearned.trimEnd()}\n\n${block}`
+          : block;
+        setLessonsLearned(next);
+        if (errorMsg) setErrorMsg(null);
+        scheduleAutoSave({
+          coreThesis,
+          lessonsLearned: next,
+          actionCommitments,
+          rating,
+        });
+        showToast(toastOverride ?? "Added to Everything You Learned ✓");
+      }
+    },
+    [
+      coreThesis,
+      lessonsLearned,
+      actionCommitments,
+      rating,
+      errorMsg,
+      scheduleAutoSave,
+      showToast,
+    ],
+  );
+
+  // Insert formatting token cleanly at cursor inside Lessons editor (NO scroll jump!)
+  const insertAtLessonsCursor = (snippet: string) => {
+    const el = lessonsRef.current;
+    if (!el) {
       const next = lessonsLearned.trim()
-        ? `${lessonsLearned.trim()}\n${line}`
-        : line;
+        ? `${lessonsLearned.trimEnd()}${snippet}`
+        : snippet.trimStart();
       setLessonsLearned(next);
-      if (errorMsg) setErrorMsg(null);
       scheduleAutoSave({
         coreThesis,
         lessonsLearned: next,
         actionCommitments,
         rating,
       });
-      showToast("Added to Everything You Learned ✓");
+      return;
     }
-  };
-
-  const insertStarter = (snippet: string) => {
-    const next = lessonsLearned.trim()
-      ? `${lessonsLearned.trimEnd()}${snippet}`
-      : snippet.trimStart();
+    const start = el.selectionStart ?? lessonsLearned.length;
+    const end = el.selectionEnd ?? lessonsLearned.length;
+    const before = lessonsLearned.slice(0, start);
+    const after = lessonsLearned.slice(end);
+    const next = `${before}${snippet}${after}`;
     setLessonsLearned(next);
     if (errorMsg) setErrorMsg(null);
     scheduleAutoSave({
@@ -538,27 +648,169 @@ function BookReflectStudio() {
       actionCommitments,
       rating,
     });
-    setTimeout(() => {
-      const el = lessonsRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(next.length, next.length);
+    const nextPos = start + snippet.length;
+    requestAnimationFrame(() => {
+      el.focus({ preventScroll: true });
+      el.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  // Save inline note directly on a `book_notes` highlight card (optionally also send to Writing!)
+  const handleSaveCardNote = async (
+    note: Note,
+    alsoSendToWriting: boolean,
+  ) => {
+    const trimmed = editingCardDraft.trim();
+    setSavingCardNote(true);
+    try {
+      await updateNote(note.id, { body: trimmed });
+      setEditingCardKey(null);
+      setEditingCardDraft("");
+      if (alsoSendToWriting) {
+        const combined = note.quote?.trim()
+          ? `“${note.quote.trim()}”\n→ ${trimmed}`
+          : trimmed;
+        captureToSection(
+          "lessons",
+          combined,
+          note.anchor?.page,
+          "Note saved & added to your writing ✓",
+        );
+      } else {
+        showToast("Note saved on highlight ✓");
       }
-    }, 30);
+    } catch {
+      showToast("Could not save note — please try again.");
+    } finally {
+      setSavingCardNote(false);
+    }
+  };
+
+  // Save inline note on a legacy highlight (promotes into `book_notes` so it lives permanently!)
+  const handleSaveLegacyHighlightNote = async (
+    hl: Highlight,
+    alsoSendToWriting: boolean,
+  ) => {
+    if (!userId || !book) return;
+    const trimmed = editingCardDraft.trim();
+    if (!trimmed) return;
+    setSavingCardNote(true);
+    try {
+      await createNote(userId, book.id, {
+        type: "insight",
+        color: "#E8C766",
+        quote: hl.text,
+        body: trimmed,
+        done: null,
+        life_domain: book.life_domains?.[0] ?? null,
+        anchor: { ...emptyAnchor("pdf"), page: hl.page ?? null },
+      });
+      setEditingCardKey(null);
+      setEditingCardDraft("");
+      if (alsoSendToWriting) {
+        captureToSection(
+          "lessons",
+          `“${hl.text.trim()}”\n→ ${trimmed}`,
+          hl.page,
+          "Note saved & added to your writing ✓",
+        );
+      } else {
+        showToast("Note saved to book notebook ✓");
+      }
+    } catch {
+      showToast("Could not save note — please try again.");
+    } finally {
+      setSavingCardNote(false);
+    }
+  };
+
+  // Create standalone note directly from Vault header
+  const handleCreateVaultNote = async (alsoSendToWriting: boolean) => {
+    if (!userId || !book || !newVaultNoteBody.trim() || savingNewVaultNote) {
+      return;
+    }
+    const body = newVaultNoteBody.trim();
+    const pg = Number(newVaultNotePage) > 0 ? Number(newVaultNotePage) : null;
+    setSavingNewVaultNote(true);
+    try {
+      await createNote(userId, book.id, {
+        type: "reflection",
+        color: "#E8C766",
+        quote: "",
+        body,
+        done: null,
+        life_domain: book.life_domains?.[0] ?? null,
+        anchor: { ...emptyAnchor("manual"), page: pg },
+      });
+      setNewVaultNoteBody("");
+      setNewVaultNotePage("");
+      setNewVaultNoteOpen(false);
+      if (alsoSendToWriting) {
+        captureToSection(
+          "lessons",
+          body,
+          pg,
+          "Note saved & added to your writing ✓",
+        );
+      } else {
+        showToast("Note added to book vault ✓");
+      }
+    } catch {
+      showToast("Could not add note.");
+    } finally {
+      setSavingNewVaultNote(false);
+    }
+  };
+
+  const handleAddQuickAction = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = quickActionLine.trim();
+    if (!cleaned) return;
+    const next = actionCommitments.trim()
+      ? `${actionCommitments.trimEnd()}\n• ${cleaned}`
+      : `• ${cleaned}`;
+    setActionCommitments(next);
+    setQuickActionLine("");
+    scheduleAutoSave({
+      coreThesis,
+      lessonsLearned,
+      actionCommitments: next,
+      rating,
+    });
+    showToast("Commitment added ✓");
   };
 
   const handleSaveDraftClick = async () => {
-    if (savingExplicit) return;
+    if (savingExplicit || exitingHref) return;
+    setErrorMsg(null);
     setSavingExplicit(true);
-    const ok = await flushCloudDraft();
+    const res = await flushCloudDraft();
     setSavingExplicit(false);
-    if (ok) {
-      showToast("Reflection draft saved to cloud & device ✓");
+    if (res.ok) {
+      setJustSavedFlash(true);
+      showToast("Draft saved to cloud & device ✓");
+      setTimeout(() => setJustSavedFlash(false), 2400);
     } else {
       setErrorMsg(
-        "Saved on this device, but cloud sync hit a brief hiccup — try Save Draft again.",
+        `Saved safely on this device, but cloud sync reported: ${res.error || "network error"} — tap Save Draft to retry.`,
       );
     }
+  };
+
+  /** Always flushes any pending draft to Firestore & device BEFORE exiting so nothing is ever lost! */
+  const handleExitTo = async (href: string) => {
+    if (exitingHref || submitting) return;
+    const hasDraft = hasAnyReflectionText({
+      core_thesis: latestStateRef.current.coreThesis,
+      lessons_learned: latestStateRef.current.lessonsLearned,
+      action_commitments: latestStateRef.current.actionCommitments,
+    });
+    if (dirtyRef.current || draftStatus === "saving" || (hasDraft && draftStatus !== "saved")) {
+      setExitingHref(href);
+      await flushCloudDraft();
+      setExitingHref(null);
+    }
+    router.push(href);
   };
 
   const handleToggleStar = async (note: Note) => {
@@ -573,7 +825,7 @@ function BookReflectStudio() {
       `# ${book.title}`,
       book.authors?.length ? `*By ${book.authors.join(", ")}*` : "",
       "",
-      "## Core Thesis",
+      "## Core Idea",
       coreThesis.trim() || "—",
       "",
       "## Everything I Learned",
@@ -599,7 +851,7 @@ function BookReflectStudio() {
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
       setCopiedAll(true);
-      showToast("Copied full synthesis + highlights as Markdown ✓");
+      showToast("Copied Markdown synthesis + highlights ✓");
       setTimeout(() => setCopiedAll(false), 1800);
     } catch {}
   };
@@ -607,11 +859,11 @@ function BookReflectStudio() {
   const handleSubmit = async () => {
     if (!book || !userId || submitting) return;
     if (!canSubmit) {
-      setMobileTab("write");
+      switchMobileTab("write");
       setErrorMsg(
         `Write at least ${MIN_LESSONS_CHARS} characters under "Everything You Learned" to unlock 100% completion.`,
       );
-      lessonsRef.current?.focus();
+      requestAnimationFrame(() => lessonsRef.current?.focus());
       return;
     }
     if (draftTimerRef.current) {
@@ -671,10 +923,10 @@ function BookReflectStudio() {
 
   if (book === undefined) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-parchment-50">
+      <div className="flex h-[100dvh] items-center justify-center bg-parchment-50">
         <div className="flex items-center gap-2.5 text-sm text-ink-500">
           <Loader2 size={18} className="animate-spin text-oxblood-600" />
-          Preparing your reflection studio…
+          Opening Reflection Studio…
         </div>
       </div>
     );
@@ -690,27 +942,26 @@ function BookReflectStudio() {
           : "Saved"
         : draftStatus === "error"
           ? "Saved on device"
-          : "Draft ready";
+          : "Ready";
 
   return (
-    <div className="flex min-h-screen flex-col bg-parchment-50 text-ink-900">
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-parchment-50 text-ink-900">
       {/* ================================================================= */}
-      {/* STICKY STUDIO TOP BAR                                             */}
+      {/* CALM EDITORIAL TOP BAR                                            */}
       {/* ================================================================= */}
-      <header className="sticky top-0 z-30 border-b ml-hairline bg-surface/95 backdrop-blur-md">
+      <header className="z-30 shrink-0 border-b ml-hairline bg-surface/95 backdrop-blur-md">
         <div className="mx-auto flex h-14 max-w-[1440px] items-center justify-between gap-2 px-3 sm:px-5">
-          {/* Left: Back + Book Title */}
+          {/* Left: Back (Awaits Save Before Exiting!) + Title + Save State */}
           <div className="flex min-w-0 items-center gap-2.5">
-            <Link
-              href={`/book/${book.id}`}
-              onClick={() => {
-                if (dirtyRef.current) void flushCloudDraft();
-              }}
-              className="inline-flex shrink-0 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-parchment-100"
+            <button
+              type="button"
+              disabled={exitingHref !== null}
+              onClick={() => void handleExitTo(`/book/${book.id}`)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-parchment-100 disabled:opacity-50"
             >
               <ArrowLeft size={14} />
-              <span className="hidden sm:inline">Book</span>
-            </Link>
+              <span>{exitingHref ? "Saving…" : "Exit"}</span>
+            </button>
 
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -725,10 +976,10 @@ function BookReflectStudio() {
                       : "bg-amber-500/15 text-amber-800 dark:text-amber-300")
                   }
                 >
-                  {isAlreadyCompleted ? "🏆 100% Mastered" : "95% · Reflection"}
+                  {isAlreadyCompleted ? "100% Mastered" : "Reflection Studio"}
                 </span>
               </div>
-              <p className="flex items-center gap-1.5 text-[10.5px] text-ink-500">
+              <p className="flex items-center gap-1.5 text-[11px] text-ink-500">
                 <span
                   className={
                     "inline-block h-1.5 w-1.5 rounded-full " +
@@ -742,30 +993,27 @@ function BookReflectStudio() {
                   }
                 />
                 <span>{saveLabel}</span>
-                <span className="hidden sm:inline">
-                  · {wordCount} {wordCount === 1 ? "word" : "words"}
-                </span>
+                <span>· {wordCount}w</span>
               </p>
             </div>
           </div>
 
-          {/* Right: Studio Controls */}
+          {/* Right: Controls */}
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={() => setDesktopVaultOpen((v) => !v)}
               className="hidden items-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-parchment-100 lg:inline-flex"
-              title={desktopVaultOpen ? "Hide Highlights Vault (Zen Mode)" : "Show Highlights Vault"}
             >
               {desktopVaultOpen ? (
                 <>
                   <PanelLeftClose size={14} />
-                  Zen Mode
+                  Zen Writing
                 </>
               ) : (
                 <>
                   <PanelLeftOpen size={14} />
-                  Vault ({totalVaultCount})
+                  Highlights ({totalVaultCount})
                 </>
               )}
             </button>
@@ -773,7 +1021,7 @@ function BookReflectStudio() {
             <button
               type="button"
               onClick={() => void handleCopyMarkdown()}
-              title="Copy Reflection + Highlights as Markdown"
+              title="Copy reflection + highlights as Markdown"
               className="inline-flex items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-parchment-100"
             >
               {copiedAll ? (
@@ -788,12 +1036,17 @@ function BookReflectStudio() {
 
             <button
               type="button"
-              disabled={savingExplicit}
+              disabled={savingExplicit || exitingHref !== null}
               onClick={() => void handleSaveDraftClick()}
-              className="hidden items-center gap-1.5 rounded-xl border ml-hairline bg-surface px-3 py-1.5 text-xs font-semibold text-ink-800 hover:bg-parchment-100 disabled:opacity-50 lg:inline-flex"
+              className={
+                "hidden items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 lg:inline-flex " +
+                (justSavedFlash
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "ml-hairline bg-surface text-ink-800 hover:bg-parchment-100")
+              }
             >
-              <Save size={13} />
-              {savingExplicit ? "Saving…" : "Save Draft"}
+              {justSavedFlash ? <Check size={13} /> : <Save size={13} />}
+              {savingExplicit ? "Saving…" : justSavedFlash ? "Saved!" : "Save Draft"}
             </button>
 
             <button
@@ -818,13 +1071,13 @@ function BookReflectStudio() {
         </div>
 
         {/* =============================================================== */}
-        {/* MOBILE SEGMENTED SWITCHER (ZERO ENDLESS SCROLLING!)             */}
+        {/* MOBILE 2-TAB SEGMENTED SWITCHER (SCROLL-MEMORY PRESERVED!)      */}
         {/* =============================================================== */}
         <div className="border-t ml-hairline bg-parchment-50/90 px-3 py-2 lg:hidden">
-          <div className="mx-auto grid max-w-xl grid-cols-2 gap-1 rounded-xl bg-parchment-200/70 p-1">
+          <div className="mx-auto grid max-w-xl grid-cols-2 gap-1 rounded-xl bg-parchment-200/75 p-1">
             <button
               type="button"
-              onClick={() => setMobileTab("write")}
+              onClick={() => switchMobileTab("write")}
               className={
                 "flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all " +
                 (mobileTab === "write"
@@ -833,7 +1086,7 @@ function BookReflectStudio() {
               }
             >
               <PenLine size={13} className="text-oxblood-600" />
-              Write Reflection
+              Write
               {wordCount > 0 && (
                 <span className="rounded-full bg-oxblood-50 px-1.5 py-0.5 font-mono text-[10px] font-bold text-oxblood-700">
                   {wordCount}w
@@ -842,7 +1095,7 @@ function BookReflectStudio() {
             </button>
             <button
               type="button"
-              onClick={() => setMobileTab("vault")}
+              onClick={() => switchMobileTab("vault")}
               className={
                 "flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all " +
                 (mobileTab === "vault"
@@ -851,16 +1104,16 @@ function BookReflectStudio() {
               }
             >
               <Highlighter size={13} className="text-amber-600" />
-              Notes &amp; Highlights ({totalVaultCount})
+              Highlights &amp; Notes ({totalVaultCount})
             </button>
           </div>
         </div>
       </header>
 
-      {/* Subtle Floating Toast */}
+      {/* Top-Anchored Toast Feedback (NEVER hidden behind mobile keyboard!) */}
       {toast && (
-        <div className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 lg:bottom-6">
-          <div className="flex items-center gap-2 rounded-full border border-forest-600/30 bg-ink-900 px-4 py-2 text-xs font-semibold text-white shadow-paper-lg">
+        <div className="pointer-events-none fixed left-1/2 top-16 z-50 -translate-x-1/2">
+          <div className="flex items-center gap-2 whitespace-nowrap rounded-full border border-forest-600/30 bg-ink-900 px-4 py-2 text-xs font-semibold text-white shadow-paper-lg">
             <CheckCircle2 size={14} className="text-emerald-400" />
             {toast}
           </div>
@@ -868,150 +1121,205 @@ function BookReflectStudio() {
       )}
 
       {/* ================================================================= */}
-      {/* MAIN WORKSPACE: SPLIT STUDIO (DESKTOP) / TABBED CANVAS (MOBILE)   */}
+      {/* INDEPENDENT SCROLLING DUAL-PANE STUDIO                            */}
       {/* ================================================================= */}
-      <div className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col lg:grid lg:h-[calc(100vh-56px)] lg:grid-cols-12 lg:overflow-hidden">
+      <div className="mx-auto flex min-h-0 w-full max-w-[1440px] flex-1 lg:grid lg:grid-cols-12">
         {/* =============================================================== */}
-        {/* LEFT PANE: BOOK HIGHLIGHTS, BOXES & NOTES VAULT                 */}
+        {/* LEFT PANE: BOOK HIGHLIGHTS & NOTES VAULT                        */}
         {/* =============================================================== */}
         <aside
           className={
-            "flex-col border-r ml-hairline bg-parchment-50/70 lg:h-full lg:overflow-hidden " +
-            (mobileTab === "vault" ? "flex pb-24 lg:pb-0 " : "hidden ") +
+            "min-h-0 flex-1 flex-col border-r ml-hairline bg-parchment-50/80 " +
+            (mobileTab === "vault" ? "flex " : "hidden ") +
             (desktopVaultOpen ? "lg:col-span-5 lg:flex" : "lg:hidden")
           }
         >
-          {/* Sticky Vault Controls */}
-          <div className="shrink-0 space-y-3 border-b ml-hairline bg-surface/80 p-4 backdrop-blur-sm">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-xs font-bold uppercase tracking-wider text-ink-800">
-                  Your Book Vault
-                </h2>
-                <p className="text-[11px] text-ink-500">
-                  Tap <strong>+ Lesson</strong> or <strong>+ Action</strong> to pull ideas straight into your reflection.
-                </p>
+          {/* Compact, High-Density Vault Toolbar (leaves 80%+ screen for actual highlights!) */}
+          <div className="shrink-0 space-y-2.5 border-b ml-hairline bg-surface/90 px-3.5 py-3 backdrop-blur-sm sm:px-4">
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search
+                  size={14}
+                  className="pointer-events-none absolute left-3 top-2.5 text-ink-400"
+                />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search highlights, notes, chapters…"
+                  className="w-full rounded-xl border ml-hairline bg-parchment-50 py-2 pl-9 pr-3 text-xs text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600 focus:bg-surface focus:outline-none"
+                />
               </div>
+
               <button
                 type="button"
                 onClick={() =>
                   setSortOrder((s) => (s === "page" ? "newest" : "page"))
                 }
-                className="shrink-0 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                className="shrink-0 rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-2 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                title="Change sort order"
               >
-                {sortOrder === "page" ? "Sort: Page" : "Sort: Newest"}
+                {sortOrder === "page" ? "Page" : "Newest"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setNewVaultNoteOpen((v) => !v)}
+                className={
+                  "inline-flex shrink-0 items-center gap-1 rounded-xl border px-2.5 py-2 text-[11px] font-semibold transition-colors " +
+                  (newVaultNoteOpen
+                    ? "border-oxblood-600 bg-oxblood-600 text-white"
+                    : "border-oxblood-600/30 bg-oxblood-50 text-oxblood-700 hover:bg-oxblood-100")
+                }
+              >
+                <Plus size={12} />
+                Note
               </button>
             </div>
 
-            {/* Compact 3-Metric Strip */}
-            <div className="grid grid-cols-3 gap-2">
-              <div className="rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-2 text-center">
-                <p className="font-mono text-sm font-bold text-ink-900">
-                  {highlightCount}
-                </p>
-                <p className="text-[10px] text-ink-500">Highlights</p>
+            {/* Inline Quick-Create Note Drawer inside Vault */}
+            {newVaultNoteOpen && (
+              <div className="space-y-2 rounded-xl border border-oxblood-600/25 bg-parchment-50 p-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-ink-800">
+                    New Note for {book.title}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={newVaultNotePage}
+                    onChange={(e) => setNewVaultNotePage(e.target.value)}
+                    placeholder="Page #"
+                    className="w-20 rounded-lg border ml-hairline bg-surface px-2 py-1 text-[11px] text-ink-800 focus:border-oxblood-600 focus:outline-none"
+                  />
+                </div>
+                <textarea
+                  rows={2}
+                  value={newVaultNoteBody}
+                  onChange={(e) => setNewVaultNoteBody(e.target.value)}
+                  placeholder="Write an insight, thought, or question about this book…"
+                  className="w-full resize-none rounded-xl border ml-hairline bg-surface px-3 py-2 text-[14px] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600 focus:outline-none"
+                />
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewVaultNoteOpen(false)}
+                    className="rounded-lg px-2.5 py-1 text-[11px] font-semibold text-ink-500 hover:bg-parchment-200/60"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingNewVaultNote || !newVaultNoteBody.trim()}
+                    onClick={() => void handleCreateVaultNote(false)}
+                    className="rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink-800 hover:bg-parchment-100 disabled:opacity-45"
+                  >
+                    Save to Vault
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingNewVaultNote || !newVaultNoteBody.trim()}
+                    onClick={() => void handleCreateVaultNote(true)}
+                    className="rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-oxblood-700 disabled:opacity-45"
+                  >
+                    Save &amp; Add to Writing →
+                  </button>
+                </div>
               </div>
-              <div className="rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-2 text-center">
-                <p className="font-mono text-sm font-bold text-ink-900">
-                  {personalNoteCount}
-                </p>
-                <p className="text-[10px] text-ink-500">Notes</p>
-              </div>
-              <div className="rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-2 text-center">
-                <p className="font-mono text-sm font-bold text-forest-700">
-                  {capturedCount}/{totalVaultCount}
-                </p>
-                <p className="text-[10px] text-ink-500">Captured</p>
-              </div>
-            </div>
+            )}
 
-            {/* Search */}
-            <div className="relative">
-              <Search
-                size={14}
-                className="pointer-events-none absolute left-3 top-2.5 text-ink-400"
-              />
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search quotes, notes, chapters…"
-                className="w-full rounded-xl border ml-hairline bg-parchment-50 py-2 pl-9 pr-3 text-xs text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600 focus:bg-surface focus:outline-none"
-              />
-            </div>
-
-            {/* Filter Pills */}
-            <div className="flex gap-1.5 overflow-x-auto pb-0.5">
-              {(
-                [
-                  { id: "all", label: `All (${totalVaultCount})` },
-                  { id: "starred", label: "★ Starred" },
-                  { id: "highlights", label: "Highlights" },
-                  { id: "box", label: "Boxes" },
-                  { id: "notes", label: "Notes" },
-                  { id: "actions", label: "Actions" },
-                ] as const
-              ).map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setFilterKind(f.id)}
-                  className={
-                    "shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors " +
-                    (filterKind === f.id
-                      ? "border-transparent bg-oxblood-600 text-white"
-                      : "ml-hairline bg-surface text-ink-700 hover:bg-parchment-100")
-                  }
-                >
-                  {f.label}
-                </button>
-              ))}
+            {/* Filter Chips + Captured Counter */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex gap-1.5 overflow-x-auto pb-0.5">
+                {(
+                  [
+                    { id: "all", label: `All (${totalVaultCount})` },
+                    { id: "starred", label: "★ Starred" },
+                    { id: "highlights", label: "Highlights" },
+                    { id: "box", label: "Boxes" },
+                    { id: "notes", label: "My Notes" },
+                    { id: "actions", label: "Actions" },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setFilterKind(f.id)}
+                    className={
+                      "shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors " +
+                      (filterKind === f.id
+                        ? "border-transparent bg-ink-900 text-surface"
+                        : "ml-hairline bg-surface text-ink-600 hover:bg-parchment-100")
+                    }
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              {capturedCount > 0 && (
+                <span className="hidden shrink-0 font-mono text-[10.5px] font-semibold text-forest-700 sm:inline">
+                  {capturedCount} used
+                </span>
+              )}
             </div>
           </div>
 
-          {/* Scrollable Vault Cards */}
-          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          {/* Independently Scrollable Vault List (Scroll Position Preserved!) */}
+          <div
+            ref={vaultScrollContainerRef}
+            onScroll={(e) => {
+              savedVaultScrollRef.current = e.currentTarget.scrollTop;
+            }}
+            className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3.5 pb-28 sm:p-4 lg:pb-10"
+          >
             {filteredNotes.length === 0 &&
             (filterKind !== "all" || legacyHighlights.length === 0) ? (
               <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed ml-hairline bg-surface/60 px-6 py-12 text-center">
-                <Highlighter size={24} className="mb-2 text-ink-400 opacity-50" />
+                <Highlighter
+                  size={24}
+                  className="mb-2 text-ink-400 opacity-50"
+                />
                 <p className="text-sm font-semibold text-ink-700">
                   No matching highlights or notes
                 </p>
                 <p className="mt-1 text-xs text-ink-500">
-                  Try clearing your search or switching filters, or write freely on your Reflection Canvas.
+                  Clear your filter or tap <strong>+ Note</strong> above to capture a fresh thought.
                 </p>
               </div>
             ) : (
               <>
                 {filteredNotes.map((n) => {
+                  const cardKey = `note:${n.id}`;
+                  const isEditingThis = editingCardKey === cardKey;
                   const captured = isTextCaptured(n.quote, n.body);
                   const isLong =
                     (n.quote?.length ?? 0) > 280 || (n.body?.length ?? 0) > 280;
                   const expanded = expandedIds.has(n.id);
                   const captureText = n.body?.trim()
-                    ? `${n.quote?.trim() ? `"${n.quote.trim()}" — ` : ""}${n.body.trim()}`
-                    : (n.quote ?? "");
+                    ? n.quote?.trim()
+                      ? `“${n.quote.trim()}”\n→ ${n.body.trim()}`
+                      : n.body.trim()
+                    : `“${(n.quote ?? "").trim()}”`;
 
                   return (
                     <article
                       key={n.id}
                       className={
-                        "relative overflow-hidden rounded-2xl border bg-surface p-3.5 shadow-2xs transition-all " +
+                        "relative overflow-hidden rounded-2xl border bg-surface p-3.5 shadow-2xs transition-colors " +
                         (captured
-                          ? "border-forest-600/35 bg-forest-50/25"
-                          : "ml-hairline hover:border-oxblood-600/25")
+                          ? "border-forest-600/35 bg-forest-50/20"
+                          : "ml-hairline")
                       }
                     >
-                      {/* Highlight Color Bar */}
+                      {/* Highlight Color Accent Stripe */}
                       <span
                         aria-hidden="true"
                         className="absolute bottom-0 left-0 top-0 w-1"
                         style={{ backgroundColor: n.color || "#E8C766" }}
                       />
 
-                      <div className="pl-2">
-                        {/* Card Top Meta */}
+                      <div className="pl-2.5">
+                        {/* Meta Header */}
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-1.5">
                             <span className="rounded-md bg-parchment-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-ink-600">
@@ -1033,10 +1341,10 @@ function BookReflectStudio() {
                             )}
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
+                          <div className="flex shrink-0 items-center gap-1">
                             {captured && (
                               <span className="inline-flex items-center gap-0.5 rounded-full bg-forest-50 px-2 py-0.5 text-[10px] font-bold text-forest-700">
-                                <Check size={10} /> Used
+                                <Check size={10} /> In writing
                               </span>
                             )}
                             <button
@@ -1057,7 +1365,7 @@ function BookReflectStudio() {
                           </div>
                         </div>
 
-                        {/* Quote & Personal Note */}
+                        {/* Author's Quote */}
                         {n.quote?.trim() && (
                           <blockquote
                             className={
@@ -1069,18 +1377,24 @@ function BookReflectStudio() {
                           </blockquote>
                         )}
 
-                        {n.body?.trim() && (
-                          <p
-                            className={
-                              "mt-2 whitespace-pre-wrap text-[13px] leading-relaxed text-ink-900 " +
-                              (!expanded && isLong ? "line-clamp-4" : "")
-                            }
-                          >
-                            {n.body.trim()}
-                          </p>
+                        {/* Reader's Attached Personal Note */}
+                        {!isEditingThis && n.body?.trim() && (
+                          <div className="mt-2.5 rounded-r-xl border-l-2 border-oxblood-600/45 bg-parchment-50/90 px-3 py-2">
+                            <p className="font-mono text-[9.5px] font-bold uppercase tracking-wider text-oxblood-700">
+                              Your Note
+                            </p>
+                            <p
+                              className={
+                                "mt-0.5 whitespace-pre-wrap text-[13px] leading-relaxed text-ink-900 " +
+                                (!expanded && isLong ? "line-clamp-4" : "")
+                              }
+                            >
+                              {n.body.trim()}
+                            </p>
+                          </div>
                         )}
 
-                        {isLong && (
+                        {isLong && !isEditingThis && (
                           <button
                             type="button"
                             onClick={() =>
@@ -1091,7 +1405,7 @@ function BookReflectStudio() {
                                 return next;
                               })
                             }
-                            className="mt-1 inline-flex items-center gap-0.5 text-[11px] font-semibold text-oxblood-700 hover:underline"
+                            className="mt-1.5 inline-flex items-center gap-0.5 text-[11px] font-semibold text-oxblood-700 hover:underline"
                           >
                             {expanded ? (
                               <>
@@ -1105,59 +1419,116 @@ function BookReflectStudio() {
                           </button>
                         )}
 
-                        {/* One-Tap Idea Capture Strip */}
-                        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t ml-hairline pt-2.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              captureToSection("lessons", captureText, n.anchor?.page)
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-oxblood-600/25 bg-oxblood-50/70 px-2.5 py-1 text-[11px] font-semibold text-oxblood-700 hover:bg-oxblood-50"
-                          >
-                            <Plus size={11} /> Lesson
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              captureToSection("actions", captureText, n.anchor?.page)
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border border-forest-600/25 bg-forest-50/70 px-2.5 py-1 text-[11px] font-semibold text-forest-700 hover:bg-forest-50"
-                          >
-                            <Plus size={11} /> Action
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              captureToSection("thesis", captureText, n.anchor?.page)
-                            }
-                            className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
-                          >
-                            <Plus size={11} /> Thesis
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(captureText);
-                              setCopiedCardId(n.id);
-                              setTimeout(() => setCopiedCardId(null), 1400);
-                            }}
-                            className="ml-auto rounded-lg p-1.5 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
-                            title="Copy quote"
-                          >
-                            {copiedCardId === n.id ? (
-                              <Check size={12} className="text-forest-600" />
-                            ) : (
-                              <Copy size={12} />
-                            )}
-                          </button>
-                        </div>
+                        {/* Inline Add / Edit Note Composer right on the Highlight Card! */}
+                        {isEditingThis && (
+                          <div className="mt-2.5 space-y-2 rounded-xl border border-oxblood-600/30 bg-parchment-50 p-2.5">
+                            <textarea
+                              autoFocus
+                              rows={3}
+                              value={editingCardDraft}
+                              onChange={(e) => setEditingCardDraft(e.target.value)}
+                              placeholder="Add your thought, reflection, or application on this highlight…"
+                              className="w-full resize-none rounded-lg border ml-hairline bg-surface px-3 py-2 text-[15px] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600 focus:outline-none"
+                            />
+                            <div className="flex flex-wrap items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCardKey(null);
+                                  setEditingCardDraft("");
+                                }}
+                                className="rounded-lg px-2.5 py-1 text-[11px] font-semibold text-ink-500 hover:bg-parchment-200/70"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingCardNote}
+                                onClick={() => void handleSaveCardNote(n, false)}
+                                className="rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink-800 hover:bg-parchment-100 disabled:opacity-45"
+                              >
+                                {savingCardNote ? "Saving…" : "Save Note"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingCardNote || !editingCardDraft.trim()}
+                                onClick={() => void handleSaveCardNote(n, true)}
+                                className="rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-oxblood-700 disabled:opacity-45"
+                              >
+                                Save &amp; Add to Writing →
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Clean Action Strip */}
+                        {!isEditingThis && (
+                          <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t ml-hairline pt-2.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCardKey(cardKey);
+                                setEditingCardDraft(n.body ?? "");
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                            >
+                              <MessageSquarePlus size={11} />
+                              {n.body?.trim() ? "Edit Note" : "Add Note"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                captureToSection(
+                                  "lessons",
+                                  captureText,
+                                  n.anchor?.page,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-oxblood-600/25 bg-oxblood-50/75 px-2.5 py-1 text-[11px] font-semibold text-oxblood-700 hover:bg-oxblood-50"
+                            >
+                              <Plus size={11} /> Writing
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                captureToSection(
+                                  "actions",
+                                  n.body?.trim() || n.quote?.trim() || "",
+                                  n.anchor?.page,
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-forest-600/25 bg-forest-50/75 px-2.5 py-1 text-[11px] font-semibold text-forest-700 hover:bg-forest-50"
+                            >
+                              <Plus size={11} /> Action
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(captureText);
+                                setCopiedCardId(n.id);
+                                setTimeout(() => setCopiedCardId(null), 1400);
+                              }}
+                              className="ml-auto rounded-lg p-1.5 text-ink-400 hover:bg-parchment-100 hover:text-ink-800"
+                              title="Copy"
+                            >
+                              {copiedCardId === n.id ? (
+                                <Check size={12} className="text-forest-600" />
+                              ) : (
+                                <Copy size={12} />
+                              )}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </article>
                   );
                 })}
 
+                {/* Legacy reading_progress.highlights (also supports Add Note & Send to Writing!) */}
                 {filterKind === "all" &&
                   legacyHighlights.map((h) => {
+                    const cardKey = `legacy:${h.id}`;
+                    const isEditingThis = editingCardKey === cardKey;
                     const captured = isTextCaptured(h.text, h.note);
                     return (
                       <article
@@ -1168,40 +1539,106 @@ function BookReflectStudio() {
                           aria-hidden="true"
                           className="absolute bottom-0 left-0 top-0 w-1 bg-gold-500"
                         />
-                        <div className="pl-2">
+                        <div className="pl-2.5">
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-mono text-[10px] uppercase text-ink-500">
                               Highlight{h.page ? ` · p.${h.page}` : ""}
                             </span>
                             {captured && (
                               <span className="inline-flex items-center gap-0.5 rounded-full bg-forest-50 px-2 py-0.5 text-[10px] font-bold text-forest-700">
-                                <Check size={10} /> Used
+                                <Check size={10} /> In writing
                               </span>
                             )}
                           </div>
                           <blockquote className="mt-2 font-display text-[15px] italic leading-relaxed text-ink-800">
                             “{h.text}”
                           </blockquote>
-                          <div className="mt-3 flex items-center gap-1.5 border-t ml-hairline pt-2.5">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                captureToSection("lessons", h.text, h.page)
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-oxblood-600/25 bg-oxblood-50/70 px-2.5 py-1 text-[11px] font-semibold text-oxblood-700 hover:bg-oxblood-50"
-                            >
-                              <Plus size={11} /> Lesson
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                captureToSection("actions", h.text, h.page)
-                              }
-                              className="inline-flex items-center gap-1 rounded-lg border border-forest-600/25 bg-forest-50/70 px-2.5 py-1 text-[11px] font-semibold text-forest-700 hover:bg-forest-50"
-                            >
-                              <Plus size={11} /> Action
-                            </button>
-                          </div>
+
+                          {isEditingThis ? (
+                            <div className="mt-2.5 space-y-2 rounded-xl border border-oxblood-600/30 bg-parchment-50 p-2.5">
+                              <textarea
+                                autoFocus
+                                rows={3}
+                                value={editingCardDraft}
+                                onChange={(e) =>
+                                  setEditingCardDraft(e.target.value)
+                                }
+                                placeholder="Write your personal note on this highlight…"
+                                className="w-full resize-none rounded-lg border ml-hairline bg-surface px-3 py-2 text-[15px] leading-relaxed text-ink-900 focus:border-oxblood-600 focus:outline-none"
+                              />
+                              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCardKey(null);
+                                    setEditingCardDraft("");
+                                  }}
+                                  className="rounded-lg px-2.5 py-1 text-[11px] font-semibold text-ink-500"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    savingCardNote || !editingCardDraft.trim()
+                                  }
+                                  onClick={() =>
+                                    void handleSaveLegacyHighlightNote(h, false)
+                                  }
+                                  className="rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-[11px] font-semibold text-ink-800"
+                                >
+                                  Save Note
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    savingCardNote || !editingCardDraft.trim()
+                                  }
+                                  onClick={() =>
+                                    void handleSaveLegacyHighlightNote(h, true)
+                                  }
+                                  className="rounded-lg bg-oxblood-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                >
+                                  Save &amp; Add to Writing →
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t ml-hairline pt-2.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCardKey(cardKey);
+                                  setEditingCardDraft(h.note ?? "");
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                              >
+                                <MessageSquarePlus size={11} /> Add Note
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  captureToSection(
+                                    "lessons",
+                                    `“${h.text.trim()}”`,
+                                    h.page,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-oxblood-600/25 bg-oxblood-50/75 px-2.5 py-1 text-[11px] font-semibold text-oxblood-700"
+                              >
+                                <Plus size={11} /> Writing
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  captureToSection("actions", h.text, h.page)
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-forest-600/25 bg-forest-50/75 px-2.5 py-1 text-[11px] font-semibold text-forest-700"
+                              >
+                                <Plus size={11} /> Action
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </article>
                     );
@@ -1212,361 +1649,435 @@ function BookReflectStudio() {
         </aside>
 
         {/* =============================================================== */}
-        {/* RIGHT PANE: CALM EDITORIAL REFLECTION WRITING CANVAS            */}
+        {/* RIGHT PANE: CALM LITERARY REFLECTION JOURNAL SHEET              */}
         {/* =============================================================== */}
         <main
+          ref={writeScrollContainerRef}
+          onScroll={(e) => {
+            savedWriteScrollRef.current = e.currentTarget.scrollTop;
+          }}
           className={
-            "flex-1 overflow-y-auto px-4 pb-32 pt-5 sm:px-7 lg:h-full lg:pb-16 lg:pt-7 " +
+            "min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-44 pt-4 sm:px-7 sm:pt-7 lg:pb-24 " +
             (mobileTab === "write" ? "block " : "hidden lg:block ") +
             (desktopVaultOpen ? "lg:col-span-7" : "lg:col-span-12")
           }
         >
-          <div className="mx-auto max-w-3xl space-y-6">
-            {/* Calm Book Intro Card */}
-            <section className="flex items-start gap-4 rounded-2xl border ml-hairline bg-surface p-4 sm:p-5">
-              <div className="h-20 w-14 shrink-0 overflow-hidden rounded-lg border ml-hairline bg-parchment-200 shadow-sm sm:h-24 sm:w-16">
-                <BookCover
-                  url={book.cover_url}
-                  alt={book.title}
-                  title={book.title}
-                  authors={book.authors}
-                  room={book.rooms?.[0]}
-                />
-              </div>
-              <div className="min-w-0 flex-1">
-                {book.rooms?.[0] && ROOMS[book.rooms[0]] && (
-                  <p className="font-mono text-[10px] uppercase tracking-[0.2em] text-oxblood-700">
-                    {ROOMS[book.rooms[0]].label}
-                  </p>
-                )}
-                <h2 className="mt-0.5 font-display text-xl font-medium leading-tight text-ink-900 sm:text-2xl">
-                  {isAlreadyCompleted
-                    ? "Your Book Mastery Synthesis"
-                    : "Reflect & Capture What Stayed With You"}
-                </h2>
-                <p className="mt-1 text-xs leading-relaxed text-ink-500">
-                  {book.authors?.join(", ")}
-                  {totalMinutes > 0 ? ` · ${totalMinutes} min read` : ""}
-                  {book.page_count ? ` · ${book.page_count} pages` : ""}
-                  {totalVaultCount > 0
-                    ? ` · ${totalVaultCount} highlights & notes`
-                    : ""}
-                </p>
-
-                {/* Mastery Gate Progress Bar */}
-                <div className="mt-3 flex items-center gap-3">
-                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-parchment-200">
-                    <div
-                      className={
-                        "h-full rounded-full transition-all duration-300 " +
-                        (canSubmit ? "bg-forest-600" : "bg-amber-500")
-                      }
-                      style={{ width: `${isAlreadyCompleted ? 100 : unlockPct}%` }}
-                    />
+          <div className="mx-auto max-w-[740px]">
+            {/* Unified Editorial Paper Document Sheet */}
+            <div className="rounded-3xl border ml-hairline bg-surface shadow-paper-sm">
+              {/* Compact Book Masthead */}
+              <div className="flex items-center gap-3.5 border-b ml-hairline px-5 py-4 sm:px-8 sm:py-5">
+                <div className="h-14 w-10 shrink-0 overflow-hidden rounded-md border ml-hairline bg-parchment-200 shadow-xs sm:h-16 sm:w-11">
+                  <BookCover
+                    url={book.cover_url}
+                    alt={book.title}
+                    title={book.title}
+                    authors={book.authors}
+                    room={book.rooms?.[0]}
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {book.rooms?.[0] && ROOMS[book.rooms[0]] && (
+                      <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-oxblood-700">
+                        {ROOMS[book.rooms[0]].label}
+                      </span>
+                    )}
+                    <span className="text-[11px] text-ink-400">
+                      {book.authors?.join(", ")}
+                    </span>
                   </div>
-                  <span
-                    className={
-                      "shrink-0 font-mono text-[11px] font-semibold " +
-                      (canSubmit ? "text-forest-700" : "text-ink-500")
-                    }
-                  >
+                  <h2 className="mt-0.5 font-display text-lg font-medium leading-snug text-ink-900 sm:text-2xl">
                     {isAlreadyCompleted
-                      ? "100% Completed ✓"
-                      : canSubmit
-                        ? "Ready to unlock 100% ✓"
-                        : `${totalChars}/${MIN_LESSONS_CHARS} chars`}
-                  </span>
+                      ? "Book Mastery Synthesis"
+                      : "Reflection & Takeaways"}
+                  </h2>
+                  <div className="mt-1.5 flex items-center gap-2.5">
+                    <div className="h-1.5 max-w-[160px] flex-1 overflow-hidden rounded-full bg-parchment-200">
+                      <div
+                        className={
+                          "h-full rounded-full transition-all duration-300 " +
+                          (canSubmit ? "bg-forest-600" : "bg-amber-500")
+                        }
+                        style={{
+                          width: `${isAlreadyCompleted ? 100 : unlockPct}%`,
+                        }}
+                      />
+                    </div>
+                    <span
+                      className={
+                        "font-mono text-[10.5px] font-semibold " +
+                        (canSubmit ? "text-forest-700" : "text-ink-500")
+                      }
+                    >
+                      {isAlreadyCompleted
+                        ? "100% Mastered ✓"
+                        : canSubmit
+                          ? "Ready to unlock 100% ✓"
+                          : `${totalChars}/${MIN_LESSONS_CHARS} chars`}
+                    </span>
+                    {totalMinutes > 0 && (
+                      <span className="hidden font-mono text-[10.5px] text-ink-400 sm:inline">
+                        · {totalMinutes}m read
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
-            </section>
 
-            {/* Mobile Quick Jump to Highlights Vault */}
-            {totalVaultCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setMobileTab("vault")}
-                className="flex w-full items-center justify-between rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-left text-xs font-semibold text-amber-900 dark:text-amber-200 lg:hidden"
-              >
-                <span className="flex items-center gap-2">
-                  <Bookmark size={14} className="text-amber-600" />
-                  Browse your {totalVaultCount} highlights &amp; notes ({capturedCount} captured)
-                </span>
-                <span>Open →</span>
-              </button>
-            )}
+              {errorMsg && (
+                <div className="mx-5 mt-4 rounded-xl border border-oxblood-600/30 bg-oxblood-50 px-4 py-2.5 text-xs font-medium text-oxblood-700 sm:mx-8">
+                  {errorMsg}
+                </div>
+              )}
 
-            {errorMsg && (
-              <div className="rounded-2xl border border-oxblood-600/30 bg-oxblood-50 px-4 py-3 text-xs font-medium text-oxblood-700">
-                {errorMsg}
-              </div>
-            )}
-
-            {/* =========================================================== */}
-            {/* SECTION 1: CORE THESIS / BIG IDEA                           */}
-            {/* =========================================================== */}
-            <section className="rounded-2xl border ml-hairline bg-surface p-5 shadow-2xs sm:p-6">
-              <div className="flex items-start justify-between gap-3">
-                <div>
+              {/* ========================================================= */}
+              {/* 01 · CORE THESIS / BIG IDEA                               */}
+              {/* ========================================================= */}
+              <section className="border-b ml-hairline px-5 py-6 sm:px-8 sm:py-7">
+                <div className="flex items-baseline justify-between gap-2">
                   <label
                     htmlFor="reflect-thesis"
-                    className="flex items-center gap-2 font-display text-lg font-medium text-ink-900"
+                    className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-ink-500"
                   >
-                    <Lightbulb size={17} className="text-amber-500" />
-                    1. Core Thesis &amp; Big Idea
+                    01 · Core Idea
                   </label>
-                  <p className="mt-0.5 text-xs text-ink-500">
-                    In 1–2 sentences, what is the central message of this book in your own words?
-                  </p>
+                  <span className="text-[11px] text-ink-400">Optional</span>
                 </div>
-                <span className="shrink-0 rounded-full bg-parchment-100 px-2 py-0.5 text-[10px] font-medium text-ink-500">
-                  Optional
-                </span>
-              </div>
+                <p className="mt-1 text-xs text-ink-500">
+                  In 1–2 sentences, what is the central message of this book in your own words?
+                </p>
 
-              <AutoTextarea
-                id="reflect-thesis"
-                textareaRef={thesisRef}
-                minHeight={84}
-                value={coreThesis}
-                onChange={(v) => {
-                  setCoreThesis(v);
-                  scheduleAutoSave({
-                    coreThesis: v,
-                    lessonsLearned,
-                    actionCommitments,
-                    rating,
-                  });
-                }}
-                placeholder="If a friend asked what this book is really about, how would you summarize it?"
-                className="mt-3.5 w-full resize-none rounded-xl border ml-hairline bg-parchment-50/70 px-4 py-3 text-[15px] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600/60 focus:bg-surface focus:outline-none"
-              />
-            </section>
+                <div className="mt-3 rounded-2xl border ml-hairline bg-parchment-50/60 transition-colors focus-within:border-oxblood-600/45 focus-within:bg-surface">
+                  <EditorialTextarea
+                    id="reflect-thesis"
+                    textareaRef={thesisRef}
+                    minHeight={76}
+                    value={coreThesis}
+                    onChange={(v) => {
+                      setCoreThesis(v);
+                      scheduleAutoSave({
+                        coreThesis: v,
+                        lessonsLearned,
+                        actionCommitments,
+                        rating,
+                      });
+                    }}
+                    placeholder="What is the big idea you'd tell a friend?"
+                    className="bg-transparent px-4 py-3 text-[16px] leading-[1.65] text-ink-900 placeholder:text-ink-400 focus:outline-none"
+                  />
+                </div>
+              </section>
 
-            {/* =========================================================== */}
-            {/* SECTION 2: EVERYTHING YOU LEARNED (MAIN WRITING CANVAS)     */}
-            {/* =========================================================== */}
-            <section className="rounded-2xl border ml-hairline bg-surface p-5 shadow-2xs sm:p-6">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div>
+              {/* ========================================================= */}
+              {/* 02 · EVERYTHING YOU LEARNED (CENTERPIECE CANVAS)          */}
+              {/* ========================================================= */}
+              <section className="border-b ml-hairline px-5 py-6 sm:px-8 sm:py-7">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
                   <label
                     htmlFor="reflect-lessons"
-                    className="flex items-center gap-2 font-display text-lg font-medium text-ink-900"
+                    className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-oxblood-700"
                   >
-                    <FileText size={17} className="text-oxblood-600" />
-                    2. Everything You Learned
+                    02 · Everything You Learned
                   </label>
-                  <p className="mt-0.5 text-xs text-ink-500">
-                    Capture the truths, mental models, scriptures, and revelations you don&apos;t want to forget.
-                  </p>
+                  <span className="font-mono text-[11px] text-ink-500">
+                    {wordCount} {wordCount === 1 ? "word" : "words"}
+                  </span>
                 </div>
-                <span className="rounded-full bg-oxblood-50 px-2.5 py-0.5 text-[10.5px] font-bold text-oxblood-700">
-                  Required for 100%
-                </span>
-              </div>
+                <p className="mt-1 text-xs text-ink-500">
+                  Write freely — truths, mental models, scriptures, and revelations you want to keep. All your Studio AIs can also reflect on this with you.
+                </p>
 
-              {/* One-Tap Reflection Prompt Starters */}
-              <div className="mt-3.5 flex gap-1.5 overflow-x-auto pb-1">
-                {REFLECTION_STARTERS.map((st) => (
+                {/* Clean Writing Format & Prompt Toolbar */}
+                <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
                   <button
-                    key={st.label}
                     type="button"
-                    onClick={() => insertStarter(st.insert)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-full border ml-hairline bg-parchment-50 px-3 py-1 text-[11px] font-semibold text-ink-700 transition-colors hover:border-oxblood-600/35 hover:bg-oxblood-50/60 hover:text-oxblood-700"
+                    onClick={() => insertAtLessonsCursor("\n• ")}
+                    className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                    title="Insert bullet point"
                   >
-                    <Sparkles size={10} className="text-oxblood-600" />
-                    {st.label}
+                    <List size={12} /> Bullet
                   </button>
-                ))}
-              </div>
-
-              <AutoTextarea
-                id="reflect-lessons"
-                textareaRef={lessonsRef}
-                minHeight={260}
-                value={lessonsLearned}
-                onChange={(v) => {
-                  setLessonsLearned(v);
-                  if (errorMsg) setErrorMsg(null);
-                  scheduleAutoSave({
-                    coreThesis,
-                    lessonsLearned: v,
-                    actionCommitments,
-                    rating,
-                  });
-                }}
-                placeholder="Write freely here… What landed deepest? What challenged your habits or worldview? Tap '+ Lesson' on any highlight in your Vault to weave it right in."
-                className="mt-2.5 w-full resize-none rounded-xl border ml-hairline bg-parchment-50/70 px-4 py-3.5 text-[15.5px] leading-7 text-ink-900 placeholder:text-ink-400 focus:border-oxblood-600/60 focus:bg-surface focus:outline-none"
-              />
-
-              <div className="mt-2 flex items-center justify-between text-[11px] text-ink-500">
-                <span>
-                  {wordCount} {wordCount === 1 ? "word" : "words"} · {totalChars} characters
-                </span>
-                <span className={canSubmit ? "font-semibold text-forest-700" : ""}>
-                  {canSubmit
-                    ? "✓ Meets 100% completion requirement"
-                    : `${Math.max(0, MIN_LESSONS_CHARS - totalChars)} more chars to unlock 100%`}
-                </span>
-              </div>
-            </section>
-
-            {/* =========================================================== */}
-            {/* SECTION 3: CONCRETE ACTION COMMITMENTS                      */}
-            {/* =========================================================== */}
-            <section className="rounded-2xl border ml-hairline bg-surface p-5 shadow-2xs sm:p-6">
-              <div>
-                <label
-                  htmlFor="reflect-actions"
-                  className="flex items-center gap-2 font-display text-lg font-medium text-ink-900"
-                >
-                  <Target size={17} className="text-forest-600" />
-                  3. Concrete Action Commitments
-                </label>
-                <p className="mt-0.5 text-xs text-ink-500">
-                  Put one actionable commitment per line — habits, decisions, or changes you&apos;ll actually live out.
-                </p>
-              </div>
-
-              <AutoTextarea
-                id="reflect-actions"
-                textareaRef={actionsRef}
-                minHeight={120}
-                value={actionCommitments}
-                onChange={(v) => {
-                  setActionCommitments(v);
-                  scheduleAutoSave({
-                    coreThesis,
-                    lessonsLearned,
-                    actionCommitments: v,
-                    rating,
-                  });
-                }}
-                placeholder="• One specific habit or change I will start this week…&#10;• A decision I will act on…"
-                className="mt-3.5 w-full resize-none rounded-xl border ml-hairline bg-parchment-50/70 px-4 py-3 text-[15px] leading-relaxed text-ink-900 placeholder:text-ink-400 focus:border-forest-600/60 focus:bg-surface focus:outline-none"
-              />
-
-              <label className="mt-3 inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-ink-600">
-                <input
-                  type="checkbox"
-                  checked={pushActionsToCoach}
-                  onChange={(e) => setPushActionsToCoach(e.target.checked)}
-                  className="h-3.5 w-3.5 accent-forest-600"
-                />
-                Automatically add each action line to my Coach &amp; Actions checklist when I complete this book
-              </label>
-            </section>
-
-            {/* =========================================================== */}
-            {/* SECTION 4: RATING & MASTERY SEAL                            */}
-            {/* =========================================================== */}
-            <section className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border ml-hairline bg-surface p-5 shadow-2xs sm:p-6">
-              <div>
-                <p className="font-display text-base font-medium text-ink-900">
-                  4. How impactful was this book?
-                </p>
-                <div className="mt-2 flex items-center gap-1.5">
-                  {[1, 2, 3, 4, 5].map((n) => (
+                  <button
+                    type="button"
+                    onClick={() => insertAtLessonsCursor("\n“”")}
+                    className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                    title="Insert quote marks"
+                  >
+                    <Quote size={11} /> Quote
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => insertAtLessonsCursor("\n\n———\n\n")}
+                    className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2.5 py-1 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                    title="Insert section break"
+                  >
+                    <Minus size={12} /> Break
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPromptsOpen((v) => !v)}
+                    className={
+                      "inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors " +
+                      (promptsOpen
+                        ? "border-oxblood-600/40 bg-oxblood-50 text-oxblood-700"
+                        : "ml-hairline bg-parchment-50 text-ink-700 hover:bg-parchment-100")
+                    }
+                  >
+                    <Sparkles size={11} className="text-oxblood-600" />
+                    Prompts
+                  </button>
+                  {totalVaultCount > 0 && (
                     <button
-                      key={n}
                       type="button"
-                      onClick={() => {
-                        const next = rating === n ? null : n;
-                        setRating(next);
-                        scheduleAutoSave({
-                          coreThesis,
-                          lessonsLearned,
-                          actionCommitments,
-                          rating: next,
-                        });
-                      }}
-                      className="rounded-lg p-1 text-gold-500 transition-transform hover:scale-110"
-                      aria-label={`${n} stars`}
+                      onClick={() => switchMobileTab("vault")}
+                      className="ml-auto inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 lg:hidden"
                     >
-                      <Star
-                        size={24}
-                        fill={rating && n <= rating ? "currentColor" : "transparent"}
-                        className={rating && n <= rating ? "" : "opacity-30"}
-                      />
+                      <Highlighter size={11} /> Vault ({totalVaultCount})
                     </button>
-                  ))}
-                  {rating && (
-                    <span className="ml-2 font-mono text-xs font-semibold text-ink-600">
-                      {rating}/5
-                    </span>
                   )}
                 </div>
-              </div>
 
-              <div className="hidden items-center gap-2.5 lg:flex">
-                <button
-                  type="button"
-                  disabled={savingExplicit}
-                  onClick={() => void handleSaveDraftClick()}
-                  className="inline-flex items-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 px-4 py-2.5 text-xs font-semibold text-ink-800 hover:bg-parchment-100 disabled:opacity-50"
-                >
-                  <Save size={14} />
-                  {savingExplicit ? "Saving…" : "Save Draft"}
-                </button>
-                <button
-                  type="button"
-                  disabled={submitting || !canSubmit}
-                  onClick={() => void handleSubmit()}
-                  className={
-                    "inline-flex items-center gap-1.5 rounded-xl px-5 py-2.5 text-xs font-bold text-white shadow-sm transition-colors " +
-                    (canSubmit && !submitting
-                      ? "bg-forest-600 hover:bg-forest-700"
-                      : "cursor-not-allowed bg-ink-400/60")
-                  }
-                >
-                  <Award size={15} />
-                  {submitting
-                    ? "Completing…"
-                    : isAlreadyCompleted
-                      ? "Update Mastery Reflection"
-                      : "Complete Book & Unlock 100%"}
-                </button>
-              </div>
-            </section>
+                {promptsOpen && (
+                  <div className="mt-2 flex flex-wrap gap-1.5 rounded-xl border ml-hairline bg-parchment-50/80 p-2.5">
+                    {REFLECTION_STARTERS.map((st) => (
+                      <button
+                        key={st.label}
+                        type="button"
+                        onClick={() => {
+                          insertAtLessonsCursor(`\n\n${st.prompt}\n`);
+                          setPromptsOpen(false);
+                        }}
+                        className="rounded-full border ml-hairline bg-surface px-3 py-1 text-[11px] font-semibold text-ink-700 hover:border-oxblood-600/40 hover:text-oxblood-700"
+                      >
+                        + {st.label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setPromptsOpen(false)}
+                      aria-label="Close prompts"
+                      className="ml-auto rounded-full p-1 text-ink-400 hover:text-ink-700"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
 
-            {/* Quick Link back to Reader */}
-            <div className="flex items-center justify-between text-xs text-ink-500">
-              <Link
-                href={`/book/${book.id}/read`}
-                onClick={() => {
-                  if (dirtyRef.current) void flushCloudDraft();
-                }}
-                className="inline-flex items-center gap-1.5 font-semibold text-oxblood-700 hover:underline"
+                {/* Calm, Zero-Scroll-Jump Editorial Paper */}
+                <div className="mt-3 rounded-2xl border ml-hairline bg-parchment-50/50 transition-colors focus-within:border-oxblood-600/45 focus-within:bg-surface">
+                  <EditorialTextarea
+                    id="reflect-lessons"
+                    textareaRef={lessonsRef}
+                    minHeight={260}
+                    value={lessonsLearned}
+                    onChange={(v) => {
+                      setLessonsLearned(v);
+                      if (errorMsg) setErrorMsg(null);
+                      scheduleAutoSave({
+                        coreThesis,
+                        lessonsLearned: v,
+                        actionCommitments,
+                        rating,
+                      });
+                    }}
+                    placeholder="Begin writing what landed deepest from this book…&#10;&#10;Tip: Open Highlights & Notes to add personal thoughts to any quote and pull them straight into your writing."
+                    className="bg-transparent px-4 py-4 text-[16px] leading-[1.78] text-ink-900 placeholder:text-ink-400 focus:outline-none sm:px-5"
+                  />
+                </div>
+              </section>
+
+              {/* ========================================================= */}
+              {/* 03 · CONCRETE ACTION COMMITMENTS                          */}
+              {/* ========================================================= */}
+              <section className="border-b ml-hairline px-5 py-6 sm:px-8 sm:py-7">
+                <div className="flex items-baseline justify-between gap-2">
+                  <label
+                    htmlFor="reflect-actions"
+                    className="flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-forest-700"
+                  >
+                    <Target size={13} />
+                    03 · Action Commitments
+                  </label>
+                </div>
+                <p className="mt-1 text-xs text-ink-500">
+                  Turn reading into execution — add concrete habits, decisions, or changes you&apos;ll actually live out.
+                </p>
+
+                {/* Quick Single-Line Action Adder */}
+                <form
+                  onSubmit={handleAddQuickAction}
+                  className="mt-3 flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={quickActionLine}
+                    onChange={(e) => setQuickActionLine(e.target.value)}
+                    placeholder="Quick-add one concrete commitment & press Enter…"
+                    className="min-w-0 flex-1 rounded-xl border ml-hairline bg-parchment-50 px-3.5 py-2 text-[14px] text-ink-900 placeholder:text-ink-400 focus:border-forest-600/60 focus:bg-surface focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!quickActionLine.trim()}
+                    className="shrink-0 rounded-xl bg-forest-600 px-3 py-2 text-xs font-semibold text-white hover:bg-forest-700 disabled:opacity-40"
+                  >
+                    + Add
+                  </button>
+                </form>
+
+                <div className="mt-2.5 rounded-2xl border ml-hairline bg-parchment-50/50 transition-colors focus-within:border-forest-600/45 focus-within:bg-surface">
+                  <EditorialTextarea
+                    id="reflect-actions"
+                    textareaRef={actionsRef}
+                    minHeight={116}
+                    value={actionCommitments}
+                    onChange={(v) => {
+                      setActionCommitments(v);
+                      scheduleAutoSave({
+                        coreThesis,
+                        lessonsLearned,
+                        actionCommitments: v,
+                        rating,
+                      });
+                    }}
+                    placeholder="• One habit or change I will practice this week…&#10;• A skill or decision I will follow through on…"
+                    className="bg-transparent px-4 py-3 text-[16px] leading-[1.68] text-ink-900 placeholder:text-ink-400 focus:outline-none"
+                  />
+                </div>
+
+                <label className="mt-3 inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-ink-600">
+                  <input
+                    type="checkbox"
+                    checked={pushActionsToCoach}
+                    onChange={(e) => setPushActionsToCoach(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-forest-600"
+                  />
+                  Sync each action line to my Coach &amp; Actions checklist on completion
+                </label>
+              </section>
+
+              {/* ========================================================= */}
+              {/* 04 · RATING & COMPLETION FOOTER                           */}
+              {/* ========================================================= */}
+              <section className="flex flex-wrap items-center justify-between gap-4 px-5 py-6 sm:px-8">
+                <div>
+                  <p className="font-mono text-[11px] font-bold uppercase tracking-[0.2em] text-ink-500">
+                    04 · Book Impact Rating
+                  </p>
+                  <div className="mt-2 flex items-center gap-1.5">
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => {
+                          const next = rating === n ? null : n;
+                          setRating(next);
+                          scheduleAutoSave({
+                            coreThesis,
+                            lessonsLearned,
+                            actionCommitments,
+                            rating: next,
+                          });
+                        }}
+                        className="rounded-lg p-1 text-gold-500 transition-transform hover:scale-110"
+                        aria-label={`${n} stars`}
+                      >
+                        <Star
+                          size={24}
+                          fill={
+                            rating && n <= rating ? "currentColor" : "transparent"
+                          }
+                          className={rating && n <= rating ? "" : "opacity-30"}
+                        />
+                      </button>
+                    ))}
+                    {rating && (
+                      <span className="ml-2 font-mono text-xs font-semibold text-ink-600">
+                        {rating}/5
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="hidden items-center gap-2.5 lg:flex">
+                  <button
+                    type="button"
+                    disabled={savingExplicit || exitingHref !== null}
+                    onClick={() => void handleSaveDraftClick()}
+                    className={
+                      "inline-flex items-center gap-1.5 rounded-xl border px-4 py-2.5 text-xs font-semibold transition-colors disabled:opacity-50 " +
+                      (justSavedFlash
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                        : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                    }
+                  >
+                    {justSavedFlash ? <Check size={14} /> : <Save size={14} />}
+                    {savingExplicit ? "Saving…" : justSavedFlash ? "Saved!" : "Save Draft"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting || !canSubmit}
+                    onClick={() => void handleSubmit()}
+                    className={
+                      "inline-flex items-center gap-1.5 rounded-xl px-5 py-2.5 text-xs font-bold text-white shadow-sm transition-colors " +
+                      (canSubmit && !submitting
+                        ? "bg-forest-600 hover:bg-forest-700"
+                        : "cursor-not-allowed bg-ink-400/60")
+                    }
+                  >
+                    <Award size={15} />
+                    {submitting
+                      ? "Completing…"
+                      : isAlreadyCompleted
+                        ? "Update Mastery Reflection"
+                        : "Complete Book & Unlock 100%"}
+                  </button>
+                </div>
+              </section>
+            </div>
+
+            {/* Subtle Navigation Footer (Awaits Save Before Navigating!) */}
+            <div className="mt-4 flex items-center justify-between px-2 text-xs text-ink-500">
+              <button
+                type="button"
+                disabled={exitingHref !== null}
+                onClick={() => void handleExitTo(`/book/${book.id}/read`)}
+                className="inline-flex items-center gap-1.5 font-semibold text-oxblood-700 hover:underline disabled:opacity-50"
               >
                 <BookOpen size={13} />
                 Re-open book reader
-              </Link>
-              <Link
-                href={`/book/${book.id}/notes`}
-                onClick={() => {
-                  if (dirtyRef.current) void flushCloudDraft();
-                }}
-                className="font-semibold text-ink-600 hover:text-ink-900 hover:underline"
+              </button>
+              <button
+                type="button"
+                disabled={exitingHref !== null}
+                onClick={() => void handleExitTo(`/book/${book.id}/notes`)}
+                className="font-semibold text-ink-600 hover:text-ink-900 hover:underline disabled:opacity-50"
               >
-                View full book notebook →
-              </Link>
+                Full book notebook →
+              </button>
             </div>
           </div>
         </main>
       </div>
 
       {/* ================================================================= */}
-      {/* MOBILE STICKY BOTTOM ACTION BAR (THUMB-FRIENDLY!)                 */}
+      {/* MOBILE STICKY BOTTOM ACTION BAR                                   */}
       {/* ================================================================= */}
-      <div className="fixed inset-x-0 bottom-0 z-30 border-t ml-hairline bg-surface/95 px-3 py-2.5 backdrop-blur-md lg:hidden">
+      <div className="z-30 shrink-0 border-t ml-hairline bg-surface/95 px-3 py-2.5 backdrop-blur-md lg:hidden">
         <div className="mx-auto flex max-w-xl items-center gap-2">
           <button
             type="button"
-            disabled={savingExplicit}
+            disabled={savingExplicit || exitingHref !== null}
             onClick={() => void handleSaveDraftClick()}
-            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border ml-hairline bg-parchment-50 py-2.5 text-xs font-semibold text-ink-800 active:scale-[0.99] disabled:opacity-50"
+            className={
+              "inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border py-2.5 text-xs font-semibold transition-colors active:scale-[0.99] disabled:opacity-50 " +
+              (justSavedFlash
+                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                : "ml-hairline bg-parchment-50 text-ink-800")
+            }
           >
-            <Save size={14} />
-            {savingExplicit ? "Saving…" : "Save Draft"}
+            {justSavedFlash ? <Check size={14} /> : <Save size={14} />}
+            {savingExplicit ? "Saving…" : justSavedFlash ? "Saved!" : "Save Draft"}
           </button>
           <button
             type="button"

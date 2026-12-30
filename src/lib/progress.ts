@@ -269,6 +269,49 @@ export async function saveProgress(
   await setDoc(ref, next, { merge: true });
 }
 
+/**
+ * Fast, single-write atomic save for a Book Completion Reflection draft.
+ * Avoids extra `getDoc` round-trips and never mutates reading position or status.
+ */
+export async function saveCompletionReflectionDraft(
+  userId: string,
+  bookId: string,
+  reflection: CompletionReflection,
+): Promise<void> {
+  if (userId === GUEST_USER_ID) {
+    saveGuestProgress(bookId, { completion_reflection: reflection });
+    return;
+  }
+  const docKey = progressId(userId, bookId);
+  const ref = doc(db, COL, docKey);
+  const cleanReflection: Record<string, unknown> = {
+    core_thesis: String(reflection.core_thesis ?? "").slice(0, 20000),
+    lessons_learned: String(reflection.lessons_learned ?? "").slice(0, 50000),
+    action_commitments: String(reflection.action_commitments ?? "").slice(0, 50000),
+    draft_updated_at: reflection.draft_updated_at ?? Date.now(),
+    rating:
+      typeof reflection.rating === "number" &&
+      reflection.rating >= 0 &&
+      reflection.rating <= 5
+        ? reflection.rating
+        : null,
+    completed_at:
+      typeof reflection.completed_at === "number" && reflection.completed_at > 0
+        ? reflection.completed_at
+        : null,
+  };
+  await setDoc(
+    ref,
+    {
+      user_id: userId,
+      book_id: bookId,
+      completion_reflection: cleanReflection,
+      updated_at: serverTimestamp(),
+    },
+    { merge: true },
+  );
+}
+
 /** Save final Book Completion Exercise & officially unlock 100% Finished status. */
 export async function submitCompletionReflection(
   userId: string,

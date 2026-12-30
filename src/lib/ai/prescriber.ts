@@ -35,6 +35,7 @@ export interface PrescriberTurnInput {
     dailyMinutes?: number;
     finishedTitles?: string[];
     currentlyReadingTitles?: string[];
+    recentReflections?: string[];
   };
   forcePrescribe?: boolean;
 }
@@ -203,6 +204,9 @@ export async function runPrescriberTurn(
       : null,
     input.userContext?.finishedTitles?.length
       ? `Recently Finished: ${input.userContext.finishedTitles.slice(0, 12).join("; ")}`
+      : null,
+    input.userContext?.recentReflections?.length
+      ? `Reader's Own Written Book Reflections & Commitments (use to understand their deepest convictions & self-identified growth gaps!):\n${input.userContext.recentReflections.map((r) => `- ${r}`).join("\n")}`
       : null,
     input.forcePrescribe
       ? "INSTRUCTION: The reader is ready now — deliver the complete verified prescription in this turn."
