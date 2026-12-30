@@ -134,7 +134,11 @@ export async function POST(req: NextRequest) {
     }>;
   };
   try {
-    payload = JSON.parse(rawBody) as typeof payload;
+    const parsed = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    }
+    payload = parsed as typeof payload;
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
@@ -169,7 +173,24 @@ export async function POST(req: NextRequest) {
 
     if (msgId) void markWhatsAppMessageRead(msgId);
 
-    const uid = await findUserByWhatsAppPhone(sender);
+    let uid: string | null = null;
+    try {
+      uid = await findUserByWhatsAppPhone(sender);
+    } catch (lookupErr) {
+      const errMsg = lookupErr instanceof Error ? lookupErr.message : String(lookupErr);
+      console.error("[whatsapp/webhook] user phone lookup failed:", errMsg);
+      await recordWebhookDebug({
+        lastEventAtIso: new Date().toISOString(),
+        lastEventKind: `message:${msg.type || "unknown"}`,
+        lastFromLast4: sender.slice(-4),
+        lastLookupError: errMsg.slice(0, 300),
+      });
+      await sendWhatsAppText(
+        sender,
+        "I hit a brief hiccup looking up your library profile just now — give me a moment and try sending that again!",
+      );
+      continue;
+    }
     console.log("[whatsapp/webhook] incoming", {
       fromLast4: sender.slice(-4),
       type: msg.type,

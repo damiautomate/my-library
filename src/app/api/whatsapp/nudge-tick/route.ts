@@ -154,7 +154,13 @@ export async function POST(req: NextRequest) {
   } = {};
   try {
     const txt = await req.text();
-    if (txt.trim()) body = JSON.parse(txt) as typeof body;
+    if (txt.trim()) {
+      const parsed = JSON.parse(txt);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+      }
+      body = parsed as typeof body;
+    }
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -167,36 +173,48 @@ export async function POST(req: NextRequest) {
   // Path 2: Desktop / Render Sync Token (60-sec Render heartbeat OR admin verification)
   const syncHeader = (req.headers.get("x-sync-token") || "").trim();
   if (syncHeader) {
-    if (await hasValidRelayToken(syncHeader)) {
+    try {
+      if (await hasValidRelayToken(syncHeader)) {
+        return runSweep({ dryRun: Boolean(body.dryRun) });
+      }
+      const syncAuth = await verifyDesktopSyncRequest(req);
+      if (syncAuth instanceof NextResponse) return syncAuth;
+      if (body.singleUser || body.forceNow) {
+        const result = await executeUserNudge(syncAuth.ownerUid, {
+          forceNow: Boolean(body.forceNow),
+          dryRun: Boolean(body.dryRun),
+        });
+        return NextResponse.json(
+          { ok: result.ok, mode: "single", result },
+          { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } },
+        );
+      }
       return runSweep({ dryRun: Boolean(body.dryRun) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[nudge-tick] sync-token request failed:", msg);
+      return NextResponse.json({ ok: false, error: msg }, { status: 500 });
     }
-    const syncAuth = await verifyDesktopSyncRequest(req);
-    if (syncAuth instanceof NextResponse) return syncAuth;
-    if (body.singleUser || body.forceNow) {
-      const result = await executeUserNudge(syncAuth.ownerUid, {
-        forceNow: Boolean(body.forceNow),
-        dryRun: Boolean(body.dryRun),
-      });
-      return NextResponse.json(
-        { ok: result.ok, mode: "single", result },
-        { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } },
-      );
-    }
-    return runSweep({ dryRun: Boolean(body.dryRun) });
   }
 
   // Path 3: Authenticated Member (Web UI "Smart Nudge Now" / Preview)
-  const caller = await verifyRequestUser(req);
-  if (caller instanceof NextResponse) return caller;
+  try {
+    const caller = await verifyRequestUser(req);
+    if (caller instanceof NextResponse) return caller;
 
-  const result = await executeUserNudge(caller.uid, {
-    forceNow: Boolean(body.forceNow),
-    dryRun: Boolean(body.dryRun),
-  });
-  return NextResponse.json(
-    { ok: result.ok, mode: "single", result },
-    { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } },
-  );
+    const result = await executeUserNudge(caller.uid, {
+      forceNow: Boolean(body.forceNow),
+      dryRun: Boolean(body.dryRun),
+    });
+    return NextResponse.json(
+      { ok: result.ok, mode: "single", result },
+      { status: result.ok ? 200 : 502, headers: { "Cache-Control": "no-store" } },
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[nudge-tick] member request failed:", msg);
+    return NextResponse.json({ ok: false, error: msg }, { status: 500 });
+  }
 }
 
 /** GET trigger for external cron runners (e.g. cron-job.org) with `x-cron-secret`, `?secret=`, or `X-Sync-Token` / `?token=`. */

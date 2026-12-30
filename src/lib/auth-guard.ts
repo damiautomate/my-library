@@ -10,6 +10,42 @@ export function getFirestoreErrorCode(err: unknown): string {
 }
 
 /**
+ * True ONLY for explicit Firestore security-rule permission denial errors
+ * (never for offline/unavailable/network errors).
+ */
+export function isPermissionDeniedError(err: unknown): boolean {
+  const code = getFirestoreErrorCode(err);
+  return (
+    code === "permission-denied" ||
+    code === "firestore/permission-denied" ||
+    code === "permission_denied"
+  );
+}
+
+/**
+ * Interpret a `users/{uid}` Firestore snapshot safely for offline/cache transitions.
+ *
+ * - If the document exists -> apply its data.
+ * - If the document does NOT exist AND came only from the local cache (`fromCache: true`)
+ *   -> do NOT overwrite state with `null` (wait for server confirmation so valid offline
+ *   members are never kicked off screen or stuck in an unverified missing-doc state).
+ * - If the server confirms `!snap.exists()` (`!fromCache`) -> apply `null`.
+ */
+export function resolveUserDocSnapshot<T>(snap: {
+  exists: () => boolean;
+  metadata?: { fromCache?: boolean };
+  data: () => unknown;
+}): { apply: true; value: T | null } | { apply: false } {
+  if (snap.exists()) {
+    return { apply: true, value: snap.data() as T };
+  }
+  if (snap.metadata?.fromCache) {
+    return { apply: false };
+  }
+  return { apply: true, value: null };
+}
+
+/**
  * Confirm with a direct read whether an authenticated user is genuinely missing
  * their `users/{uid}` member document (or explicitly denied by security rules).
  *
@@ -29,8 +65,7 @@ export async function shouldSignOutForMissingUserDoc(uid: string): Promise<boole
     if (snap.metadata?.fromCache) return false;
     return true;
   } catch (err) {
-    const code = getFirestoreErrorCode(err);
-    if (code === "permission-denied" || code === "firestore/permission-denied") {
+    if (isPermissionDeniedError(err)) {
       return true;
     }
     console.warn("[auth] Transient error verifying users/{uid}; keeping session intact:", err);

@@ -29,7 +29,11 @@ export async function POST(req: NextRequest) {
 
   let body: RoleBody;
   try {
-    body = await req.json();
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+    }
+    body = parsed as RoleBody;
   } catch {
     return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
   }
@@ -54,60 +58,69 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const targetRef = adminDb.collection("users").doc(body.uid);
-  const targetSnap = await targetRef.get();
-  if (!targetSnap.exists) {
-    return NextResponse.json({ error: "User not found" }, { status: 404 });
-  }
-  const target = targetSnap.data() as { role?: "admin" | "member"; disabled?: boolean };
+  try {
+    const targetRef = adminDb.collection("users").doc(body.uid);
+    const targetSnap = await targetRef.get();
+    if (!targetSnap.exists) {
+      return NextResponse.json({ error: "User not found" }, { status: 404 });
+    }
+    const target = targetSnap.data() as { role?: "admin" | "member"; disabled?: boolean };
 
-  // Safety: prevent removing the last admin.
-  const removingLastAdminPrivilege =
-    (body.role === "member" || body.disabled === true) &&
-    target.role === "admin";
-  if (removingLastAdminPrivilege) {
-    const adminsSnap = await adminDb
-      .collection("users")
-      .where("role", "==", "admin")
-      .get();
-    const activeAdmins = adminsSnap.docs.filter(
-      (d) => d.data().disabled !== true,
-    );
-    if (activeAdmins.length <= 1) {
-      return NextResponse.json(
-        {
-          error:
-            "Cannot demote or disable the only remaining active admin. Promote another member to admin first.",
-        },
-        { status: 409 },
+    // Safety: prevent removing the last active admin (while still allowing demotion of an already-disabled admin).
+    const removingAdminPrivilege =
+      (body.role === "member" || body.disabled === true) &&
+      target.role === "admin";
+    if (removingAdminPrivilege) {
+      const adminsSnap = await adminDb
+        .collection("users")
+        .where("role", "==", "admin")
+        .get();
+      const otherActiveAdmins = adminsSnap.docs.filter(
+        (d) => d.id !== body.uid && d.data().disabled !== true,
       );
+      if (otherActiveAdmins.length === 0) {
+        return NextResponse.json(
+          {
+            error:
+              "Cannot demote or disable the only remaining active admin. Promote another member to admin first.",
+          },
+          { status: 409 },
+        );
+      }
     }
-  }
 
-  const patch: Record<string, unknown> = {
-    updated_at: FieldValue.serverTimestamp(),
-  };
-  if (body.role !== undefined) patch.role = body.role;
-  if (body.disabled !== undefined) patch.disabled = body.disabled;
-  if (typeof body.can_see_library === "boolean") {
-    patch.can_see_library = body.can_see_library;
-  }
-  if (typeof body.can_add_books === "boolean") {
-    patch.can_add_books = body.can_add_books;
-  }
-  await targetRef.update(patch);
-  invalidateMemberCache(body.uid);
-
-  // If disabling, also revoke the user's refresh tokens so they're signed out
-  // of any other active sessions within an hour. ID tokens last up to 1 hour
-  // but the client will pick up the disabled flag in real time via Firestore.
-  if (body.disabled === true) {
-    try {
-      await adminAuth.revokeRefreshTokens(body.uid);
-    } catch (err) {
-      console.warn("[users/role] revokeRefreshTokens failed", err);
+    const patch: Record<string, unknown> = {
+      updated_at: FieldValue.serverTimestamp(),
+    };
+    if (body.role !== undefined) patch.role = body.role;
+    if (body.disabled !== undefined) patch.disabled = body.disabled;
+    if (typeof body.can_see_library === "boolean") {
+      patch.can_see_library = body.can_see_library;
     }
-  }
+    if (typeof body.can_add_books === "boolean") {
+      patch.can_add_books = body.can_add_books;
+    }
+    await targetRef.update(patch);
+    invalidateMemberCache(body.uid);
 
-  return NextResponse.json({ ok: true });
+    // If disabling, also revoke the user's refresh tokens so they're signed out
+    // of any other active sessions within an hour. ID tokens last up to 1 hour
+    // but the client will pick up the disabled flag in real time via Firestore.
+    if (body.disabled === true) {
+      try {
+        await adminAuth.revokeRefreshTokens(body.uid);
+      } catch (err) {
+        console.warn("[users/role] revokeRefreshTokens failed", err);
+      }
+    }
+
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[users/role] failed:", msg);
+    return NextResponse.json(
+      { error: `Could not update user role: ${msg}` },
+      { status: 500 },
+    );
+  }
 }

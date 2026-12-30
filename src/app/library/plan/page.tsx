@@ -476,6 +476,8 @@ function ReadingPlanWorkspace() {
         active: true,
       });
       flash("Created your Morning Anchor + Evening Growth timetable!");
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Could not seed timetable — please try again.");
     } finally {
       setSavingSlot(false);
     }
@@ -505,6 +507,8 @@ function ReadingPlanWorkspace() {
       setSlotLabel("");
       setSlotModalOpen(false);
       flash("Added block to your Reading Timetable.");
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Could not add timetable block.");
     } finally {
       setSavingSlot(false);
     }
@@ -581,6 +585,8 @@ function ReadingPlanWorkspace() {
       setSprintModalOpen(false);
       setTab("sprints");
       flash("Intense Reading Sprint launched!");
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Could not create reading sprint.");
     } finally {
       setSavingSprint(false);
     }
@@ -682,6 +688,8 @@ function ReadingPlanWorkspace() {
         priority: gf.priority,
       });
       flash(`Added "${gf.title}" to your Acquisition Wishlist!`);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Could not add book to wishlist.");
     } finally {
       setWishlistBusyId(null);
     }
@@ -692,8 +700,34 @@ function ReadingPlanWorkspace() {
     if (!firebaseUser || savingProfile) return;
     setSavingProfile(true);
     try {
-      await saveLifeProfile(firebaseUser.uid, profileDraft);
+      const nextPhone = (profileDraft.whatsapp_phone ?? "").trim().slice(0, 32);
+      const prevPhone = (effectiveProfile.whatsapp_phone ?? "").trim();
+      // Route WhatsApp phone edits through /api/whatsapp/status so duplicate-number
+      // uniqueness is enforced identically to the Coach setup modal.
+      if (nextPhone !== prevPhone) {
+        const token = await firebaseUser.getIdToken();
+        const res = await fetch("/api/whatsapp/status", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ whatsappPhone: nextPhone }),
+        });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          throw new Error(
+            data.error || `Could not save WhatsApp number (HTTP ${res.status})`,
+          );
+        }
+      }
+      await saveLifeProfile(firebaseUser.uid, {
+        ...profileDraft,
+        whatsapp_phone: nextPhone,
+      });
       flash("Saved your Growth Profile & reminder channels.");
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "Could not save profile preferences.");
     } finally {
       setSavingProfile(false);
     }

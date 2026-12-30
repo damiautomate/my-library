@@ -27,6 +27,19 @@ export const runtime = "nodejs";
 let cachedCoachPhone: { at: number; displayPhone: string; digits: string } | null = null;
 const COACH_PHONE_TTL_MS = 15 * 60 * 1000;
 
+/** Validate and normalize a 24-hour `HH:MM` string (00:00..23:59), or null if invalid. */
+function normalizeQuietTime(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return `${String(h).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+
 async function getCoachPublicPhone(): Promise<{ displayPhone: string; digits: string } | null> {
   if (cachedCoachPhone && Date.now() - cachedCoachPhone.at < COACH_PHONE_TTL_MS) {
     return { displayPhone: cachedCoachPhone.displayPhone, digits: cachedCoachPhone.digits };
@@ -129,12 +142,10 @@ export async function GET(req: NextRequest) {
       nudgeStyle = th.nudge_style;
     }
     nudgeVoice = Boolean(th.nudge_voice);
-    if (typeof th.nudge_quiet_start === "string" && /^\d{1,2}:\d{2}$/.test(th.nudge_quiet_start)) {
-      nudgeQuietStart = th.nudge_quiet_start;
-    }
-    if (typeof th.nudge_quiet_end === "string" && /^\d{1,2}:\d{2}$/.test(th.nudge_quiet_end)) {
-      nudgeQuietEnd = th.nudge_quiet_end;
-    }
+    const validStart = normalizeQuietTime(th.nudge_quiet_start);
+    if (validStart) nudgeQuietStart = validStart;
+    const validEnd = normalizeQuietTime(th.nudge_quiet_end);
+    if (validEnd) nudgeQuietEnd = validEnd;
     nudgeMutedUntilMs = Number(th.nudge_muted_until_ms || 0);
     lastUserWhatsappAtMs = Number(th.last_user_whatsapp_at_ms || 0);
     if (Array.isArray(th.messages)) {
@@ -178,29 +189,36 @@ export async function GET(req: NextRequest) {
   let coachWaMeUrl = "";
 
   if (configured) {
-    if (isAdmin) {
-      const [p, w, tpl] = await Promise.all([
-        probeWhatsAppNumber(),
-        inspectWabaSubscription(true),
-        ensureCoachUtilityTemplate(false, "4080371052176460"),
-      ]);
-      probe = p;
-      waba = w;
-      utilityTemplate = tpl;
-      if (p.ok && p.displayPhone) {
-        const digits = normalizePhoneDigits(p.displayPhone);
-        coachPhoneDisplay = p.displayPhone;
-        if (digits) coachWaMeUrl = `https://wa.me/${digits}?text=${encodeURIComponent("Hi Coach!")}`;
-        cachedCoachPhone = { at: Date.now(), displayPhone: p.displayPhone, digits };
-      }
-    } else {
-      const pub = await getCoachPublicPhone();
-      if (pub) {
-        coachPhoneDisplay = pub.displayPhone;
-        if (pub.digits) {
-          coachWaMeUrl = `https://wa.me/${pub.digits}?text=${encodeURIComponent("Hi Coach!")}`;
+    try {
+      if (isAdmin) {
+        const [p, w, tpl] = await Promise.all([
+          probeWhatsAppNumber(),
+          inspectWabaSubscription(true),
+          ensureCoachUtilityTemplate(false, "4080371052176460"),
+        ]);
+        probe = p;
+        waba = w;
+        utilityTemplate = tpl;
+        if (p.ok && p.displayPhone) {
+          const digits = normalizePhoneDigits(p.displayPhone);
+          coachPhoneDisplay = p.displayPhone;
+          if (digits) coachWaMeUrl = `https://wa.me/${digits}?text=${encodeURIComponent("Hi Coach!")}`;
+          cachedCoachPhone = { at: Date.now(), displayPhone: p.displayPhone, digits };
+        }
+      } else {
+        const pub = await getCoachPublicPhone();
+        if (pub) {
+          coachPhoneDisplay = pub.displayPhone;
+          if (pub.digits) {
+            coachWaMeUrl = `https://wa.me/${pub.digits}?text=${encodeURIComponent("Hi Coach!")}`;
+          }
         }
       }
+    } catch (err) {
+      console.warn(
+        "[whatsapp/status] Meta probe skipped:",
+        err instanceof Error ? err.message : err,
+      );
     }
   }
 
@@ -355,11 +373,14 @@ export async function POST(req: NextRequest) {
       const cleaned: typeof msgs = [];
       for (let i = 0; i < msgs.length; i++) {
         const cur = msgs[i];
+        const curText = String(cur?.content || "").trim();
         const nextSame =
           cur?.role === "user" &&
+          curText.length > 0 &&
           i + 2 < msgs.length &&
+          msgs[i + 1]?.role !== "user" &&
           msgs[i + 2]?.role === "user" &&
-          String(cur?.content || "").trim() === String(msgs[i + 2]?.content || "").trim();
+          curText === String(msgs[i + 2]?.content || "").trim();
         if (nextSame) {
           // Skip duplicate undelivered user+coach pair
           i += 1;
@@ -378,6 +399,9 @@ export async function POST(req: NextRequest) {
       );
     }
   }
+  if (body.action !== undefined) {
+    return NextResponse.json({ error: "Unknown action" }, { status: 400 });
+  }
 
   const threadPatch: Record<string, unknown> = {
     user_id: uid,
@@ -393,11 +417,17 @@ export async function POST(req: NextRequest) {
   let savedNudgeVoice: boolean | undefined;
 
   if (body.coachVoice !== undefined) {
-    savedVoice = String(body.coachVoice).trim().slice(0, 40) || "Andrew";
+    if (body.coachVoice !== null && typeof body.coachVoice !== "string") {
+      return NextResponse.json({ error: "Invalid coachVoice" }, { status: 400 });
+    }
+    savedVoice = (body.coachVoice ?? "").trim().slice(0, 40) || "Andrew";
     threadPatch.coach_voice = savedVoice;
   }
   if (body.coachNickname !== undefined) {
-    savedNickname = String(body.coachNickname).trim().slice(0, 40);
+    if (body.coachNickname !== null && typeof body.coachNickname !== "string") {
+      return NextResponse.json({ error: "Invalid coachNickname" }, { status: 400 });
+    }
+    savedNickname = (body.coachNickname ?? "").trim().slice(0, 40);
     threadPatch.coach_nickname = savedNickname;
   }
   if (body.coachTier !== undefined) {
@@ -434,17 +464,13 @@ export async function POST(req: NextRequest) {
     savedNudgeVoice = Boolean(body.nudgeVoice);
     threadPatch.nudge_voice = savedNudgeVoice;
   }
-  if (
-    typeof body.nudgeQuietStart === "string" &&
-    /^\d{1,2}:\d{2}$/.test(body.nudgeQuietStart.trim())
-  ) {
-    threadPatch.nudge_quiet_start = body.nudgeQuietStart.trim();
+  const normalizedQuietStart = normalizeQuietTime(body.nudgeQuietStart);
+  if (normalizedQuietStart) {
+    threadPatch.nudge_quiet_start = normalizedQuietStart;
   }
-  if (
-    typeof body.nudgeQuietEnd === "string" &&
-    /^\d{1,2}:\d{2}$/.test(body.nudgeQuietEnd.trim())
-  ) {
-    threadPatch.nudge_quiet_end = body.nudgeQuietEnd.trim();
+  const normalizedQuietEnd = normalizeQuietTime(body.nudgeQuietEnd);
+  if (normalizedQuietEnd) {
+    threadPatch.nudge_quiet_end = normalizedQuietEnd;
   }
   if (body.clearMute) {
     threadPatch.nudge_muted_until_ms = 0;
@@ -453,9 +479,15 @@ export async function POST(req: NextRequest) {
   const dismissFollowUpId =
     typeof body.dismissFollowUpId === "string" ? body.dismissFollowUpId.trim() : "";
 
+  if (body.whatsappPhone !== undefined) {
+    if (body.whatsappPhone !== null && typeof body.whatsappPhone !== "string") {
+      return NextResponse.json({ error: "Invalid whatsappPhone" }, { status: 400 });
+    }
+    savedPhone = (body.whatsappPhone ?? "").trim().slice(0, 32);
+  }
+
   try {
-    if (body.whatsappPhone !== undefined) {
-      savedPhone = String(body.whatsappPhone).trim().slice(0, 32);
+    if (savedPhone !== undefined) {
       // Validate uniqueness across all linked accounts (paginated) BEFORE firing any
       // Firestore writes so 409 never partially mutates state or misses users > 200.
       const existingOwnerUid = await findUserIdByWhatsAppPhone(savedPhone, {

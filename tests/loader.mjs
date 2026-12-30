@@ -150,6 +150,14 @@ export async function load(url, context, nextLoad) {
               const mocks = globalThis.__ML_TEST_MOCKS__;
               if (mocks?.adminDocSet) return mocks.adminDocSet(fullPath, data, opts);
             },
+            update: async (data) => {
+              const mocks = globalThis.__ML_TEST_MOCKS__;
+              if (mocks?.adminDocUpdate) return mocks.adminDocUpdate(fullPath, data);
+            },
+            delete: async () => {
+              const mocks = globalThis.__ML_TEST_MOCKS__;
+              if (mocks?.adminDocDelete) return mocks.adminDocDelete(fullPath);
+            },
           };
         };
         const makeQuery = (col, state = { wheres: [], orderBys: [], selects: [], limitVal: null, cursor: null }) => ({
@@ -181,6 +189,19 @@ export async function load(url, context, nextLoad) {
             const id = idx >= 0 ? fullPath.slice(idx + 1) : "";
             return makeDocRef(col, id);
           },
+          getAll: async (...refs) => {
+            const mocks = globalThis.__ML_TEST_MOCKS__;
+            if (mocks?.adminGetAll) return mocks.adminGetAll(refs);
+            return Promise.all(refs.map((r) => r.get()));
+          },
+          runTransaction: async (fn) => {
+            const tx = {
+              get: async (ref) => ref.get(),
+              set: (ref, data, opts) => ref.set(data, opts),
+              update: (ref, data) => ref.update(data),
+            };
+            return fn(tx);
+          },
         };
       `,
     };
@@ -193,7 +214,11 @@ export async function load(url, context, nextLoad) {
         export const FieldValue = {
           serverTimestamp: () => ({ _type: "serverTimestamp" }),
           arrayUnion: (...items) => ({ _type: "arrayUnion", items }),
+          arrayRemove: (...items) => ({ _type: "arrayRemove", items }),
           increment: (n) => ({ _type: "increment", n }),
+        };
+        export const FieldPath = {
+          documentId: () => "__name__",
         };
       `,
     };

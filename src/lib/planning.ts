@@ -70,28 +70,37 @@ export async function saveLifeProfile(
   userId: string,
   profile: LifeProfile,
 ): Promise<void> {
+  const rawPillarIdx = profile.active_pillar_index ?? 0;
   const clean: Record<string, unknown> = {
     current_stage: profile.current_stage,
     daily_minutes_target: Math.max(5, Math.min(720, Math.round(profile.daily_minutes_target || 45))),
     daily_anchor_room: profile.daily_anchor_room,
     rotating_pillars: profile.rotating_pillars.slice(0, 12),
-    active_pillar_index: profile.active_pillar_index ?? 0,
+    active_pillar_index: Number.isFinite(rawPillarIdx)
+      ? Math.max(0, Math.min(100, Math.round(rawPillarIdx)))
+      : 0,
     rotation_weeks_per_book: Math.max(1, Math.min(26, Math.round(profile.rotation_weeks_per_book || 2))),
     sprint_cadence: profile.sprint_cadence,
     updated_at_ms: Date.now(),
   };
   if (profile.active_spiritual_pillar_index !== undefined) {
-    clean.active_spiritual_pillar_index = Math.max(
-      0,
-      Math.min(6, Math.round(profile.active_spiritual_pillar_index)),
-    );
+    const rawSpIdx = profile.active_spiritual_pillar_index;
+    clean.active_spiritual_pillar_index = Number.isFinite(rawSpIdx)
+      ? Math.max(0, Math.min(6, Math.round(rawSpIdx)))
+      : 0;
   }
   if (profile.secondary_stages) clean.secondary_stages = profile.secondary_stages;
   if (profile.worldview_preference) clean.worldview_preference = profile.worldview_preference;
   if (profile.sprint_preferred_days) clean.sprint_preferred_days = profile.sprint_preferred_days;
-  if (profile.whatsapp_phone !== undefined) clean.whatsapp_phone = profile.whatsapp_phone.trim();
-  if (profile.reminder_email !== undefined) clean.reminder_email = profile.reminder_email.trim();
-  if (profile.preferred_voice !== undefined) clean.preferred_voice = profile.preferred_voice;
+  if (profile.whatsapp_phone !== undefined) {
+    clean.whatsapp_phone = profile.whatsapp_phone.trim().slice(0, 32);
+  }
+  if (profile.reminder_email !== undefined) {
+    clean.reminder_email = profile.reminder_email.trim().slice(0, 320);
+  }
+  if (profile.preferred_voice !== undefined) {
+    clean.preferred_voice = profile.preferred_voice.trim().slice(0, 120);
+  }
   if (profile.preferred_speed !== undefined) clean.preferred_speed = profile.preferred_speed;
   if (profile.theme_preference !== undefined) clean.theme_preference = profile.theme_preference;
   if (profile.paper_tint !== undefined) clean.paper_tint = profile.paper_tint;

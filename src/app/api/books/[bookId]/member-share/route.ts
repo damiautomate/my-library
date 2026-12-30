@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { FieldValue } from "firebase-admin/firestore";
 import { adminDb } from "@/lib/firebase/admin";
 import { isSafeDocId, verifyRequestUser } from "@/lib/server-auth";
+import { filterActiveUserIds } from "@/lib/server-users";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -28,7 +29,11 @@ export async function POST(
 
   let body: { sharedWith?: string[]; leaveShare?: boolean };
   try {
-    body = (await req.json()) as typeof body;
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    body = parsed as typeof body;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -72,18 +77,9 @@ export async function POST(
       ),
     ).slice(0, 150);
 
-    // Filter to active non-disabled user UIDs only
-    const validUids: string[] = [];
-    if (requested.length > 0) {
-      const usersSnap = await adminDb.collection("users").limit(250).get();
-      const activeSet = new Set<string>();
-      for (const u of usersSnap.docs) {
-        if (u.data()?.disabled !== true) activeSet.add(u.id);
-      }
-      for (const uid of requested) {
-        if (activeSet.has(uid)) validUids.push(uid);
-      }
-    }
+    // Validate requested active user UIDs directly (scales to unlimited members)
+    const validUids =
+      requested.length > 0 ? await filterActiveUserIds(requested) : [];
 
     const patch: Record<string, unknown> = {
       shared_with: validUids,

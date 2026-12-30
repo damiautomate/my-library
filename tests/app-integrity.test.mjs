@@ -153,7 +153,11 @@ const serverAuthMod = await import("@/lib/server-auth");
 const chunkedMod = await import("@/lib/chunked-file");
 const whatsappMod = await import("@/lib/whatsapp");
 const whatsappUsersMod = await import("@/lib/whatsapp-users");
+const serverUsersMod = await import("@/lib/server-users");
 const whatsappStatusRoute = await import("@/app/api/whatsapp/status/route");
+const whatsappWebhookRoute = await import("@/app/api/whatsapp/webhook/route");
+const whatsappNudgeTickRoute = await import("@/app/api/whatsapp/nudge-tick/route");
+const whatsappCheckinRoute = await import("@/app/api/whatsapp/checkin/route");
 const authGuardMod = await import("@/lib/auth-guard");
 const nudgeMod = await import("@/lib/ai/coach-nudge");
 const growthMod = await import("@/lib/growth-assessments");
@@ -980,7 +984,19 @@ test("Static security & robustness invariants across src/", () => {
 
   const authGuardSrc = fs.readFileSync(path.resolve("src/components/library/AuthGuard.tsx"), "utf8");
   assert.match(authGuardSrc, /shouldSignOutForMissingUserDoc/, "AuthGuard must verify missing user doc via offline-safe helper");
+  assert.match(authGuardSrc, /addEventListener\("online"/, "AuthGuard must re-verify on browser online reconnect when userDoc is null");
   assert.equal(/\.catch\(\(\)\s*=>\s*\{[\s\S]*signOutUser/.test(authGuardSrc), false, "AuthGuard must never unconditionally sign out in a catch block");
+
+  const authCtxSrc = fs.readFileSync(path.resolve("src/contexts/AuthContext.tsx"), "utf8");
+  assert.match(authCtxSrc, /resolveUserDocSnapshot/, "AuthContext must ignore offline cache-only missing user docs");
+  assert.match(authCtxSrc, /isPermissionDeniedError/, "AuthContext must surface permission-denied instead of freezing loading forever");
+  assert.match(authCtxSrc, /addEventListener\("online"/, "AuthContext must recover errored onSnapshot listeners when back online");
+
+  const planPageSrc = fs.readFileSync(path.resolve("src/app/library/plan/page.tsx"), "utf8");
+  assert.match(planPageSrc, /\/api\/whatsapp\/status/, "Plan page must route WhatsApp phone edits through /api/whatsapp/status for uniqueness enforcement");
+
+  const membersDirSrc = fs.readFileSync(path.resolve("src/app/api/members/directory/route.ts"), "utf8");
+  assert.equal(/\.collection\("users"\)\.limit\(200\)/.test(membersDirSrc), false, "members/directory must paginate past 200 users");
 
   const waWebhook = fs.readFileSync(path.resolve("src/app/api/whatsapp/webhook/route.ts"), "utf8");
   assert.match(waWebhook, /timingSafeEqual/, "whatsapp/webhook GET verify_token must use timingSafeEqual");
@@ -1387,6 +1403,76 @@ test("POST /api/whatsapp/status hardens error handling across all actions & dete
     );
     assert.equal(queryFailRes.status, 500);
     assert.equal(adminWrites.length, 0, "Failed phone lookup must NOT bypass uniqueness check and write");
+
+    // 8. null field coercion NEVER writes literal "null"; non-string non-null rejected with 400
+    adminWrites.length = 0;
+    globalThis.__ML_TEST_MOCKS__.adminQuery = async () => ({ docs: [], empty: true });
+    const nullCoerceRes = await whatsappStatusRoute.POST(
+      makePostReq(
+        { whatsappPhone: null, coachVoice: null, coachNickname: null },
+        "member-token",
+      ),
+    );
+    assert.equal(nullCoerceRes.status, 200);
+    const threadWrite = adminWrites.find((w) => w.p.startsWith("accountability_threads/"));
+    const userWrite = adminWrites.find((w) => w.p.startsWith("users/"));
+    assert.equal(threadWrite?.d?.coach_voice, "Andrew");
+    assert.equal(threadWrite?.d?.coach_nickname, "");
+    assert.equal(userWrite?.d?.life_profile?.whatsapp_phone, "");
+
+    assert.equal(
+      (await whatsappStatusRoute.POST(makePostReq({ whatsappPhone: 12345 }, "member-token"))).status,
+      400,
+    );
+    assert.equal(
+      (await whatsappStatusRoute.POST(makePostReq({ coachVoice: { bad: 1 } }, "member-token"))).status,
+      400,
+    );
+
+    // 9. Invalid quiet-hours times ("99:99", "25:75") are NOT persisted; valid "6:30" normalized to "06:30"
+    adminWrites.length = 0;
+    const quietRes = await whatsappStatusRoute.POST(
+      makePostReq(
+        { nudgeQuietStart: "99:99", nudgeQuietEnd: "6:30" },
+        "member-token",
+      ),
+    );
+    assert.equal(quietRes.status, 200);
+    assert.equal("nudge_quiet_start" in adminWrites[0].d, false, "Invalid quiet start 99:99 must be ignored");
+    assert.equal(adminWrites[0].d.nudge_quiet_end, "06:30");
+
+    // 10. Unknown action returns 400 with ZERO writes
+    adminWrites.length = 0;
+    const unknownActRes = await whatsappStatusRoute.POST(
+      makePostReq({ action: "typo_unknown_action" }),
+    );
+    assert.equal(unknownActRes.status, 400);
+    assert.equal(adminWrites.length, 0);
+
+    // 11. dedupe_thread preserves unrelated consecutive user messages and empty messages
+    adminWrites.length = 0;
+    globalThis.__ML_TEST_MOCKS__.adminDocGet = async (p) => {
+      if (p === "accountability_threads/admin_ok_coach") {
+        return {
+          exists: true,
+          data: () => ({
+            messages: [
+              { role: "user", content: "Hi" },
+              { role: "user", content: "Also check chapter 2" },
+              { role: "user", content: "Hi" },
+              { role: "user", content: "" },
+              { role: "coach", content: "Reply" },
+              { role: "user", content: "" },
+            ],
+          }),
+        };
+      }
+      return globalThis.__ML_TEST_MOCKS__.adminGetDoc("users", p.split("/")[1]);
+    };
+    const dedupeSafeRes = await whatsappStatusRoute.POST(makePostReq({ action: "dedupe_thread" }));
+    assert.equal(dedupeSafeRes.status, 200);
+    const dedupeSafeBody = await dedupeSafeRes.json();
+    assert.equal(dedupeSafeBody.after, 6, "Must not delete unrelated consecutive user messages or empty items");
   } finally {
     globalThis.__ML_TEST_MOCKS__.adminDocGet = prevDocGet;
     globalThis.__ML_TEST_MOCKS__.adminDocSet = prevDocSet;
@@ -1394,6 +1480,189 @@ test("POST /api/whatsapp/status hardens error handling across all actions & dete
     if (prevProj === undefined) delete process.env.FIREBASE_ADMIN_PROJECT_ID; else process.env.FIREBASE_ADMIN_PROJECT_ID = prevProj;
     if (prevEmail === undefined) delete process.env.FIREBASE_ADMIN_CLIENT_EMAIL; else process.env.FIREBASE_ADMIN_CLIENT_EMAIL = prevEmail;
     if (prevKey === undefined) delete process.env.FIREBASE_ADMIN_PRIVATE_KEY; else process.env.FIREBASE_ADMIN_PRIVATE_KEY = prevKey;
+  }
+});
+
+test("AuthContext snapshot classifier, WhatsApp index fallback, webhook lookup resilience, nudge-tick/checkin JSON guards & server-users scaling", async () => {
+  // 1. resolveUserDocSnapshot & isPermissionDeniedError
+  assert.deepEqual(
+    authGuardMod.resolveUserDocSnapshot({ exists: () => false, metadata: { fromCache: true }, data: () => undefined }),
+    { apply: false },
+    "Offline cache miss must not overwrite userDoc to null",
+  );
+  assert.deepEqual(
+    authGuardMod.resolveUserDocSnapshot({ exists: () => false, metadata: { fromCache: false }, data: () => undefined }),
+    { apply: true, value: null },
+  );
+  assert.deepEqual(
+    authGuardMod.resolveUserDocSnapshot({ exists: () => true, metadata: { fromCache: true }, data: () => ({ role: "member" }) }),
+    { apply: true, value: { role: "member" } },
+  );
+  assert.equal(authGuardMod.isPermissionDeniedError({ code: "permission-denied" }), true);
+  assert.equal(authGuardMod.isPermissionDeniedError({ code: "PERMISSION_DENIED" }), true);
+  assert.equal(authGuardMod.isPermissionDeniedError({ code: "firestore/permission-denied" }), true);
+  assert.equal(authGuardMod.isPermissionDeniedError({ code: "unavailable" }), false);
+
+  // 2. findUserIdByWhatsAppPhone handles NaN pageSize & FAILED_PRECONDITION fallback to __name__
+  const prevQuery = globalThis.__ML_TEST_MOCKS__.adminQuery;
+  const prevDocGet = globalThis.__ML_TEST_MOCKS__.adminDocGet;
+  const prevDocSet = globalThis.__ML_TEST_MOCKS__.adminDocSet;
+  const prevToken = process.env.WHATSAPP_ACCESS_TOKEN;
+  const prevPhoneId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const prevSecret = process.env.WHATSAPP_APP_SECRET;
+  process.env.WHATSAPP_ACCESS_TOKEN = "test-wa-tok";
+  process.env.WHATSAPP_PHONE_NUMBER_ID = "123456789";
+  delete process.env.WHATSAPP_APP_SECRET;
+
+  try {
+    let seenLimit = null;
+    globalThis.__ML_TEST_MOCKS__.adminQuery = async (_col, state) => {
+      seenLimit = state.limitVal;
+      return { docs: [], empty: true };
+    };
+    await whatsappUsersMod.findUserIdByWhatsAppPhone("+2348012345678", { pageSize: Number.NaN });
+    assert.equal(seenLimit, 500, "NaN pageSize must default cleanly to 500");
+
+    // Simulate Firestore FAILED_PRECONDITION (code 9) on phone index -> fallback to __name__ pagination
+    const fallbackUsers = Array.from({ length: 260 }, (_, i) => ({
+      id: `u_${String(i).padStart(4, "0")}`,
+      disabled: false,
+      display_name: `Reader ${i}`,
+      role: i === 0 ? "admin" : "member",
+      life_profile: i === 255 ? { whatsapp_phone: "+234 809 333 4444" } : {},
+    }));
+    let fallbackQueries = 0;
+    globalThis.__ML_TEST_MOCKS__.adminQuery = async (_col, state) => {
+      if (state.wheres.some((w) => w.field === "life_profile.whatsapp_phone")) {
+        const err = new Error("9 FAILED_PRECONDITION: single-field index exempted");
+        err.code = 9;
+        throw err;
+      }
+      assert.equal(state.orderBys[0]?.field, "__name__");
+      fallbackQueries++;
+      let rows = [...fallbackUsers].sort((a, b) => a.id.localeCompare(b.id));
+      if (state.cursor) {
+        const idx = rows.findIndex((r) => r.id === state.cursor.id);
+        rows = idx >= 0 ? rows.slice(idx + 1) : [];
+      }
+      const page = state.limitVal ? rows.slice(0, state.limitVal) : rows;
+      return {
+        empty: page.length === 0,
+        docs: page.map((r) => ({
+          id: r.id,
+          exists: true,
+          data: () => ({
+            disabled: r.disabled,
+            display_name: r.display_name,
+            role: r.role,
+            life_profile: r.life_profile,
+          }),
+        })),
+      };
+    };
+
+    const fallbackHit = await whatsappUsersMod.findUserIdByWhatsAppPhone("08093334444", {
+      pageSize: 100,
+    });
+    assert.equal(fallbackHit, "u_0255");
+    assert.ok(fallbackQueries >= 3, `Expected multi-page __name__ fallback scan (ran ${fallbackQueries})`);
+
+    // 3. listActiveDirectoryMembers paginates past 200+ users & skips caller
+    const dirMembers = await serverUsersMod.listActiveDirectoryMembers("u_0000", { pageSize: 100 });
+    assert.equal(dirMembers.length, 259, "Directory must include all 259 active peers beyond 200");
+    assert.equal(dirMembers.some((m) => m.uid === "u_0000"), false);
+
+    // 4. filterActiveUserIds checks specific UIDs directly (active kept, disabled/missing dropped)
+    globalThis.__ML_TEST_MOCKS__.adminDocGet = async (p) => {
+      if (p === "users/u_active_999") return { id: "u_active_999", exists: true, data: () => ({ disabled: false }) };
+      if (p === "users/u_disabled") return { id: "u_disabled", exists: true, data: () => ({ disabled: true }) };
+      return { id: p.split("/")[1], exists: false, data: () => undefined };
+    };
+    const validIds = await serverUsersMod.filterActiveUserIds([
+      "u_active_999",
+      "u_disabled",
+      "u_missing",
+      "../evil",
+    ]);
+    assert.deepEqual(validIds, ["u_active_999"]);
+
+    // 5. Webhook POST handles transient findUserByWhatsAppPhone failure gracefully without crashing unhandled
+    globalThis.__ML_TEST_MOCKS__.adminQuery = async () => {
+      throw new Error("Transient Firestore outage during webhook lookup");
+    };
+    globalThis.__ML_TEST_MOCKS__.adminDocGet = async () => ({ exists: false, data: () => undefined });
+    globalThis.__ML_TEST_MOCKS__.adminDocSet = async () => {};
+    const badJsonWebhook = await whatsappWebhookRoute.POST({
+      headers: new Headers(),
+      nextUrl: new URL("https://example.com/api/whatsapp/webhook"),
+      text: async () => "null",
+    });
+    assert.equal(badJsonWebhook.status, 400);
+
+    const lookupFailWebhook = await whatsappWebhookRoute.POST({
+      headers: new Headers(),
+      nextUrl: new URL("https://example.com/api/whatsapp/webhook"),
+      text: async () =>
+        JSON.stringify({
+          entry: [
+            {
+              changes: [
+                {
+                  value: {
+                    messages: [
+                      {
+                        id: "wamid.transient_lookup_test",
+                        from: "2348012345678",
+                        type: "text",
+                        text: { body: "Hello Coach" },
+                      },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+    });
+    assert.equal(lookupFailWebhook.status, 200, "Webhook must handle lookup errors cleanly instead of crashing unhandled");
+
+    // 6. nudge-tick & checkin reject non-object JSON (null / arrays) with 400
+    const nullNudge = await whatsappNudgeTickRoute.POST({
+      headers: new Headers(),
+      nextUrl: new URL("https://example.com/api/whatsapp/nudge-tick"),
+      text: async () => "null",
+    });
+    assert.equal(nullNudge.status, 400);
+
+    const arrCheckin = await whatsappCheckinRoute.POST({
+      headers: new Headers(),
+      nextUrl: new URL("https://example.com/api/whatsapp/checkin"),
+      text: async () => "[]",
+    });
+    assert.equal(arrCheckin.status, 400);
+
+    // 7. saveLifeProfile clamps lengths and finite indexes to match firestore.rules
+    resetTestState();
+    await planningMod.saveLifeProfile("u1", {
+      ...planningMod.DEFAULT_LIFE_PROFILE,
+      active_pillar_index: Number.NaN,
+      whatsapp_phone: "+234" + "9".repeat(60),
+      reminder_email: "a".repeat(400),
+      preferred_voice: "V".repeat(200),
+    });
+    assert.equal(calls.setDoc.length, 1);
+    const savedLp = calls.setDoc[0].data.life_profile;
+    assert.equal(savedLp.active_pillar_index, 0);
+    assert.equal(savedLp.whatsapp_phone.length, 32);
+    assert.equal(savedLp.reminder_email.length, 320);
+    assert.equal(savedLp.preferred_voice.length, 120);
+  } finally {
+    globalThis.__ML_TEST_MOCKS__.adminQuery = prevQuery;
+    globalThis.__ML_TEST_MOCKS__.adminDocGet = prevDocGet;
+    globalThis.__ML_TEST_MOCKS__.adminDocSet = prevDocSet;
+    if (prevToken === undefined) delete process.env.WHATSAPP_ACCESS_TOKEN; else process.env.WHATSAPP_ACCESS_TOKEN = prevToken;
+    if (prevPhoneId === undefined) delete process.env.WHATSAPP_PHONE_NUMBER_ID; else process.env.WHATSAPP_PHONE_NUMBER_ID = prevPhoneId;
+    if (prevSecret === undefined) delete process.env.WHATSAPP_APP_SECRET; else process.env.WHATSAPP_APP_SECRET = prevSecret;
   }
 });
 

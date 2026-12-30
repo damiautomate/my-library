@@ -10,6 +10,10 @@ import {
 import { onAuthStateChanged, User as FirebaseUser } from "firebase/auth";
 import { doc, getDoc, onSnapshot } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase/client";
+import {
+  isPermissionDeniedError,
+  resolveUserDocSnapshot,
+} from "@/lib/auth-guard";
 import { setBooksViewerContext } from "@/lib/books";
 import type { UserDoc } from "@/lib/types";
 
@@ -60,6 +64,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!firebaseUser) return;
     let active = true;
+    let unsub: (() => void) | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let waitingForOnline = false;
+
     const applyDoc = (next: UserDoc | null) => {
       if (!active) return;
       setUserDoc(next);
@@ -70,24 +78,77 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         canSeeLibrary: admin || next?.can_see_library !== false,
       });
     };
+
     const userRef = doc(db, "users", firebaseUser.uid);
-    const unsub = onSnapshot(
-      userRef,
-      (snap) => {
-        applyDoc(snap.exists() ? (snap.data() as UserDoc) : null);
-      },
-      (err) => {
-        console.warn("[auth] users/{uid} snapshot error, trying one-shot getDoc:", err);
-        void getDoc(userRef)
-          .then((snap) => applyDoc(snap.exists() ? (snap.data() as UserDoc) : null))
-          .catch(() => {
-            // Leave existing state intact if offline; AuthGuard won't falsely sign out
-          });
-      },
-    );
+
+    const handleOnline = () => {
+      if (!active || !waitingForOnline) return;
+      waitingForOnline = false;
+      subscribe();
+    };
+
+    const scheduleReconnect = () => {
+      if (!active) return;
+      waitingForOnline = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => {
+        if (!active || !waitingForOnline) return;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+        waitingForOnline = false;
+        subscribe();
+      }, 5000);
+    };
+
+    const subscribe = () => {
+      if (!active) return;
+      if (unsub) {
+        unsub();
+        unsub = null;
+      }
+      unsub = onSnapshot(
+        userRef,
+        (snap) => {
+          const resolved = resolveUserDocSnapshot<UserDoc>(snap);
+          if (resolved.apply) applyDoc(resolved.value);
+        },
+        (err) => {
+          // Firestore permanently closes an errored onSnapshot listener.
+          unsub = null;
+          console.warn("[auth] users/{uid} snapshot error, trying one-shot getDoc:", err);
+          void getDoc(userRef)
+            .then((snap) => {
+              const resolved = resolveUserDocSnapshot<UserDoc>(snap);
+              if (resolved.apply) {
+                applyDoc(resolved.value);
+                if (resolved.value !== null) scheduleReconnect();
+              } else {
+                scheduleReconnect();
+              }
+            })
+            .catch((getErr) => {
+              if (isPermissionDeniedError(getErr) || isPermissionDeniedError(err)) {
+                applyDoc(null);
+                return;
+              }
+              // Offline / transient network failure: preserve session and reconnect on online.
+              scheduleReconnect();
+            });
+        },
+      );
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", handleOnline);
+    }
+    subscribe();
+
     return () => {
       active = false;
-      unsub();
+      if (retryTimer) clearTimeout(retryTimer);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", handleOnline);
+      }
+      if (unsub) unsub();
     };
   }, [firebaseUser]);
 

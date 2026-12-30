@@ -6,6 +6,7 @@ import {
   isTrustedCloudinaryUrl,
   verifyRequestUser,
 } from "@/lib/server-auth";
+import { filterActiveUserIds } from "@/lib/server-users";
 import { classifyBook } from "@/lib/ai/classify";
 import { fetchBookBytes } from "@/lib/chunked-file";
 import { extractPdfMetaFromBuffer } from "@/lib/pdf-extract";
@@ -115,7 +116,11 @@ export async function POST(req: NextRequest) {
     alreadyAiFilled?: boolean;
   };
   try {
-    body = (await req.json()) as typeof body;
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+    }
+    body = parsed as typeof body;
   } catch {
     return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
   }
@@ -193,14 +198,17 @@ export async function POST(req: NextRequest) {
       ).slice(0, 100)
     : [];
 
-  const validSharedWith: string[] = [];
+  let validSharedWith: string[] = [];
   if (requestedShare.length > 0) {
-    const usersSnap = await adminDb.collection("users").limit(250).get();
-    const activeSet = new Set(
-      usersSnap.docs.filter((d) => d.data()?.disabled !== true).map((d) => d.id),
-    );
-    for (const u of requestedShare) {
-      if (activeSet.has(u)) validSharedWith.push(u);
+    try {
+      validSharedWith = await filterActiveUserIds(requestedShare);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[member-upload] recipient lookup failed:", msg);
+      return NextResponse.json(
+        { error: `Could not verify sharing recipients: ${msg}` },
+        { status: 500 },
+      );
     }
   }
 
@@ -215,18 +223,27 @@ export async function POST(req: NextRequest) {
   // Prevent arbitrary book overwrite: if the requested bookId already exists,
   // only an admin or the personal book's existing owner may overwrite it.
   if (body.bookId) {
-    const existingSnap = await bookRef.get();
-    if (existingSnap.exists) {
-      const existingData = existingSnap.data() ?? {};
-      const ownsPersonal =
-        existingData.owner_uid === caller.uid &&
-        existingData.status === "personal";
-      if (!caller.isAdmin && !ownsPersonal) {
-        return NextResponse.json(
-          { error: "A book with this ID already exists." },
-          { status: 409 },
-        );
+    try {
+      const existingSnap = await bookRef.get();
+      if (existingSnap.exists) {
+        const existingData = existingSnap.data() ?? {};
+        const ownsPersonal =
+          existingData.owner_uid === caller.uid &&
+          existingData.status === "personal";
+        if (!caller.isAdmin && !ownsPersonal) {
+          return NextResponse.json(
+            { error: "A book with this ID already exists." },
+            { status: 409 },
+          );
+        }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[member-upload] existing book check failed:", msg);
+      return NextResponse.json(
+        { error: `Could not verify book ID: ${msg}` },
+        { status: 500 },
+      );
     }
   }
 
@@ -432,7 +449,16 @@ export async function POST(req: NextRequest) {
     if (v !== undefined) clean[k] = v;
   }
 
-  await bookRef.set(clean);
+  try {
+    await bookRef.set(clean);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[member-upload] save failed:", msg);
+    return NextResponse.json(
+      { error: `Could not save uploaded book: ${msg}` },
+      { status: 500 },
+    );
+  }
 
   return NextResponse.json({
     ok: true,
@@ -461,20 +487,29 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: "Invalid bookId" }, { status: 400 });
   }
 
-  const ref = adminDb.collection("books").doc(bookId);
-  const snap = await ref.get();
-  if (!snap.exists) {
-    return NextResponse.json({ error: "Book not found" }, { status: 404 });
-  }
-  const book = snap.data() ?? {};
-  const isOwner = book.owner_uid === caller.uid && book.status === "personal";
-  if (!caller.isAdmin && !isOwner) {
+  try {
+    const ref = adminDb.collection("books").doc(bookId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return NextResponse.json({ error: "Book not found" }, { status: 404 });
+    }
+    const book = snap.data() ?? {};
+    const isOwner = book.owner_uid === caller.uid && book.status === "personal";
+    if (!caller.isAdmin && !isOwner) {
+      return NextResponse.json(
+        { error: "Only the uploader or an admin can delete this book." },
+        { status: 403 },
+      );
+    }
+
+    await ref.delete();
+    return NextResponse.json({ ok: true, deleted: bookId });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[member-upload] delete failed:", msg);
     return NextResponse.json(
-      { error: "Only the uploader or an admin can delete this book." },
-      { status: 403 },
+      { error: `Could not delete book: ${msg}` },
+      { status: 500 },
     );
   }
-
-  await ref.delete();
-  return NextResponse.json({ ok: true, deleted: bookId });
 }

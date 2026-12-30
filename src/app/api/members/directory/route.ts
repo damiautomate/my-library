@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { adminDb } from "@/lib/firebase/admin";
 import { verifyRequestUser } from "@/lib/server-auth";
+import { listActiveDirectoryMembers } from "@/lib/server-users";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -15,26 +15,7 @@ export async function GET(req: NextRequest) {
   if (caller instanceof NextResponse) return caller;
 
   try {
-    const snap = await adminDb.collection("users").limit(200).get();
-    const members: Array<{ uid: string; display_name: string; role: "admin" | "member" }> = [];
-    for (const d of snap.docs) {
-      if (d.id === caller.uid) continue;
-      const data = d.data() ?? {};
-      if (data.disabled === true) continue;
-      const rawName = String(data.display_name || "Member").trim();
-      const baseName = rawName.includes("@") ? rawName.split("@")[0] : rawName;
-      const stripped = baseName.replace(/\.(biz|com|org|net|io|ng)$/i, "").trim();
-      const cleanName = stripped
-        ? stripped.charAt(0).toUpperCase() + stripped.slice(1)
-        : "Member";
-      members.push({
-        uid: d.id,
-        display_name: cleanName,
-        role: data.role === "admin" ? "admin" : "member",
-      });
-    }
-
-    members.sort((a, b) => a.display_name.localeCompare(b.display_name));
+    const members = await listActiveDirectoryMembers(caller.uid);
     return NextResponse.json({ ok: true, members });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

@@ -24,15 +24,32 @@ export function AuthGuard({ children, requireAdmin = false }: AuthGuardProps) {
     // Signed in but no Firestore user doc in snapshot yet: confirm once with a direct
     // read so a freshly onboarded invited user whose doc just landed isn't falsely
     // signed out during snapshot propagation, and transient offline errors never log
-    // out a valid member.
+    // out a valid member. If offline prevented verification, re-verify once back online.
     if (firebaseUser && userDoc === null) {
       let cancelled = false;
-      void shouldSignOutForMissingUserDoc(firebaseUser.uid).then((mustSignOut) => {
-        if (cancelled || !mustSignOut) return;
-        void signOutUser().finally(() => router.replace("/?invite_required=1"));
-      });
+      let verifying = false;
+      const runVerification = () => {
+        if (cancelled || verifying) return;
+        verifying = true;
+        void shouldSignOutForMissingUserDoc(firebaseUser.uid)
+          .then((mustSignOut) => {
+            if (cancelled || !mustSignOut) return;
+            void signOutUser().finally(() => router.replace("/?invite_required=1"));
+          })
+          .finally(() => {
+            verifying = false;
+          });
+      };
+      runVerification();
+      const handleOnline = () => runVerification();
+      if (typeof window !== "undefined") {
+        window.addEventListener("online", handleOnline);
+      }
       return () => {
         cancelled = true;
+        if (typeof window !== "undefined") {
+          window.removeEventListener("online", handleOnline);
+        }
       };
     }
     // Suspended by an admin → sign out, then back to landing

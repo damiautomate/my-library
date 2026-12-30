@@ -29,6 +29,7 @@ export async function probeWhatsAppNumber(): Promise<{
       {
         headers: { Authorization: `Bearer ${accessToken}` },
         cache: "no-store",
+        signal: AbortSignal.timeout(12_000),
       },
     );
     const data = (await res.json().catch(() => ({}))) as {
@@ -87,7 +88,7 @@ export async function inspectWabaSubscription(
   try {
     const dbgRes = await fetch(
       `https://graph.facebook.com/${GRAPH_VERSION}/debug_token?input_token=${encodeURIComponent(accessToken)}&access_token=${encodeURIComponent(accessToken)}`,
-      { cache: "no-store" },
+      { cache: "no-store", signal: AbortSignal.timeout(12_000) },
     );
     const dbg = (await dbgRes.json().catch(() => ({}))) as {
       data?: {
@@ -127,7 +128,11 @@ export async function inspectWabaSubscription(
       try {
         const meBiz = await fetch(
           `https://graph.facebook.com/${GRAPH_VERSION}/me/businesses?fields=id`,
-          { headers: { Authorization: `Bearer ${accessToken}` }, cache: "no-store" },
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            cache: "no-store",
+            signal: AbortSignal.timeout(12_000),
+          },
         );
         const meData = (await meBiz.json().catch(() => ({}))) as {
           data?: Array<{ id?: string }>;
@@ -141,7 +146,11 @@ export async function inspectWabaSubscription(
         try {
           const wRes = await fetch(
             `https://graph.facebook.com/${GRAPH_VERSION}/${encodeURIComponent(bid)}/owned_whatsapp_business_accounts?fields=id,name,phone_numbers{id}`,
-            { headers: { Authorization: `Bearer ${accessToken}` }, cache: "no-store" },
+            {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              cache: "no-store",
+              signal: AbortSignal.timeout(12_000),
+            },
           );
           const wData = (await wRes.json().catch(() => ({}))) as {
             data?: Array<{
@@ -178,6 +187,7 @@ export async function inspectWabaSubscription(
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           cache: "no-store",
+          signal: AbortSignal.timeout(12_000),
         },
       );
       const j = (await r.json().catch(() => ({}))) as {
@@ -215,6 +225,7 @@ export async function inspectWabaSubscription(
             override_callback_uri: "https://my-library-gold.vercel.app/api/whatsapp/webhook",
             verify_token: getWhatsAppConfig().verifyToken || undefined,
           }),
+          signal: AbortSignal.timeout(12_000),
         },
       );
       const subData = (await subRes.json().catch(() => ({}))) as {
@@ -227,6 +238,7 @@ export async function inspectWabaSubscription(
           {
             method: "POST",
             headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(12_000),
           },
         );
         const subData2 = (await subRes2.json().catch(() => ({}))) as {
@@ -706,6 +718,7 @@ export async function ensureCoachUtilityTemplate(
       {
         headers: { Authorization: `Bearer ${accessToken}` },
         cache: "no-store",
+        signal: AbortSignal.timeout(12_000),
       },
     );
     const listData = (await listRes.json().catch(() => ({}))) as {
@@ -782,6 +795,7 @@ export async function ensureCoachUtilityTemplate(
             },
           ],
         }),
+        signal: AbortSignal.timeout(15_000),
       },
     );
     const createData = (await createRes.json().catch(() => ({}))) as {

@@ -37,8 +37,17 @@ export async function POST(req: NextRequest) {
   let uid = "";
   let body: { sendVoice?: boolean; customPrompt?: string; phoneOverride?: string } = {};
   try {
-    body = (await req.json()) as typeof body;
-  } catch {}
+    const raw = await req.text();
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+      }
+      body = parsed as typeof body;
+    }
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
 
   const cronHeader =
     req.headers.get("x-cron-secret") ||
@@ -48,19 +57,28 @@ export async function POST(req: NextRequest) {
   const cronSecret = (process.env.CRON_SECRET || cfg.verifyToken || "").trim();
 
   let isAdminCaller = false;
-  if (req.headers.get("x-sync-token")) {
-    const syncAuth = await verifyDesktopSyncRequest(req);
-    if (syncAuth instanceof NextResponse) return syncAuth;
-    uid = syncAuth.ownerUid;
-    isAdminCaller = true;
-  } else if (cronSecret && cronHeader && safeSecretEqual(cronHeader, cronSecret) && cfg.defaultUid) {
-    uid = cfg.defaultUid;
-    isAdminCaller = true;
-  } else {
-    const caller = await verifyRequestUser(req);
-    if (caller instanceof NextResponse) return caller;
-    uid = caller.uid;
-    isAdminCaller = caller.isAdmin;
+  try {
+    if (req.headers.get("x-sync-token")) {
+      const syncAuth = await verifyDesktopSyncRequest(req);
+      if (syncAuth instanceof NextResponse) return syncAuth;
+      uid = syncAuth.ownerUid;
+      isAdminCaller = true;
+    } else if (cronSecret && cronHeader && safeSecretEqual(cronHeader, cronSecret) && cfg.defaultUid) {
+      uid = cfg.defaultUid;
+      isAdminCaller = true;
+    } else {
+      const caller = await verifyRequestUser(req);
+      if (caller instanceof NextResponse) return caller;
+      uid = caller.uid;
+      isAdminCaller = caller.isAdmin;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error("[whatsapp/checkin] auth resolution failed:", msg);
+    return NextResponse.json(
+      { error: `Authentication check failed: ${msg}` },
+      { status: 503 },
+    );
   }
 
   if (!isWhatsAppConfigured()) {
