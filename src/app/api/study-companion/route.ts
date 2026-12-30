@@ -54,10 +54,10 @@ export async function POST(req: NextRequest) {
         const pd = pSnap.data() ?? {};
         const cr = (pd.completion_reflection ?? null) as Record<string, unknown> | null;
         const parts = [
-          cr?.core_thesis ? `Core Thesis: ${String(cr.core_thesis).trim().slice(0, 400)}` : null,
-          cr?.lessons_learned ? `Lessons & Reflections:\n${String(cr.lessons_learned).trim().slice(0, 1400)}` : null,
-          cr?.action_commitments ? `Action Commitments:\n${String(cr.action_commitments).trim().slice(0, 500)}` : null,
-          !cr?.lessons_learned && pd.notes ? `Reader Notes:\n${String(pd.notes).trim().slice(0, 900)}` : null,
+          cr?.core_thesis ? `Core Thesis: ${String(cr.core_thesis).trim().slice(0, 1200)}` : null,
+          cr?.lessons_learned ? `Lessons & Reflections:\n${String(cr.lessons_learned).trim().slice(0, 6000)}` : null,
+          cr?.action_commitments ? `Action Commitments:\n${String(cr.action_commitments).trim().slice(0, 1500)}` : null,
+          !cr?.lessons_learned && pd.notes ? `Reader Notes:\n${String(pd.notes).trim().slice(0, 2000)}` : null,
         ].filter(Boolean);
         if (parts.length > 0) {
           readerReflectionBlock = `Reader's Own Reflections & Notes on This Book:\n${parts.join("\n")}`;

@@ -369,7 +369,7 @@ export async function runLibraryKeeperTurn(opts: {
           .slice(0, 5)
           .map(
             (r) =>
-              `- [id:${r.bookId}] "${r.bookTitle}" [${r.status === "completed" ? "100% Mastered" : "Draft Saved"}]: ${r.lessonsLearned.slice(0, 450)}${r.actionCommitments ? ` | Commitments: ${r.actionCommitments.slice(0, 220)}` : ""}`,
+              `- [id:${r.bookId}] "${r.bookTitle}" [${r.status === "completed" ? "100% Mastered" : "Draft Saved"}]: ${r.lessonsLearned.slice(0, 3000)}${r.actionCommitments ? ` | Commitments: ${r.actionCommitments.slice(0, 800)}` : ""}`,
           )
           .join("\n")}`
       : null,

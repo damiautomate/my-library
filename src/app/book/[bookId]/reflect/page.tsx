@@ -88,6 +88,48 @@ function localDraftKey(userId: string, bookId: string): string {
   return `ml.reflectionDraft.${userId}.${bookId}`;
 }
 
+function localScrollKey(userId: string, bookId: string): string {
+  return `ml.reflectScroll.${userId || "anon"}.${bookId}`;
+}
+
+interface SavedReflectScroll {
+  write: number;
+  vault: number;
+  tab: "write" | "vault";
+}
+
+function readSavedScroll(userId: string, bookId: string): SavedReflectScroll {
+  if (typeof window === "undefined" || !bookId) {
+    return { write: 0, vault: 0, tab: "write" };
+  }
+  try {
+    const raw = window.localStorage.getItem(localScrollKey(userId, bookId));
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<SavedReflectScroll>;
+      return {
+        write: typeof p.write === "number" && p.write >= 0 ? p.write : 0,
+        vault: typeof p.vault === "number" && p.vault >= 0 ? p.vault : 0,
+        tab: p.tab === "vault" ? "vault" : "write",
+      };
+    }
+  } catch {}
+  return { write: 0, vault: 0, tab: "write" };
+}
+
+function writeSavedScroll(
+  userId: string,
+  bookId: string,
+  state: SavedReflectScroll,
+): void {
+  if (typeof window === "undefined" || !bookId) return;
+  try {
+    window.localStorage.setItem(
+      localScrollKey(userId, bookId),
+      JSON.stringify(state),
+    );
+  } catch {}
+}
+
 function readLocalDraft(
   userId: string,
   bookId: string,
@@ -214,6 +256,11 @@ function BookReflectStudio() {
   const vaultScrollContainerRef = useRef<HTMLDivElement>(null);
   const savedWriteScrollRef = useRef<number>(0);
   const savedVaultScrollRef = useRef<number>(0);
+  const writeScrollRestoredRef = useRef<boolean>(false);
+  const vaultScrollRestoredRef = useRef<boolean>(false);
+  const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mobileTabRef = useRef<"write" | "vault">("write");
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Vault controls
   const [search, setSearch] = useState("");
@@ -291,12 +338,55 @@ function BookReflectStudio() {
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    setTimeout(() => {
-      setToast((cur) => (cur === msg ? null : cur));
-    }, 2600);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, 3400);
   }, []);
 
-  // Switch mobile tabs while preserving EXACT scroll position in BOTH panes!
+  const persistScrollState = useCallback(
+    (immediate = false) => {
+      if (!bookId) return;
+      const snapshot: SavedReflectScroll = {
+        write: savedWriteScrollRef.current,
+        vault: savedVaultScrollRef.current,
+        tab: mobileTabRef.current,
+      };
+      if (immediate) {
+        if (scrollSaveTimerRef.current) {
+          clearTimeout(scrollSaveTimerRef.current);
+          scrollSaveTimerRef.current = null;
+        }
+        writeSavedScroll(userId, bookId, snapshot);
+        return;
+      }
+      if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = setTimeout(() => {
+        scrollSaveTimerRef.current = null;
+        writeSavedScroll(userId, bookId, {
+          write: savedWriteScrollRef.current,
+          vault: savedVaultScrollRef.current,
+          tab: mobileTabRef.current,
+        });
+      }, 150);
+    },
+    [userId, bookId],
+  );
+
+  // Load saved scroll positions + active tab on mount / refresh!
+  useEffect(() => {
+    if (!bookId) return;
+    const saved = readSavedScroll(userId, bookId);
+    savedWriteScrollRef.current = saved.write;
+    savedVaultScrollRef.current = saved.vault;
+    writeScrollRestoredRef.current = saved.write <= 0;
+    vaultScrollRestoredRef.current = saved.vault <= 0;
+    mobileTabRef.current = saved.tab;
+    setMobileTab(saved.tab);
+  }, [userId, bookId]);
+
+  // Switch mobile tabs while preserving EXACT scroll position in BOTH panes (in-memory + localStorage)!
   const switchMobileTab = useCallback(
     (next: "write" | "vault") => {
       if (next === mobileTab) return;
@@ -305,9 +395,11 @@ function BookReflectStudio() {
       } else if (mobileTab === "vault" && vaultScrollContainerRef.current) {
         savedVaultScrollRef.current = vaultScrollContainerRef.current.scrollTop;
       }
+      mobileTabRef.current = next;
+      persistScrollState(true);
       setMobileTab(next);
     },
-    [mobileTab],
+    [mobileTab, persistScrollState],
   );
 
   // Restore scrollTop synchronously before paint whenever mobileTab changes!
@@ -323,6 +415,80 @@ function BookReflectStudio() {
     const raf = requestAnimationFrame(restore);
     return () => cancelAnimationFrame(raf);
   }, [mobileTab]);
+
+  // Reload-proof Write Pane scroll restore (fires once pane is visible & reflection content actually hydrates!)
+  useEffect(() => {
+    if (!book || writeScrollRestoredRef.current) return;
+    const target = savedWriteScrollRef.current;
+    if (target <= 0) {
+      writeScrollRestoredRef.current = true;
+      return;
+    }
+    const contentReady = Boolean(
+      progress !== null ||
+        appliedTsRef.current >= 0 ||
+        coreThesis ||
+        lessonsLearned ||
+        actionCommitments,
+    );
+    const apply = (finalizeIfReady: boolean) => {
+      const el = writeScrollContainerRef.current;
+      if (!el || el.clientHeight <= 0) return; // Hidden tab on mobile — wait until visible!
+      if (el.scrollHeight > el.clientHeight + 20) {
+        el.scrollTop = target;
+        const maxScrollable = el.scrollHeight - el.clientHeight;
+        if (Math.abs(el.scrollTop - target) <= 40 || maxScrollable >= target - 20) {
+          writeScrollRestoredRef.current = true;
+          return;
+        }
+      }
+      if (finalizeIfReady && contentReady) {
+        writeScrollRestoredRef.current = true;
+      }
+    };
+    const raf = requestAnimationFrame(() => apply(false));
+    const t1 = setTimeout(() => apply(false), 140);
+    const t2 = setTimeout(() => apply(true), 520);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [book, progress, coreThesis, lessonsLearned, actionCommitments, mobileTab]);
+
+  // Reload-proof Vault Pane scroll restore (fires once pane is visible & highlights/notes hydrate from Firestore!)
+  useEffect(() => {
+    if (!book || vaultScrollRestoredRef.current) return;
+    const target = savedVaultScrollRef.current;
+    if (target <= 0) {
+      vaultScrollRestoredRef.current = true;
+      return;
+    }
+    if (notes.length === 0 && (progress?.highlights?.length ?? 0) === 0) return;
+    const apply = (finalize: boolean) => {
+      const el = vaultScrollContainerRef.current;
+      if (!el || el.clientHeight <= 0) return; // Hidden tab on mobile — wait until visible!
+      if (el.scrollHeight > el.clientHeight + 20) {
+        el.scrollTop = target;
+        const maxScrollable = el.scrollHeight - el.clientHeight;
+        if (Math.abs(el.scrollTop - target) <= 40 || maxScrollable >= target - 20) {
+          vaultScrollRestoredRef.current = true;
+          return;
+        }
+      }
+      if (finalize) {
+        vaultScrollRestoredRef.current = true;
+      }
+    };
+    const raf = requestAnimationFrame(() => apply(false));
+    const t1 = setTimeout(() => apply(false), 140);
+    const t2 = setTimeout(() => apply(true), 520);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, [book, notes.length, progress?.highlights?.length, mobileTab]);
 
   // Load book, progress & book notes
   useEffect(() => {
@@ -422,16 +588,26 @@ function BookReflectStudio() {
 
   useEffect(() => {
     const onVisChange = () => {
-      if (document.visibilityState === "hidden" && dirtyRef.current) {
-        void flushCloudDraft();
+      if (document.visibilityState === "hidden") {
+        persistScrollState(true);
+        if (dirtyRef.current) void flushCloudDraft();
       }
     };
+    const onBeforeUnload = () => {
+      persistScrollState(true);
+    };
     document.addEventListener("visibilitychange", onVisChange);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("pagehide", onBeforeUnload);
     return () => {
       document.removeEventListener("visibilitychange", onVisChange);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("pagehide", onBeforeUnload);
       if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+      if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-  }, [flushCloudDraft]);
+  }, [flushCloudDraft, persistScrollState]);
 
   const scheduleAutoSave = useCallback(
     (next: {
@@ -1110,12 +1286,16 @@ function BookReflectStudio() {
         </div>
       </header>
 
-      {/* Top-Anchored Toast Feedback (NEVER hidden behind mobile keyboard!) */}
+      {/* High-Contrast Top-Anchored Toast (visible in Light, Warm & Dark modes, never behind tabs or keyboard!) */}
       {toast && (
-        <div className="pointer-events-none fixed left-1/2 top-16 z-50 -translate-x-1/2">
-          <div className="flex items-center gap-2 whitespace-nowrap rounded-full border border-forest-600/30 bg-ink-900 px-4 py-2 text-xs font-semibold text-white shadow-paper-lg">
-            <CheckCircle2 size={14} className="text-emerald-400" />
-            {toast}
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed left-1/2 top-[116px] z-[80] w-max max-w-[calc(100vw-24px)] -translate-x-1/2 lg:top-[68px]"
+        >
+          <div className="flex items-center gap-2 rounded-full border border-emerald-400/50 bg-emerald-700 px-4 py-2 text-xs font-semibold text-white shadow-[0_10px_28px_rgba(0,0,0,0.35)]">
+            <CheckCircle2 size={15} className="shrink-0 text-emerald-200" />
+            <span className="truncate">{toast}</span>
           </div>
         </div>
       )}
@@ -1264,11 +1444,19 @@ function BookReflectStudio() {
             </div>
           </div>
 
-          {/* Independently Scrollable Vault List (Scroll Position Preserved!) */}
+          {/* Independently Scrollable Vault List (Scroll Position Preserved Across Tabs & Reloads!) */}
           <div
             ref={vaultScrollContainerRef}
+            onTouchStart={() => {
+              vaultScrollRestoredRef.current = true;
+            }}
+            onWheel={() => {
+              vaultScrollRestoredRef.current = true;
+            }}
             onScroll={(e) => {
+              if (!vaultScrollRestoredRef.current) return;
               savedVaultScrollRef.current = e.currentTarget.scrollTop;
+              persistScrollState(false);
             }}
             className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3.5 pb-28 sm:p-4 lg:pb-10"
           >
@@ -1653,8 +1841,16 @@ function BookReflectStudio() {
         {/* =============================================================== */}
         <main
           ref={writeScrollContainerRef}
+          onTouchStart={() => {
+            writeScrollRestoredRef.current = true;
+          }}
+          onWheel={() => {
+            writeScrollRestoredRef.current = true;
+          }}
           onScroll={(e) => {
+            if (!writeScrollRestoredRef.current) return;
             savedWriteScrollRef.current = e.currentTarget.scrollTop;
+            persistScrollState(false);
           }}
           className={
             "min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 pb-44 pt-4 sm:px-7 sm:pt-7 lg:pb-24 " +

@@ -901,7 +901,7 @@ export async function composeProactiveNudge(opts: {
           .slice(0, 3)
           .map(
             (r) =>
-              `- "${r.bookTitle}" [${r.status}]: ${r.lessonsLearned.slice(0, 600)}${r.actionCommitments ? ` | Commitments: ${r.actionCommitments.slice(0, 260)}` : ""}`,
+              `- "${r.bookTitle}" [${r.status}]: ${r.lessonsLearned.slice(0, 2500)}${r.actionCommitments ? ` | Commitments: ${r.actionCommitments.slice(0, 800)}` : ""}`,
           )
           .join("\n")
       : null,

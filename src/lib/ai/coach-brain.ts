@@ -344,9 +344,9 @@ export async function loadFullCoachContext(uid: string): Promise<CoachContextSna
         bookId: bid,
         bookTitle: title,
         status: reflDone ? "completed" : "draft",
-        coreThesis: reflThesis.slice(0, 600),
-        lessonsLearned: reflLessons.slice(0, 2200),
-        actionCommitments: reflActions.slice(0, 800),
+        coreThesis: reflThesis.slice(0, 5000),
+        lessonsLearned: reflLessons.slice(0, 25000),
+        actionCommitments: reflActions.slice(0, 8000),
         rating: typeof refl?.rating === "number" ? refl.rating : null,
         updatedAtMs: Math.max(
           Number(refl?.draft_updated_at || 0),
@@ -1201,16 +1201,26 @@ function formatFullContextForCoach(ctx: CoachContextSnapshot): string {
     sections.push(`RECENTLY FINISHED & REFLECTIONS:\n${ctx.recentlyFinished.map((x) => `- ${x}`).join("\n")}`);
   }
   if (ctx.bookReflections.length) {
+    const cleanClip = (txt: string, maxChars: number): string => {
+      if (txt.length <= maxChars) return txt;
+      const cut = txt.slice(0, maxChars);
+      const lastBreak = Math.max(cut.lastIndexOf("\n"), cut.lastIndexOf(". "));
+      return (lastBreak > maxChars * 0.65 ? cut.slice(0, lastBreak + 1) : cut).trim() +
+        "\n[...earlier notes continue in Reflection Studio]";
+    };
     sections.push(
-      `READER'S WRITTEN BOOK REFLECTIONS & DRAFTS (${ctx.bookReflections.length} books — YOU CAN READ EVERY WORD THEY WROTE HERE!):\n` +
+      `READER'S WRITTEN BOOK REFLECTIONS & DRAFTS (${ctx.bookReflections.length} books — FULL TEXT PROVIDED BELOW!):\n` +
         ctx.bookReflections
           .slice(0, 6)
-          .map((r) => {
+          .map((r, idx) => {
+            // Top 2 most recent reflections (including active drafts!) get up to 12,000 chars FULL verbatim text!
+            const lessonBudget = idx < 2 ? 12000 : 3000;
+            const actionBudget = idx < 2 ? 3000 : 1000;
             const parts = [
               `=== "${r.bookTitle}" [${r.status === "completed" ? "COMPLETED 100%" : "IN-PROGRESS DRAFT"}] ===`,
-              r.coreThesis ? `Core Thesis: ${r.coreThesis}` : null,
-              r.lessonsLearned ? `Lessons & Reflections Written:\n${r.lessonsLearned.slice(0, 1500)}` : null,
-              r.actionCommitments ? `Action Commitments Written:\n${r.actionCommitments.slice(0, 500)}` : null,
+              r.coreThesis ? `Core Thesis:\n${cleanClip(r.coreThesis, 1500)}` : null,
+              r.lessonsLearned ? `Lessons & Reflections Written:\n${cleanClip(r.lessonsLearned, lessonBudget)}` : null,
+              r.actionCommitments ? `Action Commitments Written:\n${cleanClip(r.actionCommitments, actionBudget)}` : null,
             ].filter(Boolean);
             return parts.join("\n");
           })

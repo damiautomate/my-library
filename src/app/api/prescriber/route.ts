@@ -62,7 +62,7 @@ export async function POST(req: NextRequest) {
         const tag = cr.completed_at ? "Mastered" : "Draft";
         rows.push({
           ts,
-          line: `"${title}" [${tag}]: ${(lessons || thesis).slice(0, 500)}${actions ? ` | Commitments: ${actions.slice(0, 260)}` : ""}`,
+          line: `"${title}" [${tag}]: ${(lessons || thesis).slice(0, 1800)}${actions ? ` | Commitments: ${actions.slice(0, 600)}` : ""}`,
         });
       }
       recentReflections = rows
