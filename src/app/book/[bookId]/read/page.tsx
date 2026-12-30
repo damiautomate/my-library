@@ -731,6 +731,8 @@ function ReadContent() {
               voicePlaying={audio.playing}
               voicePaused={audio.paused}
               onPlayFromPage={hasVoice ? audio.playFromPage : undefined}
+              onSeekToSentence={hasVoice ? audio.seekToSentence : undefined}
+              onSyncVoiceToPage={hasVoice ? audio.syncVoiceToPage : undefined}
               onAskBookPassage={(txt) => {
                 setAskPassage(txt);
                 setAskOpen(true);
@@ -745,6 +747,16 @@ function ReadContent() {
               compact={splitOpen}
               zenMode={zenMode}
               dockMinimized={audio.dockMinimized}
+              paperTint={paperTint}
+              onPaperTintChange={(tint) => {
+                setPaperTint(tint);
+                setAppPaperTint(tint);
+              }}
+              scheme={scheme}
+              onSchemeChange={(s) => {
+                setScheme(s);
+                setAppTheme(s);
+              }}
             />
           )}
 

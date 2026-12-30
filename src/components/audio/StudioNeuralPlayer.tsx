@@ -58,6 +58,7 @@ export interface StudioNeuralHandle {
   stepSentence: (dir: 1 | -1) => void;
   nudgeSeconds: (delta: number) => void;
   playFromPage: (page: number, snippet?: string) => Promise<void>;
+  syncCursorToPage: (page: number, opts?: { clearPaused?: boolean }) => void;
   seekToSentence: (page: number, sentenceIndex: number) => Promise<void>;
   getPageSentences: (page: number) => Promise<Array<{ index: number; text: string }>>;
   extractChapterExcerpt: (startPage?: number, maxChars?: number) => Promise<string>;
@@ -250,6 +251,8 @@ export function StudioNeuralPlayer({
     at: 0,
   });
   const playingRef = useRef(false);
+  const hasPausedSessionRef = useRef(false);
+  const voiceSessionTouchedRef = useRef(false);
   const jobGenRef = useRef(0);
   const curPageRef = useRef(curPage);
   const curSentIdxRef = useRef(curSentIdx);
@@ -271,6 +274,7 @@ export function StudioNeuralPlayer({
   curPageRef.current = curPage;
   curSentIdxRef.current = curSentIdx;
   curWordIdxRef.current = curWordIdx;
+  hasPausedSessionRef.current = hasPausedSession;
   voiceIdRef.current = voiceId;
   duoConfigRef.current = duoConfig;
   speedRef.current = speed;
@@ -406,10 +410,35 @@ export function StudioNeuralPlayer({
     }
   }, []);
 
-  // Voice cursor stays anchored to the paused/active reading spot while the user scrolls to peek at other pages.
-  // It ONLY moves when the user explicitly selects text / double-clicks a page (playFromPage) or steps sentences.
-  void externalPage;
-  void lastExternalPageRef;
+  // When the user has NOT paused an active voice session, keep the idle voice start cursor
+  // aligned with the page they are reading manually so pressing Play starts right where they are
+  // AND leaving the book NEVER overwrites their manual reading progress with stale page 1!
+  // When the user HAS paused an active voice session (`hasPausedSession === true`), keep the
+  // paused voice highlight parked where they paused while they scroll to peek (unless they
+  // explicitly jump to a chapter / tap "Start here" / double-click text).
+  useEffect(() => {
+    if (
+      typeof externalPage !== "number" ||
+      externalPage < 1 ||
+      playingRef.current ||
+      hasPausedSessionRef.current
+    ) {
+      return;
+    }
+    if (externalPage === lastExternalPageRef.current) return;
+    lastExternalPageRef.current = externalPage;
+    if (externalPage !== curPageRef.current) {
+      setCurPage(externalPage);
+      curPageRef.current = externalPage;
+      setCurSentIdx(0);
+      curSentIdxRef.current = 0;
+      setCurWordIdx(null);
+      curWordIdxRef.current = null;
+      pausedTimeSecRef.current = 0;
+      loadedClipKeyRef.current = null;
+      activeChunkRef.current = null;
+    }
+  }, [externalPage]);
 
   // Load sentences for the current page once model is ready (instant, non-blocking)
   useEffect(() => {
@@ -445,6 +474,7 @@ export function StudioNeuralPlayer({
     const wordRects = currentSentence?.wordRects ?? [];
     const showPausedCursor =
       !playing &&
+      hasPausedSession &&
       curWordIdx !== null &&
       (pausedTimeSecRef.current > 0 || curSentIdx > 0 || curWordIdx > 0);
 
@@ -456,7 +486,7 @@ export function StudioNeuralPlayer({
 
     onStateChange({
       playing,
-      paused: !playing && (hasPausedSession || showPausedCursor),
+      paused: !playing && hasPausedSession,
       loading: loadingClip,
       modelReady: Boolean(model),
       page: curPage,
@@ -1059,8 +1089,10 @@ export function StudioNeuralPlayer({
     ) => {
       const myGen = ++jobGenRef.current;
       const isSeq = Boolean(overrides?.isSequentialAdvance);
+      voiceSessionTouchedRef.current = true;
       playingRef.current = true;
       setPlaying(true);
+      setHasPausedSession(false);
       setErrorMessage(null);
 
       // NEVER kill our rolling advance buffer on normal sequential chunk-to-chunk advance!
@@ -1164,8 +1196,8 @@ export function StudioNeuralPlayer({
       persistLocalCursor(pg, si, initWord, wantResumeSec);
       const nowMs = Date.now();
       if (
-        pg !== lastFirestoreSyncRef.current.page &&
-        nowMs - lastFirestoreSyncRef.current.at >= 30_000
+        pg !== lastFirestoreSyncRef.current.page ||
+        nowMs - lastFirestoreSyncRef.current.at >= 15_000
       ) {
         lastFirestoreSyncRef.current = { page: pg, at: nowMs };
         saver.save({
@@ -1528,8 +1560,8 @@ export function StudioNeuralPlayer({
             persistLocalCursor(target.page, target.sent, target.wordIdx, t);
             const nowMs = Date.now();
             if (
-              target.page !== lastFirestoreSyncRef.current.page &&
-              nowMs - lastFirestoreSyncRef.current.at >= 30_000
+              target.page !== lastFirestoreSyncRef.current.page ||
+              nowMs - lastFirestoreSyncRef.current.at >= 15_000
             ) {
               const m = modelRef.current;
               const pct = m
@@ -1770,6 +1802,7 @@ export function StudioNeuralPlayer({
         stopPlayback(true);
       },
       stepSentence(dir: 1 | -1) {
+        voiceSessionTouchedRef.current = true;
         void (async () => {
           const m = await ensureModel();
           if (!m) return;
@@ -1851,6 +1884,7 @@ export function StudioNeuralPlayer({
       },
       async playFromPage(page: number, snippet?: string) {
         unlockAudio();
+        voiceSessionTouchedRef.current = true;
         const m = await ensureModel();
         if (!m) return;
         const sents = await m.getPageSentences(page);
@@ -1878,8 +1912,42 @@ export function StudioNeuralPlayer({
         loadedClipKeyRef.current = null;
         await playCursor(page, bestIdx);
       },
+      syncCursorToPage(page: number, opts?: { clearPaused?: boolean }) {
+        const clamped = Math.max(1, Math.round(page));
+        const shouldClear = opts?.clearPaused ?? true;
+        if (shouldClear) {
+          setHasPausedSession(false);
+          hasPausedSessionRef.current = false;
+        }
+        if (playingRef.current) return;
+        setCurPage(clamped);
+        curPageRef.current = clamped;
+        setCurSentIdx(0);
+        curSentIdxRef.current = 0;
+        setCurWordIdx(null);
+        curWordIdxRef.current = null;
+        pausedTimeSecRef.current = 0;
+        loadedClipKeyRef.current = null;
+        activeChunkRef.current = null;
+        lastExternalPageRef.current = clamped;
+        // Keep local voice cursor aligned so reopening NEVER pulls back to an older chapter
+        persistLocalCursor(clamped, 0, null, 0);
+        const m = modelRef.current;
+        const pct = m
+          ? Math.min(95, Math.round(((clamped - 1) / Math.max(1, m.numPages - 1)) * 100))
+          : undefined;
+        saver.save({
+          current_page: clamped,
+          current_sentence: 0,
+          current_word: null,
+          current_voice_seconds: 0,
+          ...(pct !== undefined ? { current_percent: pct } : {}),
+        });
+        void saver.flush();
+      },
       async seekToSentence(page: number, sentenceIndex: number) {
         unlockAudio();
+        voiceSessionTouchedRef.current = true;
         const m = await ensureModel();
         if (!m) return;
         const sents = await m.getPageSentences(page);
@@ -2294,9 +2362,11 @@ export function StudioNeuralPlayer({
     return () => onControlsReady(null);
   }, [handle, onControlsReady]);
 
-  // Persist exact reading/listening cursor on pagehide, tab switch, and unmount!
+  // Persist exact voice cursor on pagehide, tab switch, and unmount — ONLY when voice was actually used!
+  // Never clobber manual reading progress with an untouched initial page!
   useEffect(() => {
     const flushNow = () => {
+      if (!voiceSessionTouchedRef.current) return;
       const el = audioRef.current;
       const curSec =
         el && Number.isFinite(el.currentTime) && el.currentTime > 0
@@ -2308,11 +2378,16 @@ export function StudioNeuralPlayer({
         curWordIdxRef.current,
         curSec,
       );
+      const m = modelRef.current;
+      const pct = m
+        ? Math.min(95, Math.round(((curPageRef.current - 1) / Math.max(1, m.numPages - 1)) * 100))
+        : undefined;
       saver.save({
         current_page: curPageRef.current,
         current_sentence: curSentIdxRef.current,
         current_word: curWordIdxRef.current,
         current_voice_seconds: Number(curSec.toFixed(2)),
+        ...(pct !== undefined ? { current_percent: pct } : {}),
       });
       void saver.flush();
     };

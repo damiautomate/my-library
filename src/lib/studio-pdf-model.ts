@@ -24,6 +24,19 @@ export interface StudioSentence {
   lineRects: NormRect[];
   /** Overall normalized bounding box covering the whole sentence. */
   bbox: NormRect;
+  /** Typography & layout metadata for Liquid Mode editorial reflow. */
+  avgFontSize?: number;
+  isBold?: boolean;
+  isItalic?: boolean;
+  breakBefore?: boolean;
+  xLeft?: number;
+}
+
+export interface LiquidBlock {
+  id: string;
+  page: number;
+  kind: "h1" | "h2" | "quote" | "paragraph";
+  sentences: StudioSentence[];
 }
 
 export interface SmartTocEntry {
@@ -168,6 +181,9 @@ interface RawWordToken {
   y0: number;
   x1: number;
   y1: number;
+  fontSize: number;
+  isBold: boolean;
+  isItalic: boolean;
 }
 
 interface RawLine {
@@ -273,6 +289,10 @@ async function extractPageLines(
     const itemX1 = Math.max(0, Math.min(1, (tx + w) / pw));
     const itemW = Math.max(0.002, itemX1 - itemX0);
 
+    const fnStr = String(item.fontName ?? "");
+    const isBold = /bold|black|heavy|semibold|demi/i.test(fnStr);
+    const isItalic = /ital|obliq|slant/i.test(fnStr);
+
     // Split text run into words using exact proportional character width fractions!
     const fracs = computeCharFractions(raw, item.fontName);
     const wordRe = /\S+/g;
@@ -286,6 +306,9 @@ async function extractPageLines(
         x1: itemX0 + endFrac * itemW,
         y0,
         y1,
+        fontSize: h,
+        isBold,
+        isItalic,
       });
     }
   }
@@ -428,6 +451,8 @@ export class StudioPdfModel {
   private repeatedMarginsCache: Set<string> = new Set();
   private repeatedMarginsStarted = false;
   private sentenceCache = new Map<number, StudioSentence[]>();
+  private liquidBlockCache = new Map<number, LiquidBlock[]>();
+  private bodyFontSizeCache: number | null = null;
   private smartTocPromise: Promise<SmartTocEntry[]> | null = null;
 
   constructor(doc: PdfJsDocLike) {
@@ -535,13 +560,28 @@ export class StudioPdfModel {
 
     const sentences: StudioSentence[] = [];
     let chunk: RawWordToken[] = [];
+    let chunkBreakBefore = true;
 
-    const flushChunk = () => {
-      if (chunk.length === 0) return;
+    const flushChunk = (nextBreak: boolean) => {
+      if (chunk.length === 0) {
+        if (nextBreak) chunkBreakBefore = true;
+        return;
+      }
       const text = chunk.map((c) => c.word).join(" ").trim();
       if (hasSpeakableWords(text)) {
         const wordRects: NormRect[] = chunk.map((c) => [c.x0, c.y0, c.x1, c.y1]);
         const lineRects = buildLineRects(chunk);
+        const avgFontSize =
+          chunk.reduce((acc, c) => acc + c.fontSize, 0) / Math.max(1, chunk.length);
+        let boldChars = 0;
+        let italicChars = 0;
+        let totalChars = 0;
+        for (const c of chunk) {
+          const len = c.word.length;
+          totalChars += len;
+          if (c.isBold) boldChars += len;
+          if (c.isItalic) italicChars += len;
+        }
         sentences.push({
           index: sentences.length,
           text,
@@ -554,9 +594,15 @@ export class StudioPdfModel {
             Math.max(...chunk.map((c) => c.x1)),
             Math.max(...chunk.map((c) => c.y1)),
           ],
+          avgFontSize: Number(avgFontSize.toFixed(2)),
+          isBold: totalChars > 0 && boldChars / totalChars >= 0.65,
+          isItalic: totalChars > 0 && italicChars / totalChars >= 0.65,
+          breakBefore: chunkBreakBefore,
+          xLeft: chunk[0]?.x0 ?? 0,
         });
       }
       chunk = [];
+      chunkBreakBefore = nextBreak;
     };
 
     let lineStartX = words[0]?.x0 ?? 0;
@@ -583,29 +629,142 @@ export class StudioPdfModel {
       const isIndentShift =
         isLineBreak &&
         nextWord &&
-        verticalGap > 0.006 &&
-        Math.abs(nextWord.x0 - lineStartX) > 0.032;
+        verticalGap > 0.004 &&
+        Math.abs(nextWord.x0 - lineStartX) > 0.028;
+      const fontJump = Boolean(
+        nextWord &&
+          isLineBreak &&
+          Math.abs(nextWord.fontSize - item.fontSize) >= 2.2,
+      );
       const bigVerticalGap =
         nextWord &&
-        ((verticalGap > 0.014 && afterBreakPunct && chunk.length >= 2) ||
-          (verticalGap > 0.018 && chunk.length >= 2) ||
-          (verticalGap > 0.026 && chunk.length >= 1));
+        ((verticalGap > 0.013 && afterBreakPunct && chunk.length >= 2) ||
+          (verticalGap > 0.017 && chunk.length >= 2) ||
+          (verticalGap > 0.024 && chunk.length >= 1));
 
       if (
         isEnd ||
         isScriptureLineEnd ||
         isIndentShift ||
+        fontJump ||
         bigVerticalGap ||
         (chunk.length >= 34 && /[,;:—–]$/.test(token)) ||
         chunk.length >= 52
       ) {
-        flushChunk();
+        // True paragraph break when there's a noticeable vertical gap, indent shift, font jump, or scripture break
+        const startsNewPara = Boolean(
+          bigVerticalGap || isIndentShift || fontJump || isScriptureLineEnd || (isLineBreak && verticalGap > 0.011 && isEnd),
+        );
+        flushChunk(startsNewPara);
       }
     }
-    flushChunk();
+    flushChunk(true);
 
     this.sentenceCache.set(pageNumber, sentences);
     return sentences;
+  }
+
+  /** Estimate median body font size across pages for accurate Liquid Mode heading hierarchy. */
+  private estimateBodyFontSize(sampleSents: StudioSentence[]): number {
+    if (this.bodyFontSizeCache !== null) return this.bodyFontSizeCache;
+    const sizes: number[] = [];
+    for (const s of sampleSents) {
+      if (s.words.length >= 6 && typeof s.avgFontSize === "number" && s.avgFontSize >= 7 && s.avgFontSize <= 22) {
+        sizes.push(s.avgFontSize);
+      }
+    }
+    if (sizes.length >= 3) {
+      sizes.sort((a, b) => a - b);
+      this.bodyFontSizeCache = sizes[Math.floor(sizes.length / 2)];
+      return this.bodyFontSizeCache;
+    }
+    return 11.5;
+  }
+
+  /**
+   * Build clean, reflowable editorial blocks (headings, quotes, paragraphs) for Liquid Mode.
+   * Every sentence retains its exact 1-to-1 `StudioSentence` index and PDF `lineRects` so
+   * highlights & voice karaoke sync 100% faithfully with the original PDF!
+   */
+  async getPageLiquidBlocks(pageNumber: number): Promise<LiquidBlock[]> {
+    if (pageNumber < 1 || pageNumber > this.doc.numPages) return [];
+    const hit = this.liquidBlockCache.get(pageNumber);
+    if (hit) return hit;
+
+    const sents = await this.getPageSentences(pageNumber);
+    if (sents.length === 0) {
+      this.liquidBlockCache.set(pageNumber, []);
+      return [];
+    }
+
+    const bodyFont = this.estimateBodyFontSize(sents);
+    // Estimate left prose margin for blockquote/indented-callout detection
+    const lefts = sents
+      .filter((s) => s.words.length >= 6)
+      .map((s) => s.bbox[0])
+      .sort((a, b) => a - b);
+    const baseLeft = lefts.length > 0 ? lefts[Math.floor(lefts.length * 0.25)] : 0.1;
+
+    const classifySentence = (s: StudioSentence): LiquidBlock["kind"] => {
+      const txt = s.text.trim();
+      const fSize = s.avgFontSize ?? bodyFont;
+      const wordCount = s.words.length;
+      const endsWithCommaOrSemi = /[,;]$/.test(txt);
+
+      // Pattern-matched major headings
+      for (const pat of HEADING_PATTERNS) {
+        if (pat.re.test(txt) && wordCount <= 18) {
+          return pat.level === 1 ? "h1" : "h2";
+        }
+      }
+
+      // Typography-detected headings (large or bold standalone short line)
+      if (wordCount <= 14 && !endsWithCommaOrSemi) {
+        if (fSize >= bodyFont * 1.28) return "h1";
+        if (
+          (fSize >= bodyFont * 1.13 || (s.isBold && s.breakBefore && !/[.!?]$/.test(txt))) &&
+          wordCount <= 12
+        ) {
+          return "h2";
+        }
+      }
+
+      // Indented blockquote / scripture / italic reflection block
+      const isIndented = s.bbox[0] > baseLeft + 0.045 && s.bbox[2] < 0.94;
+      const looksScripture = /\b[1-3]?\s?[A-Z][a-z]+\.?\s+\d{1,3}:\d{1,3}/.test(txt);
+      if ((isIndented && (s.isItalic || looksScripture || wordCount >= 5)) || (s.isItalic && s.breakBefore && wordCount >= 8)) {
+        return "quote";
+      }
+
+      return "paragraph";
+    };
+
+    const blocks: LiquidBlock[] = [];
+    for (const s of sents) {
+      const kind = classifySentence(s);
+      const prev = blocks[blocks.length - 1];
+      const canMerge =
+        prev &&
+        prev.kind === kind &&
+        kind !== "h1" &&
+        kind !== "h2" &&
+        !s.breakBefore &&
+        prev.sentences.length < (kind === "quote" ? 6 : 7);
+
+      if (canMerge) {
+        prev.sentences.push(s);
+      } else {
+        blocks.push({
+          id: `lb-${pageNumber}-${blocks.length}`,
+          page: pageNumber,
+          kind,
+          sentences: [s],
+        });
+      }
+    }
+
+    this.liquidBlockCache.set(pageNumber, blocks);
+    return blocks;
   }
 
   /** Lazily synthesize a Smart Auto-TOC when the PDF lacks embedded bookmarks. */

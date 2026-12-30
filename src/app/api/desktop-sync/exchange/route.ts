@@ -797,23 +797,26 @@ export async function POST(req: NextRequest) {
         (cReflCompletedMs > dReflCompletedMs) ||
         (cReflCompletedMs === dReflCompletedMs && cReflUpdatedMs > dReflUpdatedMs));
 
-    // Place merge (forward-safe: never silently pull a further-ahead reader backwards!)
+    // Place merge: strictly newer real reading activity ALWAYS wins (forward OR intentional backward chapter jump!).
+    // A 15-second skew window handles simultaneous sync jitter by preferring the further-ahead page;
+    // a side with updatedAt === 0 (never actively read) never overrides a real reading timestamp.
     let cloudWinsPlace = false;
     if (progExists) {
-      if (cPage1 > dPage1) {
-        // Cloud is further ahead: keep Cloud unless Desktop is > 1 hour strictly newer
-        cloudWinsPlace = !(dPlaceSec > cloudUpdatedSec + 3600);
-      } else if (dPage1 > cPage1) {
-        // Desktop is further ahead (e.g. Ch. 10 vs Web Ch. 6): keep Desktop unless Cloud is > 1 hour strictly newer
-        cloudWinsPlace = cloudUpdatedSec > dPlaceSec + 3600;
+      const SKEW_SEC = 15;
+      if (cloudUpdatedSec > 0 && dPlaceSec === 0) {
+        cloudWinsPlace = true;
+      } else if (dPlaceSec > 0 && cloudUpdatedSec === 0) {
+        cloudWinsPlace = false;
+      } else if (cloudUpdatedSec > dPlaceSec + SKEW_SEC) {
+        cloudWinsPlace = true;
+      } else if (dPlaceSec > cloudUpdatedSec + SKEW_SEC) {
+        cloudWinsPlace = false;
+      } else if (cPage1 !== dPage1) {
+        cloudWinsPlace = cPage1 > dPage1;
       } else {
         const dSent = Number(dPlace.sentence ?? 0);
         const cSent = Number(prog.current_sentence ?? 0);
-        if (Math.abs(cloudUpdatedSec - dPlaceSec) <= 120) {
-          cloudWinsPlace = cSent > dSent;
-        } else {
-          cloudWinsPlace = cloudUpdatedSec > dPlaceSec;
-        }
+        cloudWinsPlace = cSent >= dSent;
       }
     }
 

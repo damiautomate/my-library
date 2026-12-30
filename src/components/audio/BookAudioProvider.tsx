@@ -114,6 +114,8 @@ interface BookAudioValue {
   nudge: (seconds: number) => void;
   stepParagraph: (dir: 1 | -1) => void;
   playFromPage: (page: number, snippet?: string) => void;
+  seekToSentence: (page: number, sentenceIndex: number) => void;
+  syncVoiceToPage: (page: number, opts?: { clearPaused?: boolean }) => void;
   setExternalPage: (page: number | null) => void;
   registerPdfDoc: (doc: PdfJsDocLike | null) => void;
   registerLocateHandler: (
@@ -143,6 +145,8 @@ const inert: BookAudioValue = {
   nudge: () => {},
   stepParagraph: () => {},
   playFromPage: () => {},
+  seekToSentence: () => {},
+  syncVoiceToPage: () => {},
   setExternalPage: () => {},
   registerPdfDoc: () => {},
   registerLocateHandler: () => {},
@@ -252,7 +256,8 @@ export function BookAudioProvider({
   useEffect(() => {
     if (!firebaseUser || !bookId) return;
     let cancelled = false;
-    // Read local instant cursor mirror in case user exited and returned quickly
+    // Compare BOTH local manual resume (`ml.resume.*`) and voice cursor (`ml.voiceCursor.*`) against Firestore!
+    let localResume: { page?: number; updatedAt?: number } | null = null;
     let localCursor: {
       page?: number;
       sentence?: number;
@@ -261,6 +266,10 @@ export function BookAudioProvider({
       updatedAt?: number;
     } | null = null;
     try {
+      const rraw = window.localStorage.getItem(
+        `ml.resume.${firebaseUser.uid}.${bookId}`,
+      );
+      if (rraw) localResume = JSON.parse(rraw);
       const raw = window.localStorage.getItem(
         `ml.voiceCursor.${firebaseUser.uid}.${bookId}`,
       );
@@ -274,24 +283,36 @@ export function BookAudioProvider({
           (
             p?.last_read_at as { toMillis?: () => number } | undefined
           )?.toMillis?.() ?? 0;
-        const useLocal =
-          localCursor &&
-          typeof localCursor.page === "number" &&
-          localCursor.page >= 1 &&
-          (localCursor.updatedAt ?? 0) > cloudMs + 1500;
+        const resumeTs =
+          localResume && typeof localResume.page === "number" && localResume.page >= 1
+            ? (localResume.updatedAt ?? 0)
+            : 0;
+        const voiceTs =
+          localCursor && typeof localCursor.page === "number" && localCursor.page >= 1
+            ? (localCursor.updatedAt ?? 0)
+            : 0;
 
-        const chosenPage = useLocal
-          ? localCursor!.page
-          : (p?.current_page ?? localCursor?.page);
-        const chosenSent = useLocal
-          ? localCursor!.sentence
-          : (p?.current_sentence ?? localCursor?.sentence);
-        const chosenWord = useLocal
-          ? localCursor!.word
-          : (p?.current_word ?? localCursor?.word ?? null);
-        const chosenSec = useLocal
-          ? localCursor!.seconds
-          : (p?.current_voice_seconds ?? localCursor?.seconds);
+        let chosenPage = p?.current_page;
+        let chosenSent = p?.current_sentence;
+        let chosenWord = p?.current_word ?? null;
+        let chosenSec = p?.current_voice_seconds;
+
+        if (resumeTs > voiceTs && resumeTs > cloudMs + 1500) {
+          // User manually scrolled/jumped more recently than voice or cloud
+          chosenPage = localResume!.page;
+          if (chosenPage !== p?.current_page) {
+            chosenSent = 0;
+            chosenWord = null;
+            chosenSec = 0;
+          }
+        } else if (voiceTs >= resumeTs && voiceTs > cloudMs + 1500) {
+          chosenPage = localCursor!.page;
+          chosenSent = localCursor!.sentence;
+          chosenWord = localCursor!.word ?? null;
+          chosenSec = localCursor!.seconds;
+        } else if (chosenPage == null) {
+          chosenPage = localResume?.page ?? localCursor?.page;
+        }
 
         setResume({
           initialPage: chosenPage,
@@ -305,13 +326,20 @@ export function BookAudioProvider({
       })
       .catch(() => {
         if (!cancelled) {
+          const fallbackPage =
+            (localResume?.updatedAt ?? 0) >= (localCursor?.updatedAt ?? 0)
+              ? (localResume?.page ?? localCursor?.page)
+              : (localCursor?.page ?? localResume?.page);
           setResume(
-            localCursor
+            fallbackPage
               ? {
-                  initialPage: localCursor.page,
-                  initialSentence: localCursor.sentence,
-                  initialWord: localCursor.word,
-                  initialSeconds: localCursor.seconds,
+                  initialPage: fallbackPage,
+                  initialSentence:
+                    fallbackPage === localCursor?.page ? localCursor?.sentence : 0,
+                  initialWord:
+                    fallbackPage === localCursor?.page ? localCursor?.word : null,
+                  initialSeconds:
+                    fallbackPage === localCursor?.page ? localCursor?.seconds : 0,
                 }
               : {},
           );
@@ -397,6 +425,27 @@ export function BookAudioProvider({
         void studioRef.current?.playFromPage(p, snippet);
       } else {
         void legacyRef.current?.playFromPage(p);
+      }
+    },
+    [activeEngine],
+  );
+
+  const seekToSentence = useCallback(
+    (p: number, sentenceIndex: number) => {
+      setUserDetachedFollow(false);
+      if (activeEngine === "studio") {
+        void studioRef.current?.seekToSentence(p, sentenceIndex);
+      } else {
+        void legacyRef.current?.playFromPage(p);
+      }
+    },
+    [activeEngine],
+  );
+
+  const syncVoiceToPage = useCallback(
+    (p: number, opts?: { clearPaused?: boolean }) => {
+      if (activeEngine === "studio") {
+        studioRef.current?.syncCursorToPage(p, opts);
       }
     },
     [activeEngine],
@@ -493,6 +542,8 @@ export function BookAudioProvider({
       nudge,
       stepParagraph,
       playFromPage,
+      seekToSentence,
+      syncVoiceToPage,
       setExternalPage,
       registerPdfDoc,
       registerLocateHandler,
@@ -519,6 +570,8 @@ export function BookAudioProvider({
       nudge,
       stepParagraph,
       playFromPage,
+      seekToSentence,
+      syncVoiceToPage,
       setExternalPage,
       registerPdfDoc,
       registerLocateHandler,

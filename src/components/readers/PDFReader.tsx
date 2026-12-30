@@ -50,11 +50,13 @@ import {
   Underline as UnderlineIcon,
   Undo2,
   Volume2,
+  Wand2,
   X as XIcon,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { useBookKaraoke } from "@/components/audio/BookAudioProvider";
+import { LiquidReader } from "@/components/readers/LiquidReader";
 import { exportAnnotatedPdf } from "@/lib/annotated-pdf-export";
 import {
   GUEST_USER_ID,
@@ -96,7 +98,7 @@ if (typeof window !== "undefined") {
 
 type MarkupTool = "read" | "highlight" | "underline" | "box" | "ink" | "text" | "eraser";
 type SwatchName = "yellow" | "green" | "blue" | "pink" | "violet";
-type ViewMode = "scroll" | "single";
+type ViewMode = "liquid" | "scroll" | "single";
 type ZoomMode = "percent" | "fit-width" | "fit-page";
 type DockTab = "toc" | "notes" | "search";
 
@@ -108,7 +110,7 @@ const STUDIO_SWATCHES: Array<{ name: SwatchName; hex: string; label: string }> =
   { name: "violet", hex: "#8B5CF6", label: "Violet" },
 ];
 
-const ZOOM_PRESETS = [0.75, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0] as const;
+const ZOOM_PRESETS = [0.75, 0.85, 1.0, 1.15, 1.3, 1.5, 1.75, 2.0, 2.5] as const;
 
 export interface PDFReaderProps {
   url: string;
@@ -144,12 +146,18 @@ export interface PDFReaderProps {
   onVoiceNudgeBackward?: () => void;
   onVoiceNudgeForward?: () => void;
   onPlayFromPage?: (page: number, snippet?: string) => void;
+  onSeekToSentence?: (page: number, sentenceIndex: number) => void;
+  onSyncVoiceToPage?: (page: number, opts?: { clearPaused?: boolean }) => void;
   onAskBookPassage?: (passage: string, page: number) => void;
   onRetryLoad?: () => void;
   chapterMap?: EpubChapterMapping[];
   compact?: boolean;
   zenMode?: boolean;
   dockMinimized?: boolean;
+  paperTint?: "crisp" | "warm" | "dim" | "oled";
+  onPaperTintChange?: (tint: "crisp" | "warm" | "dim" | "oled") => void;
+  scheme?: "light" | "warm" | "dark";
+  onSchemeChange?: (scheme: "light" | "warm" | "dark") => void;
 }
 
 interface TocNode {
@@ -166,7 +174,7 @@ interface RawOutlineItem {
 }
 
 const MIN_SCALE = 0.55;
-const MAX_SCALE = 2.4;
+const MAX_SCALE = 2.6;
 const SCALE_STEP = 0.15;
 
 function normalizeSelectionRects(range: Range, pageRect: DOMRect): NoteRect[] {
@@ -400,12 +408,16 @@ export function PDFReader({
   onVoiceNudgeBackward,
   onVoiceNudgeForward,
   onPlayFromPage,
+  onSeekToSentence,
+  onSyncVoiceToPage,
   onAskBookPassage,
   onRetryLoad,
   chapterMap,
   compact = false,
   zenMode = false,
   dockMinimized = false,
+  paperTint = "crisp",
+  onPaperTintChange,
 }: PDFReaderProps) {
   const isGuest = userId === GUEST_USER_ID;
   const pdfDocRef = useRef<PdfJsDocLike | null>(null);
@@ -435,17 +447,32 @@ export function PDFReader({
       if (Number.isFinite(saved) && saved >= MIN_SCALE && saved <= MAX_SCALE) {
         return saved;
       }
+      // On phones, 1.0 = exact 100% Fit Width so +/- zoom works immediately on every tap
+      if (window.innerWidth < 680) return 1.0;
     }
-    // 115% natural point scale matches Chapter Reader Studio's crisp paperback & textbook sizing
+    // 115% natural point scale on desktop matches Chapter Reader Studio's crisp paperback sizing
     return 1.15;
   });
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    if (compact) return "scroll";
     if (typeof window !== "undefined") {
       const saved = window.localStorage.getItem("ml.reader.viewMode");
-      if (saved === "single" || saved === "scroll") return saved;
+      if (saved === "liquid" || saved === "single" || saved === "scroll") {
+        return saved;
+      }
+      // Auto-select Liquid Mode by default on phones for effortless mobile reading!
+      if (window.innerWidth < 640) return "liquid";
     }
     return "scroll";
   });
+  const [liquidJumpSignal, setLiquidJumpSignal] = useState<{
+    page: number;
+    seq: number;
+  } | null>(null);
+  const [explicitJumpBanner, setExplicitJumpBanner] = useState<{
+    page: number;
+    fromVoicePage: number;
+  } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pageInput, setPageInput] = useState<string>(String(initialPage ?? 1));
@@ -530,14 +557,15 @@ export function PDFReader({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const pdfStackRef = useRef<HTMLDivElement>(null);
   const pageSlotRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const hasExistingProgressRef = useRef<boolean>(false);
   const programmaticScrollUntilRef = useRef<number>(
     (initialPage ?? 1) > 1 ? Date.now() + 3000 : 0,
   );
   const initialScrolledRef = useRef(false);
   const zoomAnchorRef = useRef<{ page: number; relY: number } | null>(null);
   const prevRenderSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
-  const pinchStartRef = useRef<{ dist: number; baseScale: number } | null>(null);
   const isPointerSelectingRef = useRef(false);
   const pendingSingleScrollRef = useRef<{
     page: number;
@@ -565,7 +593,7 @@ export function PDFReader({
     [userId, bookId],
   );
 
-  // Flush exact page progress to Firestore + localStorage on exit / tab switch so returning ALWAYS picks up where you stopped!
+  // Flush exact page progress to Firestore + localStorage on exit, tab hide, AND app switch (crucial on mobile Safari/Chrome!)
   useEffect(() => {
     if (isGuest) return;
     const flushPage = () => {
@@ -577,9 +605,14 @@ export function PDFReader({
       } catch {}
       void saver.flush();
     };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") flushPage();
+    };
     window.addEventListener("pagehide", flushPage);
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       window.removeEventListener("pagehide", flushPage);
+      document.removeEventListener("visibilitychange", onVis);
       flushPage();
     };
   }, [isGuest, userId, bookId, saver]);
@@ -591,6 +624,7 @@ export function PDFReader({
     getProgress(userId, bookId)
       .then((p) => {
         if (cancelled || !p) return;
+        hasExistingProgressRef.current = true;
         if (Array.isArray(p.studied_chapters)) setStudiedChapters(p.studied_chapters);
         if (Array.isArray(p.bookmarks)) setBookmarks(p.bookmarks);
         if (p.ink_annotations && typeof p.ink_annotations === "object") {
@@ -706,21 +740,40 @@ export function PDFReader({
     setNaturalPagePt(null);
   }, [url]);
 
-  const switchViewMode = useCallback((next: ViewMode) => {
-    setViewMode(next);
-    try {
-      window.localStorage.setItem("ml.reader.viewMode", next);
-    } catch {}
-  }, []);
+  const switchViewMode = useCallback(
+    (next: ViewMode, targetPage?: number) => {
+      const pg = targetPage ?? pageRef.current;
+      if (next === "liquid") {
+        setShowMarkupBar(false);
+        setActiveTool("read");
+        setLiquidJumpSignal({ page: pg, seq: Date.now() });
+      } else if (next === "scroll") {
+        initialScrolledRef.current = false;
+        programmaticScrollUntilRef.current = Date.now() + 1200;
+      }
+      setViewMode(next);
+      try {
+        window.localStorage.setItem("ml.reader.viewMode", next);
+      } catch {}
+      if (targetPage && targetPage !== pageRef.current) {
+        setPage(targetPage);
+        persistProgressRef.current(targetPage, { immediate: true });
+      }
+    },
+    [],
+  );
 
   const persistProgress = useCallback(
-    (newPage: number) => {
+    (newPage: number, opts?: { force?: boolean; immediate?: boolean }) => {
       if (!numPages) return;
-      const pct = Math.round(((newPage - 1) / Math.max(1, numPages - 1)) * 100);
+      const pct = Math.min(
+        95,
+        Math.round(((newPage - 1) / Math.max(1, numPages - 1)) * 100),
+      );
       onPercentChange?.(pct);
       onPageChange?.(newPage);
-      // Do not overwrite saved reading position when user scrolls to peek while voice is actively playing or paused
-      if (voicePlaying || voicePaused) return;
+      // Only skip saving scroll-peeks while voice is ACTIVELY playing (never drop manual reading saves!)
+      if (voicePlaying && !opts?.force) return;
       if (!isGuest) {
         try {
           window.localStorage.setItem(
@@ -730,13 +783,15 @@ export function PDFReader({
         } catch {}
       }
       saver.save({ current_page: newPage, current_percent: pct });
+      if (opts?.immediate) {
+        void saver.flush();
+      }
     },
     [
       numPages,
       onPercentChange,
       onPageChange,
       voicePlaying,
-      voicePaused,
       saver,
       isGuest,
       userId,
@@ -746,14 +801,15 @@ export function PDFReader({
   const persistProgressRef = useRef(persistProgress);
   persistProgressRef.current = persistProgress;
 
-  // Smooth jump to any page (with optional jump-history recording!)
+  // Smooth jump to any page (with optional jump-history & explicit chapter/page start sync!)
   const jumpTo = useCallback(
     (
       target: number,
-      opts?: { smooth?: boolean; recordHistory?: boolean },
+      opts?: { smooth?: boolean; recordHistory?: boolean; explicitJump?: boolean },
     ) => {
       if (!numPages) return;
       const smooth = opts?.smooth ?? true;
+      const explicitJump = opts?.explicitJump ?? Boolean(opts?.recordHistory);
       const clamped = Math.max(1, Math.min(numPages, Math.round(target)));
       const prev = pageRef.current;
 
@@ -763,9 +819,26 @@ export function PDFReader({
       }
 
       setPage(clamped);
-      persistProgressRef.current(clamped);
+      persistProgressRef.current(clamped, {
+        force: explicitJump,
+        immediate: explicitJump,
+      });
 
-      if (viewMode === "scroll") {
+      // Intentional chapter / page jump: move voice starting cursor cleanly so pressing Play
+      // starts right from where you chose — NEVER snapping you forward to a later chapter!
+      if (explicitJump) {
+        if (!voicePlaying) {
+          onSyncVoiceToPage?.(clamped, { clearPaused: true });
+          setExplicitJumpBanner(null);
+        } else if (spokenPage && spokenPage !== clamped) {
+          onUserDetachFollow?.(true);
+          setExplicitJumpBanner({ page: clamped, fromVoicePage: spokenPage });
+        }
+      }
+
+      if (viewMode === "liquid") {
+        setLiquidJumpSignal({ page: clamped, seq: Date.now() });
+      } else if (viewMode === "scroll") {
         programmaticScrollUntilRef.current = Date.now() + 900;
         const slot = pageSlotRefs.current.get(clamped);
         if (slot) {
@@ -776,12 +849,12 @@ export function PDFReader({
         }
       }
     },
-    [numPages, viewMode],
+    [numPages, viewMode, voicePlaying, spokenPage, onSyncVoiceToPage, onUserDetachFollow],
   );
 
   const go = useCallback(
     (delta: number) => {
-      jumpTo(pageRef.current + delta, { smooth: true });
+      jumpTo(pageRef.current + delta, { smooth: true, explicitJump: true });
     },
     [jumpTo],
   );
@@ -888,6 +961,11 @@ export function PDFReader({
       if (turningPage) {
         setPage(clamped);
         persistProgressRef.current(clamped);
+      }
+
+      if (viewMode === "liquid") {
+        setLiquidJumpSignal({ page: clamped, seq: Date.now() });
+        return;
       }
 
       // Queue post-render scroll so Locate/Follow lands accurately even when jumping to a virtualized/unrendered page in Scroll OR Single mode!
@@ -1047,10 +1125,24 @@ export function PDFReader({
       setNumPages(info.numPages);
       setPageMetricsReady(true);
 
-      const pct = Math.round(
-        ((startPage - 1) / Math.max(1, info.numPages - 1)) * 100,
+      const pct = Math.min(
+        95,
+        Math.round(((startPage - 1) / Math.max(1, info.numPages - 1)) * 100),
       );
       onPercentChange?.(pct);
+
+      // Register a brand-new book immediately in reading_progress so starting a book NEVER gets lost!
+      if (!isGuest && !hasExistingProgressRef.current) {
+        hasExistingProgressRef.current = true;
+        try {
+          window.localStorage.setItem(
+            `ml.resume.${userId}.${bookId}`,
+            JSON.stringify({ page: startPage, updatedAt: Date.now() }),
+          );
+        } catch {}
+        saver.save({ current_page: startPage, current_percent: pct });
+        void saver.flush();
+      }
 
       const m = new StudioPdfModel(info);
       setStudioModel(m);
@@ -1381,29 +1473,80 @@ export function PDFReader({
     return () => window.removeEventListener("keydown", handleKey);
   }, [compact, go, jumpTo, jumpBack, jumpForward, numPages, toggleBookmark, showMarkupBar, stepZoom]);
 
-  // Two-finger pinch-to-zoom on touch devices
-  function onTouchStart(e: React.TouchEvent) {
-    if (e.touches.length === 2) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      pinchStartRef.current = { dist: Math.hypot(dx, dy), baseScale: scale };
-    }
-  }
-  function onTouchMove(e: React.TouchEvent) {
-    if (e.touches.length === 2 && pinchStartRef.current) {
-      const dx = e.touches[0].clientX - e.touches[1].clientX;
-      const dy = e.touches[0].clientY - e.touches[1].clientY;
-      const dist = Math.hypot(dx, dy);
-      if (pinchStartRef.current.dist > 10) {
-        const nextScale =
-          pinchStartRef.current.baseScale * (dist / pinchStartRef.current.dist);
-        applyZoomPercent(nextScale);
+  // Silky 60fps Hardware-Accelerated Two-Finger Pinch-to-Zoom on Mobile PDF!
+  // Uses GPU `transform: scale()` during gesture (zero canvas stutter!) and commits crisp PDF zoom on release.
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || viewMode === "liquid") return;
+
+    let pinch: {
+      startDist: number;
+      startScale: number;
+      liveRatio: number;
+    } | null = null;
+
+    const getDist = (t0: Touch, t1: Touch) =>
+      Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+
+    const onStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        const dist = Math.max(12, getDist(e.touches[0], e.touches[1]));
+        const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+        const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+        const rect = stage.getBoundingClientRect();
+        const originX = stage.scrollLeft + (midX - rect.left);
+        const originY = Math.max(0, midY - rect.top);
+        pinch = {
+          startDist: dist,
+          startScale: scaleRef.current,
+          liveRatio: 1,
+        };
+        if (pdfStackRef.current) {
+          pdfStackRef.current.style.willChange = "transform";
+          pdfStackRef.current.style.transformOrigin = `${originX}px ${originY}px`;
+        }
       }
-    }
-  }
-  function onTouchEnd(e: React.TouchEvent) {
-    if (e.touches.length < 2) pinchStartRef.current = null;
-  }
+    };
+
+    const onMove = (e: TouchEvent) => {
+      if (!pinch || e.touches.length < 2) return;
+      e.preventDefault();
+      const dist = getDist(e.touches[0], e.touches[1]);
+      const rawTarget = pinch.startScale * (dist / pinch.startDist);
+      const clamped = Math.max(MIN_SCALE, Math.min(MAX_SCALE, rawTarget));
+      pinch.liveRatio = clamped / pinch.startScale;
+      if (pdfStackRef.current) {
+        pdfStackRef.current.style.transform = `scale(${pinch.liveRatio.toFixed(4)})`;
+      }
+    };
+
+    const finishPinch = () => {
+      if (!pinch) return;
+      const targetScale = pinch.startScale * pinch.liveRatio;
+      pinch = null;
+      if (pdfStackRef.current) {
+        pdfStackRef.current.style.transform = "";
+        pdfStackRef.current.style.transformOrigin = "";
+        pdfStackRef.current.style.willChange = "";
+      }
+      if (Math.abs(targetScale - scaleRef.current) >= 0.03) {
+        applyZoomPercent(targetScale);
+      }
+    };
+
+    stage.addEventListener("touchstart", onStart, { passive: true });
+    stage.addEventListener("touchmove", onMove, { passive: false });
+    stage.addEventListener("touchend", finishPinch, { passive: true });
+    stage.addEventListener("touchcancel", finishPinch, { passive: true });
+    return () => {
+      stage.removeEventListener("touchstart", onStart);
+      stage.removeEventListener("touchmove", onMove);
+      stage.removeEventListener("touchend", finishPinch);
+      stage.removeEventListener("touchcancel", finishPinch);
+    };
+  }, [viewMode, applyZoomPercent]);
 
   const toggleFullscreen = useCallback(async () => {
     try {
@@ -1635,7 +1778,7 @@ export function PDFReader({
 
   async function recolorOrRestyleHighlight(
     note: Note,
-    patch: { color?: string; underline?: boolean; box?: boolean },
+    patch: { color?: string; underline?: boolean; box?: boolean; body?: string },
   ) {
     try {
       await updateNote(note.id, patch);
@@ -1644,7 +1787,7 @@ export function PDFReader({
           ? { ...prev, note: { ...prev.note, ...patch } }
           : prev,
       );
-      setSavedToast("Highlight updated");
+      setSavedToast(patch.body !== undefined ? "Note saved ✓" : "Highlight updated");
       setTimeout(() => setSavedToast(null), 1400);
     } catch {
       setSavedToast("Couldn’t update highlight");
@@ -1953,7 +2096,10 @@ export function PDFReader({
     else setPageInput(String(page));
   }
 
-  // Natural PDF dimensions matching Chapter Reader Studio (wPt * 1.18 * scale) so paperbacks stay sleek and textbooks stay crisp!
+  // Natural PDF dimensions:
+  // - On phones/narrow screens (<680px), 100% = exact Fit Width so EVERY +/- tap & pinch zooms smoothly with zero dead zone!
+  // - On desktop (>=680px), matches Chapter Reader Studio's natural paperback & textbook point scaling (wPt * 1.18 * scale).
+  const isNarrowStage = compact || containerWidth < 680;
   const renderWidth = useMemo(() => {
     if (zoomMode === "fit-width") {
       return Math.max(260, Math.min(1040, containerWidth));
@@ -1965,14 +2111,22 @@ export function PDFReader({
         Math.min(containerWidth, Math.round(availH / Math.max(0.4, pageAspectRatio))),
       );
     }
+    if (isNarrowStage) {
+      return Math.max(240, Math.min(1800, Math.round(containerWidth * scale)));
+    }
     const basePtW = naturalPagePt?.w ?? 520;
     const naturalPx = Math.round(basePtW * 1.18 * scale);
-    // On narrow phones/split-pane at default zoom (<= 115%), fit cleanly within stage; allow full zoom-in above 115%
-    if (scale <= 1.16 && (compact || containerWidth < 680)) {
-      return Math.max(260, Math.min(containerWidth, naturalPx));
-    }
-    return Math.max(260, Math.min(1680, naturalPx));
-  }, [zoomMode, containerWidth, viewportHeight, compact, pageAspectRatio, naturalPagePt, scale]);
+    return Math.max(260, Math.min(1800, naturalPx));
+  }, [
+    zoomMode,
+    containerWidth,
+    viewportHeight,
+    compact,
+    isNarrowStage,
+    pageAspectRatio,
+    naturalPagePt,
+    scale,
+  ]);
 
   const placeholderHeight = Math.round(renderWidth * pageAspectRatio);
 
@@ -2041,9 +2195,7 @@ export function PDFReader({
     <div
       ref={containerRef}
       onMouseUp={handleMouseUpAutoMarkup}
-      onTouchStart={onTouchStart}
-      onTouchMove={onTouchMove}
-      onTouchEnd={onTouchEnd}
+      onTouchEnd={handleMouseUpAutoMarkup}
       className="relative flex w-full flex-col"
       style={
         isFullscreen
@@ -2254,13 +2406,29 @@ export function PDFReader({
             )}
           </div>
 
-          {/* Right: Scroll/Page Mode, Markup, Zoom Dropdown, Shortcuts, Fullscreen */}
+          {/* Right: Liquid / Scroll / Page Mode, Markup, Zoom Dropdown, Shortcuts, Fullscreen */}
           <div className="flex flex-wrap items-center gap-1.5">
             <div
               className="inline-flex items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5 text-xs"
               role="group"
               aria-label="Reading layout"
             >
+              {!compact && (
+                <button
+                  type="button"
+                  onClick={() => switchViewMode("liquid")}
+                  className={
+                    "inline-flex items-center gap-1 rounded-lg px-2 py-1 font-semibold transition-colors " +
+                    (viewMode === "liquid"
+                      ? "bg-oxblood-600 text-white shadow-sm"
+                      : "text-ink-600 hover:text-ink-900")
+                  }
+                  title="Liquid Mode — Reflowable crisp text with 1-tap highlighting (ideal for phone)"
+                >
+                  <Wand2 size={12} />
+                  <span>Liquid</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => switchViewMode("scroll")}
@@ -2270,28 +2438,31 @@ export function PDFReader({
                     ? "bg-surface text-ink-900 shadow-sm"
                     : "text-ink-500 hover:text-ink-800")
                 }
-                title="Smooth continuous vertical scroll"
+                title="Original PDF continuous vertical scroll"
               >
                 <ScrollText size={13} />
-                {!compact && <span className="hidden md:inline">Scroll</span>}
+                {!compact && (
+                  <span className="sm:hidden">PDF</span>
+                )}
+                {!compact && <span className="hidden sm:inline">Scroll</span>}
               </button>
               <button
                 type="button"
                 onClick={() => switchViewMode("single")}
                 className={
-                  "inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors " +
+                  "hidden items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors sm:inline-flex " +
                   (viewMode === "single"
                     ? "bg-surface text-ink-900 shadow-sm"
                     : "text-ink-500 hover:text-ink-800")
                 }
-                title="Single page focus view"
+                title="Original PDF single page focus view"
               >
                 <FileText size={13} />
                 {!compact && <span className="hidden md:inline">Page</span>}
               </button>
             </div>
 
-            {!isGuest && (
+            {!isGuest && viewMode !== "liquid" && (
               <button
                 type="button"
                 onClick={() => {
@@ -2313,7 +2484,8 @@ export function PDFReader({
               </button>
             )}
 
-            {/* Zoom Cluster with Preset Selector (matching Chapter Reader Studio) */}
+            {/* Zoom Cluster (shown in Original PDF modes; Liquid Mode uses A-/A+ text sizing!) */}
+            {viewMode !== "liquid" && (
             <div className="flex items-center rounded-xl border ml-hairline bg-parchment-50 p-0.5">
               <button
                 type="button"
@@ -2370,6 +2542,7 @@ export function PDFReader({
                 <ZoomIn size={14} />
               </button>
             </div>
+            )}
 
             {!compact && (
               <button
@@ -2581,7 +2754,12 @@ export function PDFReader({
                 onMarkPrior={markPriorChaptersCompleted}
                 onToggleCurrent={toggleCurrentChapterCompleted}
                 currentPage={page}
-                onJump={(p) => jumpTo(p, { recordHistory: true })}
+                onJump={(p) => {
+                  jumpTo(p, { recordHistory: true, explicitJump: true });
+                  if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                    setDockOpen(false);
+                  }
+                }}
               />
             )}
 
@@ -2648,7 +2826,12 @@ export function PDFReader({
                           <button
                             key={bm.page}
                             type="button"
-                            onClick={() => jumpTo(bm.page, { recordHistory: true })}
+                            onClick={() => {
+                              jumpTo(bm.page, { recordHistory: true, explicitJump: true });
+                              if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                                setDockOpen(false);
+                              }
+                            }}
                             className="flex w-full items-center justify-between rounded-xl border ml-hairline bg-parchment-50 px-2.5 py-1.5 text-left text-xs text-ink-800 hover:bg-parchment-100"
                           >
                             <span className="truncate font-medium">
@@ -2677,10 +2860,14 @@ export function PDFReader({
                           <button
                             key={n.id}
                             type="button"
-                            onClick={() =>
-                              n.anchor.page &&
-                              jumpTo(n.anchor.page, { recordHistory: true })
-                            }
+                            onClick={() => {
+                              if (n.anchor.page) {
+                                jumpTo(n.anchor.page, { recordHistory: true, explicitJump: true });
+                                if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                                  setDockOpen(false);
+                                }
+                              }
+                            }}
                             className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-2.5 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
                           >
                             <div className="flex items-center justify-between text-[0.65rem] font-semibold uppercase text-oxblood-700">
@@ -2743,7 +2930,12 @@ export function PDFReader({
                       <button
                         key={`${hit.page}-${idx}`}
                         type="button"
-                        onClick={() => jumpTo(hit.page, { recordHistory: true })}
+                        onClick={() => {
+                          jumpTo(hit.page, { recordHistory: true, explicitJump: true });
+                          if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                            setDockOpen(false);
+                          }
+                        }}
                         className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-2.5 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
                       >
                         <div className="flex items-center justify-between text-[0.68rem] font-semibold text-oxblood-700">
@@ -2764,15 +2956,96 @@ export function PDFReader({
           </aside>
         )}
 
-        {/* Calm Recessed Reading Stage — ALWAYS CRISP & UNBLURRED BESIDE THE STUDY DOCK! */}
+        {/* Calm Recessed Reading Stage — Liquid Mode OR Original PDF! */}
         <div
           ref={stageRef}
           onPointerDown={() => {
             isPointerSelectingRef.current = true;
           }}
-          className="relative min-h-[calc(100vh-140px)] min-w-0 flex-1 overflow-x-auto bg-parchment-100/75 px-2.5 py-4 sm:px-5"
+          className={
+            "relative min-h-[calc(100vh-140px)] min-w-0 flex-1 " +
+            (viewMode === "liquid"
+              ? "overflow-x-hidden"
+              : "overflow-x-auto bg-parchment-100/75 px-2.5 py-4 sm:px-5")
+          }
           style={{ touchAction: activeTool === "ink" ? "none" : "auto" }}
         >
+          {/* Smart Voice/Chapter Alignment Pill (when user jumps/scrolls away while voice is active or paused) */}
+          {!compact &&
+            ((explicitJumpBanner && voicePlaying) ||
+              (voicePaused && activeSpokenPage && activeSpokenPage !== page)) && (
+              <div className="sticky top-2 z-30 mx-auto mb-2 flex w-fit max-w-[94vw] flex-wrap items-center justify-center gap-2 rounded-full border border-oxblood-600/30 bg-surface/95 px-3 py-1.5 text-xs shadow-paper-lg backdrop-blur-md">
+                <span className="font-medium text-ink-700">
+                  {voicePlaying
+                    ? `Listening on p.${activeSpokenPage ?? explicitJumpBanner?.fromVoicePage}`
+                    : `Voice paused on p.${activeSpokenPage}`}
+                </span>
+                {onPlayFromPage && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetPg = pageRef.current;
+                      setExplicitJumpBanner(null);
+                      onSyncVoiceToPage?.(targetPg, { clearPaused: true });
+                      onPlayFromPage(targetPg);
+                    }}
+                    className="rounded-full bg-oxblood-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-oxblood-700"
+                  >
+                    Start here (p.{page})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const vPg = activeSpokenPage ?? explicitJumpBanner?.fromVoicePage;
+                    setExplicitJumpBanner(null);
+                    if (vPg) {
+                      onUserDetachFollow?.(false);
+                      jumpTo(vPg, { smooth: true, explicitJump: false });
+                    }
+                  }}
+                  className="rounded-full border ml-hairline bg-parchment-50 px-2.5 py-0.5 text-[11px] font-semibold text-ink-700 hover:bg-parchment-100"
+                >
+                  Back to p.{activeSpokenPage ?? explicitJumpBanner?.fromVoicePage}
+                </button>
+              </div>
+            )}
+
+          {/* Liquid Mode Editorial Reflow Reader */}
+          {viewMode === "liquid" && numPages && (
+            <LiquidReader
+              studioModel={studioModel}
+              numPages={numPages}
+              currentPage={page}
+              jumpSignal={liquidJumpSignal}
+              onVisiblePageChange={(pg) => {
+                setPage(pg);
+                persistProgressRef.current(pg);
+              }}
+              onSwitchToPdf={(pg) => switchViewMode("scroll", pg)}
+              notes={notes}
+              isGuest={isGuest}
+              brushColorHex={swatchHexFor(activeColor)}
+              onSaveHighlight={saveHighlight}
+              onOpenNoteComposer={(snap) => setComposer(snap)}
+              onUpdateHighlight={recolorOrRestyleHighlight}
+              onRemoveHighlight={removeHighlight}
+              onPlayFromPage={onPlayFromPage}
+              onSeekToSentence={onSeekToSentence}
+              onAskBookPassage={onAskBookPassage}
+              userDetachedFollow={userDetachedFollow}
+              onUserDetachFollow={onUserDetachFollow}
+              dockMinimized={dockMinimized}
+              zenMode={zenMode}
+              paperTint={paperTint}
+              onPaperTintChange={onPaperTintChange}
+              onToast={(msg) => {
+                setSavedToast(msg);
+                setTimeout(() => setSavedToast(null), 1600);
+              }}
+            />
+          )}
+
           {/* Single-Page Mode Subtle Margin Arrows */}
           {viewMode === "single" && numPages && !compact && (
             <>
@@ -2798,7 +3071,15 @@ export function PDFReader({
             </>
           )}
 
-          <div className="mx-auto flex flex-col items-center">
+          {/* Keep Document mounted in Liquid Mode (with zero Pages rendered!) so StudioPdfModel stays loaded & shared! */}
+          <div
+            ref={pdfStackRef}
+            className={
+              viewMode === "liquid"
+                ? "sr-only"
+                : "mx-auto flex w-max min-w-full flex-col items-center"
+            }
+          >
             <Document
               key={url}
               file={url}
@@ -2845,7 +3126,7 @@ export function PDFReader({
               }
               className="flex flex-col items-center gap-5"
             >
-              {pageNumbers.map((pg) => {
+              {viewMode !== "liquid" && pageNumbers.map((pg) => {
                 const shouldRender = renderedPagesSet.has(pg);
                 const pgHighlights = highlightsByPage.get(pg) ?? [];
                 const pgInk = inkAnnotations[String(pg)] ?? [];
@@ -3053,20 +3334,67 @@ export function PDFReader({
         </div>
       </div>
 
-      {/* Floating Text Selection Action Pill (Highlight, Underline, Note, Action, Copy, Read, Ask) */}
-      {selection && !isGuest && (
+      {/* Floating Quick-Zoom Reset Pill on Narrow Screens when PDF is zoomed != 100% */}
+      {viewMode !== "liquid" && isNarrowStage && Math.abs(scale - 1.0) > 0.04 && (
         <div
-          className="fixed z-40"
-          style={{
-            top: Math.max(66, selection.rect.top - 52),
-            left: Math.min(
-              (typeof window !== "undefined" ? window.innerWidth : 380) - 380,
-              Math.max(8, selection.rect.left + selection.rect.width / 2 - 185),
-            ),
-          }}
+          className={
+            "fixed left-3 z-30 inline-flex items-center overflow-hidden rounded-full border ml-hairline bg-surface/95 shadow-paper-lg backdrop-blur-md " +
+            (dockMinimized ? "bottom-16" : "bottom-[104px]")
+          }
+        >
+          <button
+            type="button"
+            onClick={() => stepZoom(-1)}
+            aria-label="Zoom out"
+            className="flex h-9 w-9 items-center justify-center text-sm font-bold text-ink-800 active:bg-parchment-100"
+          >
+            −
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              applyZoomPercent(1.0);
+              if (stageRef.current) stageRef.current.scrollLeft = 0;
+            }}
+            className="border-x ml-hairline px-2.5 font-mono text-xs font-bold text-oxblood-700"
+            title="Reset to Fit Width"
+          >
+            {Math.round(scale * 100)}% · Fit
+          </button>
+          <button
+            type="button"
+            onClick={() => stepZoom(1)}
+            aria-label="Zoom in"
+            className="flex h-9 w-9 items-center justify-center text-sm font-bold text-ink-800 active:bg-parchment-100"
+          >
+            +
+          </button>
+        </div>
+      )}
+
+      {/* Floating Text Selection Action Pill (Docked cleanly at bottom on mobile so it NEVER collides with OS Copy popup!) */}
+      {selection && !isGuest && viewMode !== "liquid" && (
+        <div
+          className={
+            isNarrowStage
+              ? "fixed inset-x-0 z-50 mx-auto flex max-w-xl justify-center px-3 " +
+                (dockMinimized ? "bottom-16" : "bottom-[104px]")
+              : "fixed z-40"
+          }
+          style={
+            isNarrowStage
+              ? undefined
+              : {
+                  top: Math.max(66, selection.rect.top - 52),
+                  left: Math.min(
+                    (typeof window !== "undefined" ? window.innerWidth : 380) - 380,
+                    Math.max(8, selection.rect.left + selection.rect.width / 2 - 185),
+                  ),
+                }
+          }
           onMouseDown={(e) => e.preventDefault()}
         >
-          <div className="flex flex-wrap items-center gap-1 rounded-full border ml-hairline bg-surface px-2.5 py-1.5 shadow-paper-lg">
+          <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-2xl border border-oxblood-600/25 bg-surface/98 px-3 py-2 shadow-paper-lg backdrop-blur-xl sm:rounded-full sm:px-2.5 sm:py-1.5">
             {HIGHLIGHT_COLORS.map((c) => (
               <button
                 key={c.hex}
@@ -3350,7 +3678,7 @@ export function PDFReader({
       )}
 
       {savedToast && (
-        <div className="fixed bottom-28 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-forest-600/30 bg-surface px-4 py-2 text-xs font-semibold text-forest-700 shadow-paper-lg">
+        <div className="fixed bottom-28 left-1/2 z-[80] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-emerald-400/50 bg-emerald-700 px-4 py-2 text-xs font-semibold text-white shadow-paper-lg">
           <Check size={13} />
           {savedToast}
         </div>
