@@ -16,13 +16,16 @@ import {
   Copy,
   FileText,
   Highlighter,
+  Link2,
   Loader2,
   Minus,
   PenLine,
   Plus,
+  Redo2,
   Sparkles,
   Trash2,
   Type,
+  Undo2,
   Volume2,
   X as XIcon,
 } from "lucide-react";
@@ -152,6 +155,7 @@ export interface LiquidReaderProps {
   numPages: number;
   currentPage: number;
   jumpSignal: { page: number; seq: number } | null;
+  locateSignal?: { page: number; sentenceIndex?: number | null; seq: number } | null;
   onVisiblePageChange: (page: number) => void;
   onSwitchToPdf: (page: number) => void;
   notes: Note[];
@@ -173,7 +177,12 @@ export interface LiquidReaderProps {
     note: Note,
     patch: { color?: string; underline?: boolean; box?: boolean; body?: string },
   ) => Promise<void>;
+  onJoinHighlights?: (primary: Note, secondary: Note) => Promise<void>;
   onRemoveHighlight: (noteId: string) => Promise<void>;
+  onUndo?: () => void;
+  onRedo?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
   onPlayFromPage?: (page: number, snippet?: string) => void;
   onSeekToSentence?: (page: number, sentenceIndex: number) => void;
   onAskBookPassage?: (passage: string, page: number) => void;
@@ -197,6 +206,7 @@ export function LiquidReader({
   numPages,
   currentPage,
   jumpSignal,
+  locateSignal,
   onVisiblePageChange,
   onSwitchToPdf,
   notes,
@@ -205,7 +215,12 @@ export function LiquidReader({
   onSaveHighlight,
   onOpenNoteComposer,
   onUpdateHighlight,
+  onJoinHighlights,
   onRemoveHighlight,
+  onUndo,
+  onRedo,
+  canUndo = false,
+  canRedo = false,
   onPlayFromPage,
   onSeekToSentence,
   onAskBookPassage,
@@ -224,9 +239,9 @@ export function LiquidReader({
   const [brushColor, setBrushColor] = useState<string>(brushColorHex || "#E8C766");
   const [typoOpen, setTypoOpen] = useState<boolean>(false);
 
-  // Dynamic continuous page window around current reading location
+  // Dynamic continuous page window around current reading location (always includes 1 page before for smooth scrolling up!)
   const [windowStart, setWindowStart] = useState<number>(() =>
-    Math.max(1, currentPage),
+    Math.max(1, currentPage - 1),
   );
   const [windowEnd, setWindowEnd] = useState<number>(() =>
     Math.min(numPages, currentPage + 3),
@@ -238,6 +253,8 @@ export function LiquidReader({
     () => new Map(),
   );
   const [loadingPages, setLoadingPages] = useState<Set<number>>(() => new Set());
+  const [locatePulseKey, setLocatePulseKey] = useState<string | null>(null);
+  const [joinPickerOpen, setJoinPickerOpen] = useState<boolean>(false);
 
   // 1-Tap Sentence Selection OR Native Phrase Selection OR Existing Highlight Inspector
   const [selectedRange, setSelectedRange] = useState<SelectedRange | null>(null);
@@ -256,9 +273,19 @@ export function LiquidReader({
 
   const pageElsRef = useRef<Map<number, HTMLElement>>(new Map());
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
-  const programmaticScrollUntilRef = useRef<number>(0);
+  const topSentinelRef = useRef<HTMLDivElement | null>(null);
+  const programmaticScrollUntilRef = useRef<number>(Date.now() + 900);
+  const initialAnchoredRef = useRef<boolean>(false);
+  const pendingScrollTargetRef = useRef<{
+    page: number;
+    sentenceIndex?: number | null;
+    pulse?: boolean;
+    smooth?: boolean;
+  } | null>({ page: currentPage, sentenceIndex: null, pulse: false, smooth: false });
   const lastReportedPageRef = useRef<number>(currentPage);
   const lastJumpSeqRef = useRef<number>(jumpSignal?.seq ?? 0);
+  const lastLocateSeqRef = useRef<number>(locateSignal?.seq ?? 0);
+  const lastScrolledSentKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (brushColorHex) setBrushColor(brushColorHex);
@@ -272,6 +299,56 @@ export function LiquidReader({
     });
   }, []);
 
+  // Scroll cleanly to a specific page (and exact sentence if provided!) once its blocks exist in DOM
+  const executePendingScroll = useCallback(
+    (target: {
+      page: number;
+      sentenceIndex?: number | null;
+      pulse?: boolean;
+      smooth?: boolean;
+    }): boolean => {
+      const vpTop = zenMode ? 20 : 124;
+      const vpBot = window.innerHeight - (dockMinimized ? 44 : 118);
+
+      if (typeof target.sentenceIndex === "number" && target.sentenceIndex >= 0) {
+        const sentEl = document.querySelector(
+          `[data-liquid-sent="${target.page}-${target.sentenceIndex}"]`,
+        ) as HTMLElement | null;
+        if (sentEl) {
+          const rect = sentEl.getBoundingClientRect();
+          const desiredTop = vpTop + Math.max(36, (vpBot - vpTop) * 0.32);
+          const targetY = rect.top + window.scrollY - desiredTop;
+          programmaticScrollUntilRef.current = Date.now() + 950;
+          window.scrollTo({
+            top: Math.max(0, targetY),
+            behavior: target.smooth ? "smooth" : "auto",
+          });
+          if (target.pulse) {
+            const pKey = `${target.page}-${target.sentenceIndex}`;
+            setLocatePulseKey(pKey);
+            window.setTimeout(() => {
+              setLocatePulseKey((cur) => (cur === pKey ? null : cur));
+            }, 1400);
+          }
+          return true;
+        }
+      }
+
+      const pageEl = pageElsRef.current.get(target.page);
+      if (pageEl) {
+        const y = pageEl.getBoundingClientRect().top + window.scrollY - vpTop;
+        programmaticScrollUntilRef.current = Date.now() + 950;
+        window.scrollTo({
+          top: Math.max(0, y),
+          behavior: target.smooth ? "smooth" : "auto",
+        });
+        return true;
+      }
+      return false;
+    },
+    [zenMode, dockMinimized],
+  );
+
   // Re-center window & scroll cleanly whenever user jumps via Contents / Page Input / Search / Bookmarks
   useEffect(() => {
     if (!jumpSignal || jumpSignal.seq === lastJumpSeqRef.current) return;
@@ -281,29 +358,70 @@ export function LiquidReader({
     setNativePhraseSnap(null);
     setActiveHighlightNote(null);
     setEditingNoteDraft(null);
+    setJoinPickerOpen(false);
     lastReportedPageRef.current = target;
-    setWindowStart(Math.max(1, target));
+    lastScrolledSentKeyRef.current = null;
+    pendingScrollTargetRef.current = { page: target, sentenceIndex: null, pulse: false, smooth: false };
+    programmaticScrollUntilRef.current = Date.now() + 1100;
+    setWindowStart(Math.max(1, target - 1));
     setWindowEnd(Math.min(numPages, target + 3));
-    programmaticScrollUntilRef.current = Date.now() + 900;
+  }, [jumpSignal, numPages]);
 
-    requestAnimationFrame(() => {
+  // Dedicated Locate Speech handler — ALWAYS centers the exact spoken sentence (even if re-locating the same sentence!)
+  useEffect(() => {
+    if (!locateSignal || locateSignal.seq === lastLocateSeqRef.current) return;
+    lastLocateSeqRef.current = locateSignal.seq;
+    const targetPg = Math.max(1, Math.min(numPages, locateSignal.page));
+    const targetSent =
+      typeof locateSignal.sentenceIndex === "number"
+        ? locateSignal.sentenceIndex
+        : karaoke.spokenPage === targetPg
+          ? karaoke.sentenceIndex
+          : 0;
+    lastReportedPageRef.current = targetPg;
+    lastScrolledSentKeyRef.current = null;
+    pendingScrollTargetRef.current = {
+      page: targetPg,
+      sentenceIndex: targetSent,
+      pulse: true,
+      smooth: true,
+    };
+    programmaticScrollUntilRef.current = Date.now() + 1100;
+
+    if (targetPg < windowStart || targetPg > windowEnd) {
+      setWindowStart(Math.max(1, targetPg - 1));
+      setWindowEnd(Math.min(numPages, targetPg + 3));
+    } else if (blocksByPage.has(targetPg)) {
       requestAnimationFrame(() => {
-        const el = pageElsRef.current.get(target);
-        if (el) {
-          const topOffset = zenMode ? 16 : 108;
-          const y = el.getBoundingClientRect().top + window.scrollY - topOffset;
-          window.scrollTo({ top: Math.max(0, y), behavior: "auto" });
+        if (pendingScrollTargetRef.current) {
+          const ok = executePendingScroll(pendingScrollTargetRef.current);
+          if (ok) pendingScrollTargetRef.current = null;
         }
       });
+    }
+  }, [locateSignal, numPages, windowStart, windowEnd, blocksByPage, karaoke.spokenPage, karaoke.sentenceIndex, executePendingScroll]);
+
+  // Fulfill any pending jump/locate/initial anchor as soon as that page's blocks finish rendering!
+  useEffect(() => {
+    const pending = pendingScrollTargetRef.current;
+    if (!pending) return;
+    if (!blocksByPage.has(pending.page)) return;
+    const raf = requestAnimationFrame(() => {
+      const ok = executePendingScroll(pending);
+      if (ok) {
+        pendingScrollTargetRef.current = null;
+        initialAnchoredRef.current = true;
+      }
     });
-  }, [jumpSignal, numPages, zenMode]);
+    return () => cancelAnimationFrame(raf);
+  }, [blocksByPage, windowStart, windowEnd, executePendingScroll]);
 
   // Expand window automatically if voice playback advances beyond windowEnd or jumps to another page
   useEffect(() => {
     if (!karaoke.playing || !karaoke.spokenPage) return;
     const sp = karaoke.spokenPage;
     if (sp < windowStart || sp > windowEnd) {
-      setWindowStart(Math.max(1, sp));
+      setWindowStart(Math.max(1, sp - 1));
       setWindowEnd(Math.min(numPages, sp + 3));
     } else if (sp >= windowEnd - 1 && windowEnd < numPages) {
       setWindowEnd((prev) => Math.min(numPages, prev + 3));
@@ -421,7 +539,6 @@ export function LiquidReader({
   }, [windowStart, windowEnd, onVisiblePageChange]);
 
   // Auto-scroll spoken sentence smoothly into view in Liquid Mode
-  const lastScrolledSentKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (
       !karaoke.playing ||
@@ -434,14 +551,13 @@ export function LiquidReader({
     }
     const key = `${karaoke.spokenPage}:${karaoke.sentenceIndex}`;
     if (lastScrolledSentKeyRef.current === key) return;
-    lastScrolledSentKeyRef.current = key;
-
     const el = document.querySelector(
       `[data-liquid-sent="${karaoke.spokenPage}-${karaoke.sentenceIndex}"]`,
     ) as HTMLElement | null;
     if (!el) return;
+    lastScrolledSentKeyRef.current = key;
     const rect = el.getBoundingClientRect();
-    const vpTop = zenMode ? 24 : 112;
+    const vpTop = zenMode ? 24 : 124;
     const vpBot = window.innerHeight - (dockMinimized ? 44 : 124);
     if (rect.top < vpTop + 28 || rect.bottom > vpBot - 36) {
       const targetY =
@@ -454,6 +570,7 @@ export function LiquidReader({
     karaoke.followSpeech,
     karaoke.spokenPage,
     karaoke.sentenceIndex,
+    blocksByPage,
     userDetachedFollow,
     zenMode,
     dockMinimized,
@@ -488,6 +605,24 @@ export function LiquidReader({
       });
     });
   }, [windowStart]);
+
+  // Smoothly auto-prepend earlier pages when user scrolls near the top of Liquid Mode (no hard wall!)
+  useEffect(() => {
+    const sentinel = topSentinelRef.current;
+    if (!sentinel || windowStart <= 1) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (!initialAnchoredRef.current) return;
+        if (Date.now() < programmaticScrollUntilRef.current) return;
+        if (entries.some((e) => e.isIntersecting)) {
+          loadEarlierPages();
+        }
+      },
+      { rootMargin: "220px 0px 0px 0px" },
+    );
+    io.observe(sentinel);
+    return () => io.disconnect();
+  }, [windowStart, loadEarlierPages]);
 
   // Support native partial-phrase text selection inside Liquid Mode (long-press drag on large crisp text!)
   useEffect(() => {
@@ -779,7 +914,7 @@ export function LiquidReader({
               </button>
             </div>
 
-            {/* 1-Tap Highlight Brush Mode (Effortless mobile highlighting!) */}
+            {/* 1-Tap Highlight Brush Mode + Undo / Redo */}
             {!isGuest && (
               <div className="flex items-center gap-1.5">
                 <button
@@ -788,6 +923,7 @@ export function LiquidReader({
                     setBrushMode((v) => !v);
                     setSelectedRange(null);
                     setActiveHighlightNote(null);
+                    setJoinPickerOpen(false);
                   }}
                   className={
                     "inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all " +
@@ -798,8 +934,36 @@ export function LiquidReader({
                   title="Tap any sentence to highlight it immediately"
                 >
                   <Highlighter size={13} />
-                  <span>{brushMode ? "Tap Brush ON" : "Tap Highlight"}</span>
+                  <span>{brushMode ? "Brush ON" : "Tap Highlight"}</span>
                 </button>
+                {(onUndo || onRedo) && (
+                  <div className="flex items-center rounded-xl border ml-hairline bg-parchment-50/70 p-0.5 dark:bg-white/5">
+                    {onUndo && (
+                      <button
+                        type="button"
+                        onClick={onUndo}
+                        disabled={!canUndo}
+                        aria-label="Undo last highlight or edit"
+                        title="Undo (Ctrl+Z)"
+                        className="flex h-7 w-7 items-center justify-center rounded-lg hover:bg-surface/80 disabled:opacity-30"
+                      >
+                        <Undo2 size={13} />
+                      </button>
+                    )}
+                    {onRedo && (
+                      <button
+                        type="button"
+                        onClick={onRedo}
+                        disabled={!canRedo}
+                        aria-label="Redo highlight or edit"
+                        title="Redo (Ctrl+Y)"
+                        className="flex h-7 w-7 items-center justify-center rounded-lg hover:bg-surface/80 disabled:opacity-30"
+                      >
+                        <Redo2 size={13} />
+                      </button>
+                    )}
+                  </div>
+                )}
                 {brushMode && (
                   <div className="hidden items-center gap-1 sm:flex">
                     {HIGHLIGHT_COLORS.map((c) => (
@@ -1028,9 +1192,9 @@ export function LiquidReader({
           lineHeight: lineHeightVal,
         }}
       >
-        {/* Load Earlier Pages Button */}
+        {/* Auto-Load Earlier Pages Sentinel + Manual Button */}
         {windowStart > 1 && (
-          <div className="mb-6 flex justify-center">
+          <div ref={topSentinelRef} className="mb-6 flex justify-center">
             <button
               type="button"
               onClick={loadEarlierPages}
@@ -1162,11 +1326,13 @@ export function LiquidReader({
                               }}
                               className={
                                 "cursor-pointer rounded-[4px] px-[2px] py-[1px] transition-colors " +
-                                (isSelected
-                                  ? "bg-oxblood-600/20 ring-2 ring-oxblood-600/60"
-                                  : isSpoken
-                                    ? "bg-blue-500/15 ring-1 ring-blue-500/35"
-                                    : "hover:bg-current/[0.05]")
+                                (locatePulseKey === `${pg}-${sent.index}`
+                                  ? "bg-indigo-500/25 ring-2 ring-indigo-500"
+                                  : isSelected
+                                    ? "bg-oxblood-600/20 ring-2 ring-oxblood-600/60"
+                                    : isSpoken
+                                      ? "bg-blue-500/15 ring-1 ring-blue-500/35"
+                                      : "hover:bg-current/[0.05]")
                               }
                               style={{
                                 backgroundColor: !isSelected && !isSpoken ? hlBg : undefined,
@@ -1588,6 +1754,22 @@ export function LiquidReader({
                   <PenLine size={12} className="text-oxblood-600" />
                   {activeHighlightNote.note.body?.trim() ? "Edit Note" : "Add Note"}
                 </button>
+                {onJoinHighlights && (
+                  <button
+                    type="button"
+                    onClick={() => setJoinPickerOpen((v) => !v)}
+                    className={
+                      "inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold " +
+                      (joinPickerOpen
+                        ? "border-transparent bg-oxblood-600 text-white"
+                        : "ml-hairline bg-parchment-50 text-ink-800 hover:bg-parchment-100")
+                    }
+                    title="Join with another highlight"
+                  >
+                    <Link2 size={12} />
+                    Join
+                  </button>
+                )}
                 {onPlayFromPage && (
                   <button
                     type="button"
@@ -1596,6 +1778,7 @@ export function LiquidReader({
                       const q = activeHighlightNote.note.quote;
                       setActiveHighlightNote(null);
                       setEditingNoteDraft(null);
+                      setJoinPickerOpen(false);
                       onPlayFromPage(pg, q);
                     }}
                     className="inline-flex h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-semibold text-ink-800 hover:bg-parchment-100"
@@ -1614,6 +1797,7 @@ export function LiquidReader({
                     );
                     setActiveHighlightNote(null);
                     setEditingNoteDraft(null);
+                    setJoinPickerOpen(false);
                     onToast?.("Copied highlight");
                   }}
                   className="inline-flex h-8 items-center gap-1 rounded-xl border ml-hairline bg-parchment-50 px-2.5 text-xs font-semibold text-ink-700 hover:bg-parchment-100"
@@ -1626,6 +1810,7 @@ export function LiquidReader({
                     const id = activeHighlightNote.note.id;
                     setActiveHighlightNote(null);
                     setEditingNoteDraft(null);
+                    setJoinPickerOpen(false);
                     void onRemoveHighlight(id);
                   }}
                   className="inline-flex h-8 items-center gap-1 rounded-xl border border-red-500/30 bg-red-50 px-2.5 text-xs font-semibold text-red-700 hover:bg-red-100 dark:bg-red-950/40 dark:text-red-300"
@@ -1635,6 +1820,54 @@ export function LiquidReader({
                 </button>
               </div>
             </div>
+
+            {joinPickerOpen && onJoinHighlights && (
+              <div className="mt-2.5 max-h-36 space-y-1 overflow-y-auto rounded-xl border ml-hairline bg-parchment-50 p-1.5">
+                {(() => {
+                  const others = notes
+                    .filter(
+                      (n) =>
+                        n.id !== activeHighlightNote.note.id &&
+                        n.anchor.medium === "pdf" &&
+                        Boolean(n.quote?.trim() || n.anchor.rects?.length),
+                    )
+                    .sort(
+                      (a, b) =>
+                        Math.abs((a.anchor.page ?? 0) - activeHighlightNote.page) -
+                        Math.abs((b.anchor.page ?? 0) - activeHighlightNote.page),
+                    )
+                    .slice(0, 10);
+                  if (others.length === 0) {
+                    return (
+                      <p className="px-2 py-1 text-xs text-ink-500">
+                        No other highlights to join yet.
+                      </p>
+                    );
+                  }
+                  return others.map((cand) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      onClick={() => {
+                        const primary = activeHighlightNote.note;
+                        setActiveHighlightNote(null);
+                        setEditingNoteDraft(null);
+                        setJoinPickerOpen(false);
+                        void onJoinHighlights(primary, cand);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg border ml-hairline bg-surface px-2.5 py-1.5 text-left text-xs text-ink-800 hover:border-oxblood-600 hover:bg-oxblood-50/40"
+                    >
+                      <span className="truncate">
+                        “{(cand.quote || cand.body || "(Highlight)").slice(0, 72)}”
+                      </span>
+                      <span className="shrink-0 font-mono text-[10.5px] text-ink-500">
+                        p.{cand.anchor.page ?? "?"}
+                      </span>
+                    </button>
+                  ));
+                })()}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -39,6 +39,7 @@ import {
   Pencil,
   PenLine,
   Play,
+  Redo2,
   RefreshCw,
   Rewind,
   ScrollText,
@@ -121,7 +122,9 @@ export interface PDFReaderProps {
   onPercentChange?: (pct: number) => void;
   onPageChange?: (page: number) => void;
   onPdfDocReady?: (doc: PdfJsDocLike | null) => void;
-  onRegisterLocate?: (fn: ((page: number, relY?: number) => void) | null) => void;
+  onRegisterLocate?: (
+    fn: ((page: number, relY?: number, sentenceIndex?: number | null) => void) | null,
+  ) => void;
   /** Currently spoken page (1-indexed) while voice is active */
   currentReadingPage?: number | null;
   /** Live Studio Neural spoken page regardless of follow toggle (for painting karaoke highlight) */
@@ -178,8 +181,35 @@ const MAX_SCALE = 2.6;
 const SCALE_STEP = 0.15;
 
 function normalizeSelectionRects(range: Range, pageRect: DOMRect): NoteRect[] {
-  const out: NoteRect[] = [];
-  for (const r of Array.from(range.getClientRects())) {
+  const rawRects: DOMRect[] = [];
+  // Walk leaf Text nodes inside the selection range so PDF.js parent container spans NEVER create giant stray boxes!
+  try {
+    const root = range.commonAncestorContainer;
+    if (root.nodeType === Node.TEXT_NODE) {
+      rawRects.push(...Array.from(range.getClientRects()));
+    } else {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let cur = walker.nextNode();
+      while (cur) {
+        if (range.intersectsNode(cur) && (cur.textContent ?? "").trim().length > 0) {
+          const sub = document.createRange();
+          sub.selectNodeContents(cur);
+          if (cur === range.startContainer) sub.setStart(cur, range.startOffset);
+          if (cur === range.endContainer) sub.setEnd(cur, range.endOffset);
+          rawRects.push(...Array.from(sub.getClientRects()));
+        }
+        cur = walker.nextNode();
+      }
+    }
+  } catch {
+    rawRects.push(...Array.from(range.getClientRects()));
+  }
+  if (rawRects.length === 0) {
+    rawRects.push(...Array.from(range.getClientRects()));
+  }
+
+  const clean: NoteRect[] = [];
+  for (const r of rawRects) {
     if (r.width <= 1 || r.height <= 1) continue;
     let x = (r.left - pageRect.left) / pageRect.width;
     let y = (r.top - pageRect.top) / pageRect.height;
@@ -196,22 +226,85 @@ function normalizeSelectionRects(range: Range, pageRect: DOMRect): NoteRect[] {
     }
     if (x + w > 1) w = 1 - x;
     if (y + h > 1) h = 1 - y;
-    if (h < 0.004 || h > 0.12 || w < 0.004) continue;
-    if (
-      out.some(
-        (o) =>
-          Math.abs(o.x - x) < 0.004 &&
-          Math.abs(o.y - y) < 0.006 &&
-          Math.abs(o.w - w) < 0.01 &&
-          Math.abs(o.h - h) < 0.01,
-      )
-    )
-      continue;
-    out.push({ x, y, w, h });
-    if (out.length >= 80) break;
+    // Reject anomalous giant wrapper boxes (>8.5% page height) or tiny specks
+    if (h < 0.004 || h > 0.085 || w < 0.003) continue;
+    clean.push({
+      x: Number(x.toFixed(4)),
+      y: Number(y.toFixed(4)),
+      w: Number(w.toFixed(4)),
+      h: Number(h.toFixed(4)),
+    });
   }
-  return out;
+
+  // Sort visually top-to-bottom, left-to-right, and merge adjacent boxes on the same line into crisp bands
+  clean.sort((a, b) => (Math.abs(a.y - b.y) > 0.01 ? a.y - b.y : a.x - b.x));
+  const merged: NoteRect[] = [];
+  for (const r of clean) {
+    const prev = merged[merged.length - 1];
+    const rMid = r.y + r.h * 0.5;
+    const pMid = prev ? prev.y + prev.h * 0.5 : -1;
+    if (
+      prev &&
+      Math.abs(rMid - pMid) < Math.max(r.h, prev.h) * 0.65 &&
+      r.x <= prev.x + prev.w + 0.035
+    ) {
+      const nx0 = Math.min(prev.x, r.x);
+      const ny0 = Math.min(prev.y, r.y);
+      const nx1 = Math.max(prev.x + prev.w, r.x + r.w);
+      const ny1 = Math.max(prev.y + prev.h, r.y + r.h);
+      prev.x = Number(nx0.toFixed(4));
+      prev.y = Number(ny0.toFixed(4));
+      prev.w = Number((nx1 - nx0).toFixed(4));
+      prev.h = Number((ny1 - ny0).toFixed(4));
+    } else {
+      merged.push({ ...r });
+    }
+    if (merged.length >= 80) break;
+  }
+  return merged;
 }
+
+interface FlatPdfWord {
+  text: string;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  cx: number;
+  cy: number;
+}
+
+type UndoAction =
+  | {
+      kind: "create-note";
+      noteId: string;
+      input: Parameters<typeof createNote>[2];
+    }
+  | {
+      kind: "delete-note";
+      noteId: string;
+      snapshot: Note;
+    }
+  | {
+      kind: "update-note";
+      noteId: string;
+      prev: Partial<Pick<Note, "color" | "underline" | "box" | "body" | "quote" | "anchor">>;
+      next: Partial<Pick<Note, "color" | "underline" | "box" | "body" | "quote" | "anchor">>;
+    }
+  | {
+      kind: "join-notes";
+      keptId: string;
+      prevKept: Partial<Pick<Note, "quote" | "body" | "anchor">>;
+      nextKept: Partial<Pick<Note, "quote" | "body" | "anchor">>;
+      secondaryId: string;
+      secondarySnapshot: Note;
+    }
+  | {
+      kind: "ink-page";
+      page: number;
+      prev: StudioPageAnnotation[];
+      next: StudioPageAnnotation[];
+    };
 
 function normalizeAndMergeTocNodes(rawNodes: TocNode[]): TocNode[] {
   // Recursively normalize children first
@@ -469,10 +562,26 @@ export function PDFReader({
     page: number;
     seq: number;
   } | null>(null);
+  const [liquidLocateSignal, setLiquidLocateSignal] = useState<{
+    page: number;
+    sentenceIndex?: number | null;
+    seq: number;
+  } | null>(null);
   const [explicitJumpBanner, setExplicitJumpBanner] = useState<{
     page: number;
     fromVoicePage: number;
   } | null>(null);
+  const [undoStack, setUndoStack] = useState<UndoAction[]>([]);
+  const [redoStack, setRedoStack] = useState<UndoAction[]>([]);
+  const [liveWordDrag, setLiveWordDrag] = useState<{
+    page: number;
+    tool: "highlight" | "underline";
+    words: FlatPdfWord[];
+    anchorIdx: number;
+    focusIdx: number;
+    rects: NoteRect[];
+  } | null>(null);
+  const flatWordsCacheRef = useRef<Map<number, FlatPdfWord[]>>(new Map());
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [pageInput, setPageInput] = useState<string>(String(initialPage ?? 1));
@@ -942,7 +1051,12 @@ export function PDFReader({
   );
 
   const scrollSpokenIntoView = useCallback(
-    (targetPage: number, relY?: number, forceCenter = false) => {
+    (
+      targetPage: number,
+      relY?: number,
+      forceCenter = false,
+      sentenceIndex?: number | null,
+    ) => {
       if (!numPages) return;
       // Never hijack viewport while user is dragging/holding a text selection!
       if (!forceCenter) {
@@ -964,7 +1078,11 @@ export function PDFReader({
       }
 
       if (viewMode === "liquid") {
-        setLiquidJumpSignal({ page: clamped, seq: Date.now() });
+        setLiquidLocateSignal({
+          page: clamped,
+          sentenceIndex: sentenceIndex ?? null,
+          seq: Date.now(),
+        });
         return;
       }
 
@@ -996,8 +1114,8 @@ export function PDFReader({
 
   // Register Locate Speech handler with BookAudioProvider (used by Locate p.X & Follow toggle!)
   useEffect(() => {
-    onRegisterLocate?.((pg: number, relY?: number) => {
-      scrollSpokenIntoView(pg, relY, true);
+    onRegisterLocate?.((pg: number, relY?: number, sentenceIndex?: number | null) => {
+      scrollSpokenIntoView(pg, relY, true, sentenceIndex);
     });
     return () => onRegisterLocate?.(null);
   }, [onRegisterLocate, scrollSpokenIntoView]);
@@ -1426,6 +1544,19 @@ export function PDFReader({
         toggleBookmark();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        void handleUndoActionRef.current?.();
+        return;
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))
+      ) {
+        e.preventDefault();
+        void handleRedoActionRef.current?.();
+        return;
+      }
       if (e.altKey && e.key === "ArrowLeft") {
         e.preventDefault();
         jumpBack();
@@ -1579,9 +1710,23 @@ export function PDFReader({
     return map;
   }, [notes]);
 
+  const pushUndo = useCallback((action: UndoAction) => {
+    setUndoStack((prev) => [...prev.slice(-39), action]);
+    setRedoStack([]);
+  }, []);
+
   const persistInkPage = useCallback(
-    (pg: number, items: StudioPageAnnotation[]) => {
+    (pg: number, items: StudioPageAnnotation[], recordHistory = true) => {
       setInkAnnotations((prev) => {
+        const prevItems = prev[String(pg)] ?? [];
+        if (recordHistory) {
+          pushUndo({
+            kind: "ink-page",
+            page: pg,
+            prev: prevItems,
+            next: items,
+          });
+        }
         const next = { ...prev };
         if (items.length > 0) next[String(pg)] = items;
         else delete next[String(pg)];
@@ -1589,7 +1734,7 @@ export function PDFReader({
         return next;
       });
     },
-    [isGuest, saver],
+    [isGuest, saver, pushUndo],
   );
 
   const clearSelection = useCallback(() => {
@@ -1606,22 +1751,24 @@ export function PDFReader({
     ) => {
       if (isGuest) return;
       const ch = chapterForPageIndex(chapterMap, snap.page);
+      const input: Parameters<typeof createNote>[2] = {
+        type: opts?.noteType ?? "highlight",
+        quote: snap.text,
+        color,
+        body,
+        underline: opts?.underline,
+        box: opts?.box,
+        anchor: {
+          ...emptyAnchor("pdf"),
+          chapter_index: ch.index,
+          chapter_title: ch.title,
+          page: snap.page,
+          rects: snap.rects,
+        },
+      };
       try {
-        await createNote(userId, bookId, {
-          type: opts?.noteType ?? "highlight",
-          quote: snap.text,
-          color,
-          body,
-          underline: opts?.underline,
-          box: opts?.box,
-          anchor: {
-            ...emptyAnchor("pdf"),
-            chapter_index: ch.index,
-            chapter_title: ch.title,
-            page: snap.page,
-            rects: snap.rects,
-          },
-        });
+        const newId = await createNote(userId, bookId, input);
+        pushUndo({ kind: "create-note", noteId: newId, input });
         setSavedToast(
           opts?.box
             ? "Box highlighted"
@@ -1640,7 +1787,7 @@ export function PDFReader({
         setTimeout(() => setSavedToast(null), 2200);
       }
     },
-    [userId, bookId, chapterMap, isGuest],
+    [userId, bookId, chapterMap, isGuest, pushUndo],
   );
 
   async function saveInlineQuickNote(e: React.FormEvent) {
@@ -1780,8 +1927,14 @@ export function PDFReader({
     note: Note,
     patch: { color?: string; underline?: boolean; box?: boolean; body?: string },
   ) {
+    const prevPatch: Partial<Pick<Note, "color" | "underline" | "box" | "body">> = {};
+    if ("color" in patch) prevPatch.color = note.color;
+    if ("underline" in patch) prevPatch.underline = note.underline;
+    if ("box" in patch) prevPatch.box = note.box;
+    if ("body" in patch) prevPatch.body = note.body;
     try {
       await updateNote(note.id, patch);
+      pushUndo({ kind: "update-note", noteId: note.id, prev: prevPatch, next: patch });
       setHighlightPopover((prev) =>
         prev && prev.note.id === note.id
           ? { ...prev, note: { ...prev.note, ...patch } }
@@ -1837,13 +1990,27 @@ export function PDFReader({
 
     setHighlightPopover(null);
     setJoinPickerOpen(false);
+    const prevKept = {
+      quote: first.quote,
+      body: first.body,
+      anchor: first.anchor,
+    };
+    const nextKept = {
+      quote: mergedQuote,
+      body: mergedBody,
+      anchor: { ...first.anchor, rects: mergedRects },
+    };
     try {
-      await updateNote(first.id, {
-        quote: mergedQuote,
-        body: mergedBody,
-        anchor: { ...first.anchor, rects: mergedRects },
-      });
+      await updateNote(first.id, nextKept);
       await deleteNote(second.id);
+      pushUndo({
+        kind: "join-notes",
+        keptId: first.id,
+        prevKept,
+        nextKept,
+        secondaryId: second.id,
+        secondarySnapshot: second,
+      });
       setSavedToast("Joined highlights into one ✓");
       setTimeout(() => setSavedToast(null), 1800);
     } catch {
@@ -1854,14 +2021,187 @@ export function PDFReader({
 
   async function removeHighlight(noteId: string) {
     setHighlightPopover(null);
+    const targetNote = notes.find((n) => n.id === noteId);
     try {
       await deleteNote(noteId);
-      setSavedToast("Highlight removed");
+      if (targetNote) {
+        pushUndo({ kind: "delete-note", noteId, snapshot: targetNote });
+      }
+      setSavedToast("Deleted — tap Undo to restore");
     } catch {
       setSavedToast("Couldn’t remove — try again");
     }
-    setTimeout(() => setSavedToast(null), 1800);
+    setTimeout(() => setSavedToast(null), 2000);
   }
+
+  const applyUndoRedo = useCallback(
+    async (direction: "undo" | "redo") => {
+      const source = direction === "undo" ? undoStack : redoStack;
+      if (source.length === 0) return;
+      const entry = source[source.length - 1];
+      if (direction === "undo") {
+        setUndoStack((s) => s.slice(0, -1));
+      } else {
+        setRedoStack((s) => s.slice(0, -1));
+      }
+      try {
+        let inverse: UndoAction = entry;
+        if (entry.kind === "create-note") {
+          if (direction === "undo") {
+            await deleteNote(entry.noteId);
+          } else {
+            const recreatedId = await createNote(userId, bookId, entry.input);
+            inverse = { ...entry, noteId: recreatedId };
+          }
+        } else if (entry.kind === "delete-note") {
+          if (direction === "undo") {
+            const s = entry.snapshot;
+            const restoredId = await createNote(userId, bookId, {
+              type: s.type,
+              quote: s.quote,
+              color: s.color,
+              body: s.body,
+              underline: s.underline,
+              box: s.box,
+              done: s.done,
+              anchor: s.anchor,
+            });
+            inverse = { ...entry, noteId: restoredId };
+          } else {
+            await deleteNote(entry.noteId);
+          }
+        } else if (entry.kind === "update-note") {
+          await updateNote(
+            entry.noteId,
+            direction === "undo" ? entry.prev : entry.next,
+          );
+        } else if (entry.kind === "join-notes") {
+          if (direction === "undo") {
+            await updateNote(entry.keptId, entry.prevKept);
+            const s = entry.secondarySnapshot;
+            const restoredSecId = await createNote(userId, bookId, {
+              type: s.type,
+              quote: s.quote,
+              color: s.color,
+              body: s.body,
+              underline: s.underline,
+              box: s.box,
+              done: s.done,
+              anchor: s.anchor,
+            });
+            inverse = { ...entry, secondaryId: restoredSecId };
+          } else {
+            await updateNote(entry.keptId, entry.nextKept);
+            await deleteNote(entry.secondaryId);
+          }
+        } else if (entry.kind === "ink-page") {
+          persistInkPage(
+            entry.page,
+            direction === "undo" ? entry.prev : entry.next,
+            false,
+          );
+        }
+        if (direction === "undo") {
+          setRedoStack((r) => [...r.slice(-39), inverse]);
+          setSavedToast("Undid last change");
+        } else {
+          setUndoStack((u) => [...u.slice(-39), inverse]);
+          setSavedToast("Redid change");
+        }
+      } catch (err) {
+        console.error(`[pdf] ${direction} failed`, err);
+        setSavedToast(`Couldn’t ${direction} — try again`);
+      }
+      setTimeout(() => setSavedToast(null), 1600);
+    },
+    [undoStack, redoStack, userId, bookId, persistInkPage],
+  );
+
+  const handleUndoActionRef = useRef<(() => Promise<void>) | null>(null);
+  const handleRedoActionRef = useRef<(() => Promise<void>) | null>(null);
+  handleUndoActionRef.current = () => applyUndoRedo("undo");
+  handleRedoActionRef.current = () => applyUndoRedo("redo");
+
+  // Exact Word-Geometry Helper for zero-jump PDF drag highlighting (matches Local Chapter Reader!)
+  const getPageFlatWords = useCallback(
+    async (pg: number): Promise<FlatPdfWord[]> => {
+      const hit = flatWordsCacheRef.current.get(pg);
+      if (hit) return hit;
+      if (!studioModel) return [];
+      const sents = await studioModel.getPageSentences(pg);
+      const list: FlatPdfWord[] = [];
+      for (const s of sents) {
+        for (let i = 0; i < s.words.length; i++) {
+          const wr = s.wordRects[i];
+          if (!wr) continue;
+          list.push({
+            text: s.words[i],
+            x0: wr[0],
+            y0: wr[1],
+            x1: wr[2],
+            y1: wr[3],
+            cx: (wr[0] + wr[2]) * 0.5,
+            cy: (wr[1] + wr[3]) * 0.5,
+          });
+        }
+      }
+      flatWordsCacheRef.current.set(pg, list);
+      return list;
+    },
+    [studioModel],
+  );
+
+  const findNearestWordIdx = (words: FlatPdfWord[], nx: number, ny: number): number => {
+    let best = -1;
+    let bestScore = Infinity;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (nx >= w.x0 - 0.01 && nx <= w.x1 + 0.01 && ny >= w.y0 - 0.008 && ny <= w.y1 + 0.008) {
+        return i;
+      }
+      const score = Math.abs(ny - w.cy) * 4.5 + Math.abs(nx - w.cx);
+      if (score < bestScore) {
+        bestScore = score;
+        best = i;
+      }
+    }
+    return bestScore < 0.25 ? best : -1;
+  };
+
+  const buildWordRangeRectsAndQuote = (
+    words: FlatPdfWord[],
+    aIdx: number,
+    bIdx: number,
+  ): { rects: NoteRect[]; quote: string } => {
+    const lo = Math.min(aIdx, bIdx);
+    const hi = Math.max(aIdx, bIdx);
+    if (lo < 0 || hi >= words.length || lo > hi) return { rects: [], quote: "" };
+    const lines: Array<{ x0: number; y0: number; x1: number; y1: number; cy: number; h: number }> = [];
+    const textParts: string[] = [];
+    for (let i = lo; i <= hi; i++) {
+      const wd = words[i];
+      textParts.push(wd.text);
+      const h = Math.max(0.008, wd.y1 - wd.y0);
+      const last = lines[lines.length - 1];
+      if (last && Math.abs(last.cy - wd.cy) < Math.max(h, last.h) * 0.65 && wd.x0 <= last.x1 + 0.08) {
+        last.x0 = Math.min(last.x0, wd.x0);
+        last.y0 = Math.min(last.y0, wd.y0);
+        last.x1 = Math.max(last.x1, wd.x1);
+        last.y1 = Math.max(last.y1, wd.y1);
+        last.cy = (last.y0 + last.y1) * 0.5;
+        last.h = last.y1 - last.y0;
+      } else {
+        lines.push({ x0: wd.x0, y0: wd.y0, x1: wd.x1, y1: wd.y1, cy: wd.cy, h });
+      }
+    }
+    const rects: NoteRect[] = lines.map((l) => ({
+      x: Number(l.x0.toFixed(4)),
+      y: Number(l.y0.toFixed(4)),
+      w: Number(Math.max(0.003, l.x1 - l.x0).toFixed(4)),
+      h: Number(Math.max(0.006, l.y1 - l.y0).toFixed(4)),
+    }));
+    return { rects, quote: textParts.join(" ").trim() };
+  };
 
   // Pen Ink & Callouts
   function getNormCoords(
@@ -1882,6 +2222,36 @@ export function PDFReader({
   ) {
     const pt = getNormCoords(e.currentTarget, e.clientX, e.clientY);
     if (!pt) return;
+    if (activeTool === "highlight" || activeTool === "underline") {
+      e.preventDefault();
+      clearSelection();
+      const svgEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      try {
+        svgEl.setPointerCapture(pointerId);
+      } catch {}
+      const cached = flatWordsCacheRef.current.get(pg);
+      const startDrag = (words: FlatPdfWord[]) => {
+        if (!words.length) return;
+        const idx = findNearestWordIdx(words, pt[0], pt[1]);
+        if (idx < 0) return;
+        const { rects } = buildWordRangeRectsAndQuote(words, idx, idx);
+        setLiveWordDrag({
+          page: pg,
+          tool: activeTool,
+          words,
+          anchorIdx: idx,
+          focusIdx: idx,
+          rects,
+        });
+      };
+      if (cached) {
+        startDrag(cached);
+      } else {
+        void getPageFlatWords(pg).then(startDrag);
+      }
+      return;
+    }
     if (activeTool === "box") {
       e.preventDefault();
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -1896,6 +2266,22 @@ export function PDFReader({
       setCalloutDraft("");
     } else if (activeTool === "eraser") {
       e.preventDefault();
+      // First check if user clicked a highlight/underline/box on this page -> erase it with Undo support!
+      const pgNotes = highlightsByPage.get(pg) ?? [];
+      const pad = 0.012;
+      const hitNote = pgNotes.find((n) =>
+        (n.anchor.rects ?? []).some(
+          (r) =>
+            pt[0] >= r.x - pad &&
+            pt[0] <= r.x + r.w + pad &&
+            pt[1] >= r.y - pad &&
+            pt[1] <= r.y + r.h + pad,
+        ),
+      );
+      if (hitNote) {
+        void removeHighlight(hitNote.id);
+        return;
+      }
       const items = inkAnnotations[String(pg)] ?? [];
       const remaining = items.filter((it) => {
         if (it.type === "text" && it.x !== undefined && it.y !== undefined) {
@@ -1916,6 +2302,25 @@ export function PDFReader({
     pg: number,
     e: React.PointerEvent<SVGSVGElement>,
   ) {
+    if (
+      (activeTool === "highlight" || activeTool === "underline") &&
+      liveWordDrag &&
+      liveWordDrag.page === pg
+    ) {
+      const pt = getNormCoords(e.currentTarget, e.clientX, e.clientY);
+      if (!pt) return;
+      const fi = findNearestWordIdx(liveWordDrag.words, pt[0], pt[1]);
+      if (fi < 0 || fi === liveWordDrag.focusIdx) return;
+      const { rects } = buildWordRangeRectsAndQuote(
+        liveWordDrag.words,
+        liveWordDrag.anchorIdx,
+        fi,
+      );
+      setLiveWordDrag((prev) =>
+        prev && prev.page === pg ? { ...prev, focusIdx: fi, rects } : prev,
+      );
+      return;
+    }
     if (activeTool === "box" && liveBox && liveBox.page === pg) {
       const pt = getNormCoords(e.currentTarget, e.clientX, e.clientY);
       if (!pt) return;
@@ -1933,6 +2338,26 @@ export function PDFReader({
   }
 
   function handleOverlayPointerUp(pg: number) {
+    if (liveWordDrag && liveWordDrag.page === pg) {
+      const snap = liveWordDrag;
+      setLiveWordDrag(null);
+      const { rects, quote } = buildWordRangeRectsAndQuote(
+        snap.words,
+        snap.anchorIdx,
+        snap.focusIdx,
+      );
+      if (rects.length > 0 && quote.length >= 1) {
+        const sw =
+          STUDIO_SWATCHES.find((s) => s.name === activeColor) ?? STUDIO_SWATCHES[0];
+        void saveHighlight(
+          sw.hex,
+          "",
+          { text: quote, rects, page: pg },
+          { underline: snap.tool === "underline" },
+        );
+      }
+      return;
+    }
     if (activeTool === "box" && liveBox && liveBox.page === pg) {
       const lx = Math.min(liveBox.x0, liveBox.x1);
       const rx = Math.max(liveBox.x0, liveBox.x1);
@@ -2042,12 +2467,6 @@ export function PDFReader({
       ]);
     }
     setLiveStroke(null);
-  }
-
-  function handleUndoInk() {
-    const items = inkAnnotations[String(page)] ?? [];
-    if (items.length === 0) return;
-    persistInkPage(page, items.slice(0, -1));
   }
 
   async function handleExportAnnotatedPdf() {
@@ -2189,13 +2608,10 @@ export function PDFReader({
     return Array.from({ length: numPages }, (_, i) => i + 1);
   }, [numPages, page, viewMode]);
 
-  const curPageInkCount = (inkAnnotations[String(page)] ?? []).length;
-
   return (
     <div
       ref={containerRef}
       onMouseUp={handleMouseUpAutoMarkup}
-      onTouchEnd={handleMouseUpAutoMarkup}
       className="relative flex w-full flex-col"
       style={
         isFullscreen
@@ -2625,15 +3041,28 @@ export function PDFReader({
                 ))}
               </div>
 
-              <button
-                type="button"
-                onClick={handleUndoInk}
-                disabled={curPageInkCount === 0}
-                className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-xs font-medium text-ink-700 hover:bg-parchment-100 disabled:opacity-40"
-              >
-                <Undo2 size={12} />
-                Undo
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void applyUndoRedo("undo")}
+                  disabled={undoStack.length === 0}
+                  title="Undo last highlight, edit, delete, join, or ink (Ctrl+Z)"
+                  className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-xs font-medium text-ink-700 hover:bg-parchment-100 disabled:opacity-40"
+                >
+                  <Undo2 size={12} />
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void applyUndoRedo("redo")}
+                  disabled={redoStack.length === 0}
+                  title="Redo last undone change (Ctrl+Y)"
+                  className="inline-flex items-center gap-1 rounded-lg border ml-hairline bg-surface px-2.5 py-1 text-xs font-medium text-ink-700 hover:bg-parchment-100 disabled:opacity-40"
+                >
+                  <Redo2 size={12} />
+                  Redo
+                </button>
+              </div>
 
               <button
                 type="button"
@@ -2857,34 +3286,62 @@ export function PDFReader({
                     ) : (
                       <div className="space-y-2">
                         {notes.slice(0, 60).map((n) => (
-                          <button
+                          <div
                             key={n.id}
-                            type="button"
-                            onClick={() => {
-                              if (n.anchor.page) {
-                                jumpTo(n.anchor.page, { recordHistory: true, explicitJump: true });
-                                if (typeof window !== "undefined" && window.innerWidth < 1024) {
-                                  setDockOpen(false);
-                                }
-                              }
-                            }}
-                            className="block w-full rounded-xl border ml-hairline bg-parchment-50 p-2.5 text-left transition-colors hover:border-oxblood-600/40 hover:bg-parchment-100"
+                            className="rounded-xl border ml-hairline bg-parchment-50 p-2.5 transition-colors hover:border-oxblood-600/40"
                           >
-                            <div className="flex items-center justify-between text-[0.65rem] font-semibold uppercase text-oxblood-700">
-                              <span>{n.box ? "Box" : n.underline ? "Underline" : n.type}</span>
-                              {n.anchor.page && <span>p.{n.anchor.page}</span>}
+                            <div className="flex items-center justify-between gap-2 text-[0.65rem] font-semibold uppercase text-oxblood-700">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (n.anchor.page) {
+                                    jumpTo(n.anchor.page, { recordHistory: true, explicitJump: true });
+                                    if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                                      setDockOpen(false);
+                                    }
+                                  }
+                                }}
+                                className="flex items-center gap-1.5 text-left hover:underline"
+                              >
+                                <span>{n.box ? "Box" : n.underline ? "Underline" : n.type}</span>
+                                {n.anchor.page && <span className="font-mono">· p.{n.anchor.page}</span>}
+                              </button>
+                              {!isGuest && (
+                                <button
+                                  type="button"
+                                  onClick={() => void removeHighlight(n.id)}
+                                  title="Delete this highlight or note"
+                                  aria-label="Delete note"
+                                  className="rounded-md p-1 text-ink-400 hover:bg-red-500/15 hover:text-red-600"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              )}
                             </div>
-                            {n.quote && (
-                              <p className="mt-1 line-clamp-4 border-l-2 border-gold-400 pl-2 font-serif text-xs italic text-ink-700">
-                                “{n.quote}”
-                              </p>
-                            )}
-                            {n.body && (
-                              <p className="mt-1 line-clamp-3 text-xs text-ink-800">
-                                {n.body}
-                              </p>
-                            )}
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (n.anchor.page) {
+                                  jumpTo(n.anchor.page, { recordHistory: true, explicitJump: true });
+                                  if (typeof window !== "undefined" && window.innerWidth < 1024) {
+                                    setDockOpen(false);
+                                  }
+                                }
+                              }}
+                              className="block w-full text-left"
+                            >
+                              {n.quote && (
+                                <p className="mt-1 line-clamp-4 border-l-2 border-gold-400 pl-2 font-serif text-xs italic text-ink-700">
+                                  “{n.quote}”
+                                </p>
+                              )}
+                              {n.body && (
+                                <p className="mt-1 line-clamp-3 text-xs text-ink-800">
+                                  {n.body}
+                                </p>
+                              )}
+                            </button>
+                          </div>
                         ))}
                       </div>
                     )}
@@ -3018,6 +3475,7 @@ export function PDFReader({
               numPages={numPages}
               currentPage={page}
               jumpSignal={liquidJumpSignal}
+              locateSignal={liquidLocateSignal}
               onVisiblePageChange={(pg) => {
                 setPage(pg);
                 persistProgressRef.current(pg);
@@ -3029,7 +3487,12 @@ export function PDFReader({
               onSaveHighlight={saveHighlight}
               onOpenNoteComposer={(snap) => setComposer(snap)}
               onUpdateHighlight={recolorOrRestyleHighlight}
+              onJoinHighlights={joinTwoHighlights}
               onRemoveHighlight={removeHighlight}
+              onUndo={() => void applyUndoRedo("undo")}
+              onRedo={() => void applyUndoRedo("redo")}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
               onPlayFromPage={onPlayFromPage}
               onSeekToSentence={onSeekToSentence}
               onAskBookPassage={onAskBookPassage}
@@ -3218,10 +3681,13 @@ export function PDFReader({
                           </div>
                         )}
 
-                        {/* Pen Ink, Box Highlight & Eraser SVG Layer */}
+                        {/* Exact Word-Drag Highlight, Pen Ink, Box Highlight & Eraser SVG Layer */}
                         {(pgInk.length > 0 ||
                           liveStroke?.page === pg ||
                           liveBox?.page === pg ||
+                          liveWordDrag?.page === pg ||
+                          activeTool === "highlight" ||
+                          activeTool === "underline" ||
                           activeTool === "box" ||
                           activeTool === "ink" ||
                           activeTool === "text" ||
@@ -3232,16 +3698,58 @@ export function PDFReader({
                             onPointerDown={(e) => handleOverlayPointerDown(pg, e)}
                             onPointerMove={(e) => handleOverlayPointerMove(pg, e)}
                             onPointerUp={() => handleOverlayPointerUp(pg)}
+                            onPointerCancel={() => {
+                              setLiveWordDrag(null);
+                              setLiveBox(null);
+                              setLiveStroke(null);
+                            }}
+                            style={{
+                              touchAction:
+                                activeTool === "highlight" ||
+                                activeTool === "underline" ||
+                                activeTool === "box" ||
+                                activeTool === "ink"
+                                  ? "none"
+                                  : undefined,
+                            }}
                             className={
                               "absolute inset-0 z-[6] h-full w-full " +
-                              (activeTool === "box" ||
-                              activeTool === "ink" ||
-                              activeTool === "text" ||
-                              activeTool === "eraser"
-                                ? "pointer-events-auto cursor-crosshair"
-                                : "pointer-events-none")
+                              (activeTool === "highlight" || activeTool === "underline"
+                                ? "pointer-events-auto cursor-text"
+                                : activeTool === "box" ||
+                                    activeTool === "ink" ||
+                                    activeTool === "text" ||
+                                    activeTool === "eraser"
+                                  ? "pointer-events-auto cursor-crosshair"
+                                  : "pointer-events-none")
                             }
                           >
+                            {liveWordDrag &&
+                              liveWordDrag.page === pg &&
+                              liveWordDrag.rects.map((r, ri) =>
+                                liveWordDrag.tool === "underline" ? (
+                                  <rect
+                                    key={`lwd-${ri}`}
+                                    x={r.x * 1000}
+                                    y={(r.y + r.h) * 1000 - 3}
+                                    width={r.w * 1000}
+                                    height={4}
+                                    fill={swatchHexFor(activeColor)}
+                                    opacity={0.95}
+                                  />
+                                ) : (
+                                  <rect
+                                    key={`lwd-${ri}`}
+                                    x={r.x * 1000}
+                                    y={r.y * 1000}
+                                    width={r.w * 1000}
+                                    height={r.h * 1000}
+                                    rx={3}
+                                    fill={swatchHexFor(activeColor)}
+                                    opacity={0.42}
+                                  />
+                                ),
+                              )}
                             {liveBox && liveBox.page === pg && (
                               <rect
                                 x={Math.min(liveBox.x0, liveBox.x1) * 1000}

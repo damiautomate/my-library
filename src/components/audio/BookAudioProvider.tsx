@@ -13,11 +13,13 @@ import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import {
   AlertCircle,
+  Check,
   ChevronDown,
   ChevronUp,
   CloudDownload,
   Crosshair,
   Headphones,
+  Highlighter,
   Loader2,
   Moon,
   Pause,
@@ -32,10 +34,21 @@ import { useAuth } from "@/contexts/AuthContext";
 import { getBook } from "@/lib/books";
 import { getProgress } from "@/lib/progress";
 import { chapterForPage } from "@/lib/chapters";
-import { chapterForPageIndex, emptyAnchor, type NoteSeed } from "@/lib/notes";
+import {
+  chapterForPageIndex,
+  createNote,
+  emptyAnchor,
+  type NoteSeed,
+} from "@/lib/notes";
 import type { NormRect, PdfJsDocLike } from "@/lib/studio-pdf-model";
+import {
+  AMBIENCE_PLAYSTATE_EVENT,
+  getStudioAmbienceEngine,
+  loadAmbienceSettings,
+  saveAmbienceSettings,
+} from "@/lib/studio-ambience";
 import { STUDIO_SPEEDS, STUDIO_VOICES } from "@/lib/studio-voices";
-import type { Book } from "@/lib/types";
+import type { Book, NoteRect } from "@/lib/types";
 import type {
   NarratingParagraph,
   VoiceReaderHandle,
@@ -119,7 +132,7 @@ interface BookAudioValue {
   setExternalPage: (page: number | null) => void;
   registerPdfDoc: (doc: PdfJsDocLike | null) => void;
   registerLocateHandler: (
-    fn: ((page: number, relY?: number) => void) | null,
+    fn: ((page: number, relY?: number, sentenceIndex?: number | null) => void) | null,
   ) => void;
   userDetachedFollow: boolean;
   setUserDetachedFollow: (v: boolean) => void;
@@ -210,6 +223,8 @@ export function BookAudioProvider({
   const [customSleepMin, setCustomSleepMin] = useState("");
   const [studioReady, setStudioReady] = useState(false);
   const [legacyReady, setLegacyReady] = useState(false);
+  const [spokenHlSaved, setSpokenHlSaved] = useState(false);
+  const [savingSpokenHl, setSavingSpokenHl] = useState(false);
 
   const legacyRef = useRef<VoiceReaderHandle | null>(null);
   const studioRef = useRef<StudioNeuralHandle | null>(null);
@@ -224,7 +239,7 @@ export function BookAudioProvider({
     [],
   );
   const locateHandlerRef = useRef<
-    ((page: number, relY?: number) => void) | null
+    ((page: number, relY?: number, sentenceIndex?: number | null) => void) | null
   >(null);
 
   useEffect(() => {
@@ -461,11 +476,53 @@ export function BookAudioProvider({
   }, []);
 
   const registerLocateHandler = useCallback(
-    (fn: ((page: number, relY?: number) => void) | null) => {
+    (fn: ((page: number, relY?: number, sentenceIndex?: number | null) => void) | null) => {
       locateHandlerRef.current = fn;
     },
     [],
   );
+
+  // 1-Tap "Highlight Currently Spoken Line" directly from Voice Dock (works in Liquid Mode & PDF Mode without pausing!)
+  const handleHighlightSpoken = useCallback(async () => {
+    const ss = studioStateRef.current;
+    if (!firebaseUser || !book || !ss || savingSpokenHl) return;
+    const text = (ss.sentenceText || "").trim();
+    if (!text || text.length < 4 || text.startsWith("Press Play") || text.startsWith("Opening document")) {
+      return;
+    }
+    setSavingSpokenHl(true);
+    try {
+      const rects: NoteRect[] = (ss.lineRects || [])
+        .map((r) => ({
+          x: Number(Math.max(0, Math.min(1, r[0])).toFixed(4)),
+          y: Number(Math.max(0, Math.min(1, r[1])).toFixed(4)),
+          w: Number(Math.max(0, Math.min(1 - r[0], r[2] - r[0])).toFixed(4)),
+          h: Number(Math.max(0, Math.min(1 - r[1], r[3] - r[1])).toFixed(4)),
+        }))
+        .filter((r) => r.w > 0.002 && r.h > 0.002);
+      const ch = chapterForPageIndex(book.epub_chapter_map, ss.page);
+      await createNote(firebaseUser.uid, book.id, {
+        type: "highlight",
+        quote: text,
+        color: "#E8C766",
+        body: "",
+        anchor: {
+          ...emptyAnchor("pdf"),
+          chapter_index: ch.index,
+          chapter_title: ch.title,
+          page: ss.page,
+          paragraph_index: ss.sentenceIndex,
+          rects: rects.length > 0 ? rects : null,
+        },
+      });
+      setSpokenHlSaved(true);
+      window.setTimeout(() => setSpokenHlSaved(false), 1800);
+    } catch (err) {
+      console.error("[voice] quick highlight failed", err);
+    } finally {
+      setSavingSpokenHl(false);
+    }
+  }, [firebaseUser, book, savingSpokenHl]);
 
   // Read live studioState from ref so currentSeed identity stays 100% stable!
   const currentSeed = useCallback((): NoteSeed => {
@@ -626,6 +683,50 @@ export function BookAudioProvider({
       userDetachedFollow ||
       (externalPage != null && externalPage !== studioState.page));
 
+  const [ambienceActive, setAmbienceActive] = useState(false);
+
+  useEffect(() => {
+    const syncAmb = () => setAmbienceActive(getStudioAmbienceEngine().getPlaying());
+    syncAmb();
+    window.addEventListener(AMBIENCE_PLAYSTATE_EVENT, syncAmb);
+    return () => window.removeEventListener(AMBIENCE_PLAYSTATE_EVENT, syncAmb);
+  }, []);
+
+  // Keep OS Lock-Screen & Notification-Shade Media Player visible whenever EITHER voice OR background soundscape is playing!
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator) || !book) {
+      return;
+    }
+    if (!playing && ambienceActive) {
+      try {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: book.title,
+          artist: "Background Soundscape · My Library Studio",
+          album: activeChapterTitle || `Page ${page ?? 1}`,
+          artwork: book.cover_url
+            ? [{ src: book.cover_url, sizes: "512x512", type: "image/jpeg" }]
+            : [],
+        });
+        navigator.mediaSession.playbackState = "playing";
+        navigator.mediaSession.setActionHandler("play", () => {
+          toggle();
+        });
+        navigator.mediaSession.setActionHandler("pause", () => {
+          const cur = loadAmbienceSettings();
+          saveAmbienceSettings({ ...cur, preset: "off" });
+          getStudioAmbienceEngine().stop(300);
+          try {
+            navigator.mediaSession.playbackState = "paused";
+          } catch {}
+        });
+      } catch {}
+    } else if (!playing && !ambienceActive) {
+      try {
+        navigator.mediaSession.playbackState = "paused";
+      } catch {}
+    }
+  }, [playing, ambienceActive, book, activeChapterTitle, page, toggle]);
+
   return (
     <Ctx.Provider value={value}>
       <KaraokeCtx.Provider value={karaokeValue}>
@@ -746,7 +847,11 @@ export function BookAudioProvider({
                     studioState.wordRect?.[1] ??
                     studioState.lineRects[0]?.[1] ??
                     studioState.bbox?.[1];
-                  locateHandlerRef.current?.(studioState.page, relY);
+                  locateHandlerRef.current?.(
+                    studioState.page,
+                    relY,
+                    studioState.sentenceIndex,
+                  );
                 }}
                 className="inline-flex items-center gap-1 rounded-full bg-oxblood-50 px-2 py-1 text-[11px] font-semibold text-oxblood-700 hover:bg-oxblood-100"
               >
@@ -871,6 +976,34 @@ export function BookAudioProvider({
                             : studioState.sentenceText}
                         </p>
 
+                        {/* 1-Tap Highlight Currently Spoken Passage */}
+                        {(playing || paused) && studioState.words.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void handleHighlightSpoken()}
+                            disabled={savingSpokenHl}
+                            title="Highlight the sentence currently being read aloud"
+                            className={
+                              "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 text-[0.68rem] font-semibold transition-colors " +
+                              (spokenHlSaved
+                                ? "bg-emerald-600 text-white"
+                                : "border border-amber-500/40 bg-amber-500/15 text-amber-800 hover:bg-amber-500/25 dark:text-amber-300")
+                            }
+                          >
+                            {spokenHlSaved ? (
+                              <>
+                                <Check size={11} />
+                                Highlighted
+                              </>
+                            ) : (
+                              <>
+                                <Highlighter size={11} />
+                                <span className="hidden xs:inline">Highlight</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+
                         {showLocateSpeech && (
                           <button
                             type="button"
@@ -885,6 +1018,7 @@ export function BookAudioProvider({
                                 locateHandlerRef.current?.(
                                   studioState.page,
                                   relY,
+                                  studioState.sentenceIndex,
                                 );
                               }
                             }}
@@ -989,7 +1123,11 @@ export function BookAudioProvider({
                               studioState.wordRect?.[1] ??
                               studioState.lineRects[0]?.[1] ??
                               studioState.bbox?.[1];
-                            locateHandlerRef.current?.(studioState.page, relY);
+                            locateHandlerRef.current?.(
+                              studioState.page,
+                              relY,
+                              studioState.sentenceIndex,
+                            );
                           }
                         }}
                         className="inline-flex h-7 items-center gap-1 rounded-lg bg-oxblood-600 px-2 text-[11px] font-semibold text-white hover:bg-oxblood-700"
@@ -1071,7 +1209,11 @@ export function BookAudioProvider({
                             studioState.wordRect?.[1] ??
                             studioState.lineRects[0]?.[1] ??
                             studioState.bbox?.[1];
-                          locateHandlerRef.current?.(studioState.page, relY);
+                          locateHandlerRef.current?.(
+                            studioState.page,
+                            relY,
+                            studioState.sentenceIndex,
+                          );
                         }}
                         title={`Jump straight to spoken word on page ${studioState.page}`}
                         className="inline-flex h-7 items-center gap-1 rounded-lg border ml-hairline bg-parchment-50 px-2 text-xs font-semibold text-ink-700 hover:border-oxblood-600/40 hover:bg-oxblood-50 hover:text-oxblood-700"
@@ -1097,7 +1239,11 @@ export function BookAudioProvider({
                               studioState.wordRect?.[1] ??
                               studioState.lineRects[0]?.[1] ??
                               studioState.bbox?.[1];
-                            locateHandlerRef.current?.(studioState.page, relY);
+                            locateHandlerRef.current?.(
+                              studioState.page,
+                              relY,
+                              studioState.sentenceIndex,
+                            );
                           }
                         }
                       }}
@@ -1398,25 +1544,32 @@ export function BookAudioProvider({
           />
         )}
 
-        {/* Compact Floating Mini-Player on /book/[id] & /book/[id]/notes ONLY while actively playing */}
-        {canMount && !isReadRoute && playing && (
+        {/* Compact Floating Mini-Player on /book/[id] & /book/[id]/notes whenever Voice OR Background Soundscape is playing */}
+        {canMount && !isReadRoute && (playing || ambienceActive) && (
           <div className="fixed bottom-20 right-4 z-40 flex items-center gap-2 rounded-full border ml-hairline bg-surface/95 px-3 py-2 shadow-paper-lg backdrop-blur lg:bottom-5">
             <button
               type="button"
               onClick={toggle}
-              aria-label="Pause narration"
+              aria-label={playing ? "Pause narration" : "Resume narration"}
               className="flex h-8 w-8 items-center justify-center rounded-full bg-oxblood-600 text-white hover:bg-oxblood-700"
             >
-              <Pause size={14} fill="currentColor" />
+              {playing ? (
+                <Pause size={14} fill="currentColor" />
+              ) : (
+                <Play size={14} fill="currentColor" className="ml-0.5" />
+              )}
             </button>
-            <div className="max-w-[180px] pr-1">
+            <div className="max-w-[165px] pr-1">
               <p className="truncate text-xs font-semibold text-ink-900">
                 {book?.title}
               </p>
               <p className="truncate text-[0.68rem] text-ink-500">
-                Page {page ?? 1} · {studioState?.voiceId ?? "Voice"}
+                {playing
+                  ? `Page ${page ?? 1} · ${studioState?.voiceId ?? "Voice"}`
+                  : "Background sound playing"}
               </p>
             </div>
+            <AmbienceControl book={book} voicePlaying={playing || podcastPlaying} compact />
           </div>
         )}
       </KaraokeCtx.Provider>

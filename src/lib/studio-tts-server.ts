@@ -73,8 +73,8 @@ export async function synthesizeWithFallback(opts: {
         text: opts.text,
         voiceId: voiceInfo.id,
         speed,
-        maxAttempts: opts.fastFailover ? 1 : 5,
-        timeoutMs: opts.fastFailover ? 6_500 : undefined,
+        maxAttempts: opts.fastFailover ? 1 : 4,
+        timeoutMs: opts.fastFailover ? 6_500 : 9_500,
       });
       return { ...res, engine: "edge" };
     } catch (err) {

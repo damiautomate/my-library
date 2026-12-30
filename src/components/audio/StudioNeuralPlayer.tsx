@@ -31,6 +31,7 @@ import {
   type PdfJsDocLike,
   type StudioSentence,
 } from "@/lib/studio-pdf-model";
+import { getStudioAmbienceEngine } from "@/lib/studio-ambience";
 import {
   normalizeStudioVoice,
 } from "@/lib/studio-voices";
@@ -222,23 +223,22 @@ export function StudioNeuralPlayer({
   const [precacheMsg, setPrecacheMsg] = useState<string | null>(null);
   const [samplingVoice, setSamplingVoice] = useState(false);
 
-  // Dual <audio> ping-pong slots for 0.00ms gapless sentence handoff!
+  // Single persistent <audio> element (required by iOS Safari & Android Chrome for uninterrupted background/lock-screen playback!)
+  // Paired with a pre-built Blob URL in `standbyReadyRef` for 0ms gapless chunk transitions!
   const modelRef = useRef<StudioPdfModel | null>(null);
   const modelLoadPromiseRef = useRef<Promise<StudioPdfModel | null> | null>(null);
   const audioARef = useRef<HTMLAudioElement | null>(null);
-  const audioBRef = useRef<HTMLAudioElement | null>(null);
-  const activeSlotRef = useRef<0 | 1>(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioUnlockedRef = useRef(false);
-  const blobUrlsRef = useRef<[string | null, string | null]>([null, null]);
+  const currentBlobUrlRef = useRef<string | null>(null);
   const standbyReadyRef = useRef<{
     key: string;
     clip: StudioTtsClipResult;
     objUrl: string;
-    slotIdx: 0 | 1;
   } | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const bufferGenRef = useRef(0);
+  const activeRollingCursorKeyRef = useRef<string | null>(null);
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const lastAudioTimeRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const activeStartsRef = useRef<number[]>([]);
@@ -294,9 +294,9 @@ export function StudioNeuralPlayer({
     return () => window.removeEventListener(DUO_SYNC_EVENT, onDuo);
   }, []);
 
-  // Keep audioRef synced with active ping-pong slot
+  // Keep audioRef synced with our single persistent background-safe <audio> element
   useEffect(() => {
-    audioRef.current = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
+    audioRef.current = audioARef.current;
   });
 
   const persistLocalCursor = useCallback(
@@ -378,35 +378,33 @@ export function StudioNeuralPlayer({
     return p;
   }, [book.id, book.pdf_url]);
 
-  // Synchronously unlock BOTH ping-pong <audio> elements inside the user click gesture
+  // Synchronously unlock the persistent <audio> element inside the user click gesture
   const unlockAudio = useCallback(() => {
     if (audioUnlockedRef.current) return;
-    const els = [audioARef.current, audioBRef.current].filter(Boolean) as HTMLAudioElement[];
-    if (!els.length) return;
+    const el = audioARef.current;
+    if (!el) return;
     audioUnlockedRef.current = true;
-    for (const el of els) {
-      try {
-        el.muted = true;
-        el.src = SILENT_WAV_DATA_URI;
-        const playPromise = el.play();
-        if (playPromise && typeof playPromise.then === "function") {
-          playPromise
-            .then(() => {
-              if (el.src === SILENT_WAV_DATA_URI) {
-                el.muted = false;
-              }
-            })
-            .catch(() => {
+    try {
+      el.muted = true;
+      el.src = SILENT_WAV_DATA_URI;
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        playPromise
+          .then(() => {
+            if (el.src === SILENT_WAV_DATA_URI) {
               el.muted = false;
-              audioUnlockedRef.current = false;
-            });
-        } else {
-          el.muted = false;
-        }
-      } catch {
+            }
+          })
+          .catch(() => {
+            el.muted = false;
+            audioUnlockedRef.current = false;
+          });
+      } else {
         el.muted = false;
-        audioUnlockedRef.current = false;
       }
+    } catch {
+      el.muted = false;
+      audioUnlockedRef.current = false;
     }
   }, []);
 
@@ -587,30 +585,25 @@ export function StudioNeuralPlayer({
 
       // Abort active foreground fetch & stop rolling prefetch queue
       bufferGenRef.current += 1;
+      activeRollingCursorKeyRef.current = null;
       try {
         fetchAbortRef.current?.abort();
         fetchAbortRef.current = null;
       } catch {}
 
-      const activeEl = activeSlotRef.current === 0 ? audioARef.current : audioBRef.current;
-      const standbyEl = activeSlotRef.current === 0 ? audioBRef.current : audioARef.current;
+      const activeEl = audioARef.current;
       audioRef.current = activeEl;
       let savedSec = pausedTimeSecRef.current;
       if (activeEl) {
         activeEl.onended = null;
         activeEl.onerror = null;
         activeEl.onstalled = null;
+        activeEl.ontimeupdate = null;
         if (preserveExactPosition && Number.isFinite(activeEl.currentTime) && activeEl.currentTime > 0) {
           savedSec = activeEl.currentTime;
           pausedTimeSecRef.current = savedSec;
         }
         activeEl.pause();
-      }
-      if (standbyEl) {
-        standbyEl.onended = null;
-        standbyEl.onerror = null;
-        standbyEl.onstalled = null;
-        standbyEl.pause();
       }
       if (!preserveExactPosition && standbyReadyRef.current) {
         try {
@@ -832,16 +825,13 @@ export function StudioNeuralPlayer({
     [getChapterEndPage, resolveAdjacentCursor],
   );
 
-  // Preload the immediate next packed chunk into the standby <audio> element for 0.00ms gapless handoff
+  // Pre-build Blob URL in memory for the immediate next packed chunk (0ms synchronous handoff on the SAME persistent <audio> element!)
   const primeStandbyAudio = useCallback(
     (chunk: PackedWebChunk, nextSpeed: number) => {
       const clip = peekMemoryTtsClip(chunk.voice, nextSpeed, chunk.text);
       if (!clip) return;
       const targetKey = `${chunk.startPage}:${chunk.startSent}:${chunk.voice}:${nextSpeed}:${chunk.text.length}`;
       if (standbyReadyRef.current?.key === targetKey) return;
-      const standbySlot: 0 | 1 = activeSlotRef.current === 0 ? 1 : 0;
-      const standbyEl = standbySlot === 0 ? audioARef.current : audioBRef.current;
-      if (!standbyEl) return;
 
       if (standbyReadyRef.current) {
         try {
@@ -849,35 +839,19 @@ export function StudioNeuralPlayer({
         } catch {}
         standbyReadyRef.current = null;
       }
-      if (blobUrlsRef.current[standbySlot]) {
-        try {
-          URL.revokeObjectURL(blobUrlsRef.current[standbySlot]!);
-        } catch {}
-        blobUrlsRef.current[standbySlot] = null;
-      }
 
       const objUrl = URL.createObjectURL(clip.audioBlob);
-      standbyEl.onended = null;
-      standbyEl.onerror = null;
-      standbyEl.onstalled = null;
-      standbyEl.muted = false;
-      standbyEl.src = objUrl;
-      standbyEl.preload = "auto";
-      standbyEl.playbackRate = clip.engine === "polly" ? nextSpeed : 1.0;
-      try {
-        standbyEl.load();
-      } catch {}
       standbyReadyRef.current = {
         key: targetKey,
         clip,
         objUrl,
-        slotIdx: standbySlot,
       };
     },
     [],
   );
 
-  // 2-Worker Parallel Multi-Sentence Lookahead Engine (8 packed chunks = 3.5 to 5+ MINUTES buffered!)
+  // 2-Worker Parallel Multi-Sentence Lookahead Engine (10 deep packed chunks = 5 to 7 MINUTES buffered!)
+  // CRITICAL: `firstTier` MUST match `advanceAfterFinish`'s exact next tier so every single chunk is a 100% cache hit!
   const kickRollingBuffer = useCallback(
     (
       m: StudioPdfModel,
@@ -886,13 +860,18 @@ export function StudioNeuralPlayer({
       activeSpeed: number,
       activeDuo: DuoConfig,
       myBufGen: number,
+      firstTier: "warm" | "deep",
     ) => {
       if (!nextCursor) {
         setBufferedAheadSec(0);
         setBufferedSentences(0);
         return;
       }
-      const LOOKAHEAD_CHUNKS = 8;
+      const rollingKey = `${myBufGen}:${nextCursor.page}:${nextCursor.sent}:${firstTier}:${soloVoice}:${activeSpeed}:${activeDuo.enabled ? `${activeDuo.hostA}-${activeDuo.hostB}-${activeDuo.cadence}` : "solo"}`;
+      if (activeRollingCursorKeyRef.current === rollingKey) return;
+      activeRollingCursorKeyRef.current = rollingKey;
+
+      const LOOKAHEAD_CHUNKS = 10;
       const PREFETCH_CONCURRENCY = 2;
 
       void (async () => {
@@ -903,7 +882,8 @@ export function StudioNeuralPlayer({
         for (let k = 0; k < LOOKAHEAD_CHUNKS && cur; k++) {
           if (myBufGen !== bufferGenRef.current) return;
           if (!continuousChapterRef.current && cur.page >= chEnd) break;
-          const tier = k === 0 ? "warm" : "deep";
+          // Exact tier alignment with advanceAfterFinish: k===0 uses `firstTier`, all subsequent chunks use "deep"!
+          const tier: "warm" | "deep" = k === 0 ? firstTier : "deep";
           const packed = await packWebChunk(
             m,
             cur.page,
@@ -960,7 +940,7 @@ export function StudioNeuralPlayer({
         const runWorker = async (workerIdx: number) => {
           // Gentle stagger avoids simultaneous Edge TTS TLS bursts from Vercel serverless
           if (workerIdx > 0) {
-            await new Promise((r) => setTimeout(r, 180 * workerIdx));
+            await new Promise((r) => setTimeout(r, 280 * workerIdx));
           }
           while (cursor < queue.length) {
             if (myBufGen !== bufferGenRef.current) return;
@@ -970,7 +950,7 @@ export function StudioNeuralPlayer({
               updateTelemetryAndStandby();
               continue;
             }
-            for (let attempt = 0; attempt < 2; attempt++) {
+            for (let attempt = 0; attempt < 3; attempt++) {
               if (myBufGen !== bufferGenRef.current) return;
               try {
                 await fetchOrCacheStudioTts({
@@ -982,6 +962,8 @@ export function StudioNeuralPlayer({
                   timeoutMs: 18_000,
                 });
                 updateTelemetryAndStandby();
+                // Calm 160ms breathing gap keeps Edge TTS fast and rate-limit free
+                await new Promise((r) => setTimeout(r, 160));
                 break;
               } catch (err) {
                 const status = (err as { status?: number })?.status;
@@ -990,8 +972,8 @@ export function StudioNeuralPlayer({
                     idTok = await idTokenGetter(true);
                   } catch {}
                 }
-                if (attempt === 0) {
-                  await new Promise((r) => setTimeout(r, 600));
+                if (attempt < 2) {
+                  await new Promise((r) => setTimeout(r, 550 * (attempt + 1)));
                 }
               }
             }
@@ -1098,6 +1080,7 @@ export function StudioNeuralPlayer({
       // NEVER kill our rolling advance buffer on normal sequential chunk-to-chunk advance!
       if (!isSeq) {
         bufferGenRef.current += 1;
+        activeRollingCursorKeyRef.current = null;
         if (standbyReadyRef.current) {
           try {
             URL.revokeObjectURL(standbyReadyRef.current.objUrl);
@@ -1247,8 +1230,8 @@ export function StudioNeuralPlayer({
       };
       advanceAfterFinishRef.current = advanceAfterFinish;
 
-      // Kick background lookahead IMMEDIATELY in parallel while chunk #0 fetches!
-      kickRollingBuffer(m, chunk.nextCursor, soloVoice, activeSpeed, activeDuo, myBufGen);
+      // Kick background lookahead IMMEDIATELY with EXACT matching `nextTier` so every upcoming chunk is a 100% cache hit!
+      kickRollingBuffer(m, chunk.nextCursor, soloVoice, activeSpeed, activeDuo, myBufGen, nextTier);
 
       const fetchClipResilient = async () => {
         if (standbyHit) return standbyHit.clip;
@@ -1348,56 +1331,39 @@ export function StudioNeuralPlayer({
         }
         chunkWordMapRef.current = aligned;
 
-        let audio: HTMLAudioElement | null = null;
-
-        if (standbyHit) {
-          // 0.00ms GAPLESS PING-PONG HANDOFF — next 35s chunk is already decoded in standby slot!
-          const prevSlot = activeSlotRef.current;
-          const prevEl = prevSlot === 0 ? audioARef.current : audioBRef.current;
-          if (prevEl) {
-            prevEl.onended = null;
-            prevEl.onerror = null;
-            prevEl.onstalled = null;
-            prevEl.pause();
-          }
-          if (blobUrlsRef.current[prevSlot]) {
-            try {
-              URL.revokeObjectURL(blobUrlsRef.current[prevSlot]!);
-            } catch {}
-            blobUrlsRef.current[prevSlot] = null;
-          }
-          activeSlotRef.current = standbyHit.slotIdx;
-          blobUrlsRef.current[standbyHit.slotIdx] = standbyHit.objUrl;
-          standbyReadyRef.current = null;
-          audio = standbyHit.slotIdx === 0 ? audioARef.current : audioBRef.current;
-          audioRef.current = audio;
-        } else {
-          const curSlot = activeSlotRef.current;
-          audio = curSlot === 0 ? audioARef.current : audioBRef.current;
-          audioRef.current = audio;
-          if (!audio) {
-            setErrorMessage("Audio element unavailable.");
-            stopPlayback(false);
-            return;
-          }
-          if (blobUrlsRef.current[curSlot]) {
-            try {
-              URL.revokeObjectURL(blobUrlsRef.current[curSlot]!);
-            } catch {}
-          }
-          const objUrl = URL.createObjectURL(clip.audioBlob);
-          blobUrlsRef.current[curSlot] = objUrl;
-          audio.muted = false;
-          audio.src = objUrl;
-          audio.load();
-          audio.playbackRate = clip.engine === "polly" ? activeSpeed : 1.0;
-        }
-
+        // ALWAYS reuse the single persistent `<audio>` element so Android Chrome & iOS Safari
+        // keep background / lock-screen playback running uninterrupted for hours!
+        const audio = audioARef.current;
+        audioRef.current = audio;
         if (!audio) {
           setErrorMessage("Audio element unavailable.");
           stopPlayback(false);
           return;
         }
+
+        const prevUrl = currentBlobUrlRef.current;
+        let objUrl: string;
+        if (standbyHit) {
+          objUrl = standbyHit.objUrl;
+          standbyReadyRef.current = null;
+        } else {
+          objUrl = URL.createObjectURL(clip.audioBlob);
+        }
+        currentBlobUrlRef.current = objUrl;
+
+        audio.onended = null;
+        audio.onerror = null;
+        audio.onstalled = null;
+        audio.muted = false;
+        audio.src = objUrl;
+        audio.playbackRate = clip.engine === "polly" ? activeSpeed : 1.0;
+
+        if (prevUrl && prevUrl !== objUrl) {
+          try {
+            URL.revokeObjectURL(prevUrl);
+          } catch {}
+        }
+
         loadedClipKeyRef.current = targetKey;
 
         // Seek to exact resumed word or timestamp before starting playback!
@@ -1412,15 +1378,15 @@ export function StudioNeuralPlayer({
         }
         if (seekTo > 0.05) {
           await new Promise<void>((resolve) => {
-            if (audio!.readyState >= 1) {
+            if (audio.readyState >= 1) {
               resolve();
               return;
             }
             const onMeta = () => {
-              audio!.removeEventListener("loadedmetadata", onMeta);
+              audio.removeEventListener("loadedmetadata", onMeta);
               resolve();
             };
-            audio!.addEventListener("loadedmetadata", onMeta, { once: true });
+            audio.addEventListener("loadedmetadata", onMeta, { once: true });
             setTimeout(resolve, 450);
           });
           if (myGen !== jobGenRef.current) return;
@@ -1430,6 +1396,53 @@ export function StudioNeuralPlayer({
               : seekTo;
           audio.currentTime = Math.max(0, Math.min(seekTo, maxSeek));
         }
+
+        // Native `timeupdate` keeps cursor, progress & watchdog alive even when screen is locked / app backgrounded (rAF paused!)
+        audio.ontimeupdate = () => {
+          if (myGen !== jobGenRef.current || !playingRef.current) return;
+          const tNow = audio.currentTime || 0;
+          if (Math.abs(tNow - lastAudioTimeRef.current.t) > 0.01) {
+            lastAudioTimeRef.current = { t: tNow, at: Date.now() };
+          }
+          // Sync page & sentence cursor cleanly in background when rAF is suspended
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            const st = activeStartsRef.current;
+            const mp = chunkWordMapRef.current;
+            if (st.length > 0 && mp.length > 0) {
+              let ci = 0;
+              for (let i = 0; i < st.length; i++) {
+                if (tNow + 0.095 >= st[i]) ci = i;
+                else break;
+              }
+              const tgt = mp[Math.min(mp.length - 1, ci)];
+              if (tgt) {
+                if (tgt.page !== curPageRef.current) {
+                  curPageRef.current = tgt.page;
+                  setCurPage(tgt.page);
+                  const ps = chunkPagesRef.current.get(tgt.page);
+                  if (ps) setPageSentences(ps);
+                  persistLocalCursor(tgt.page, tgt.sent, tgt.wordIdx, tNow);
+                  const pctBg = Math.min(
+                    95,
+                    Math.round(((tgt.page - 1) / Math.max(1, m.numPages - 1)) * 100),
+                  );
+                  saver.save({
+                    current_page: tgt.page,
+                    current_sentence: tgt.sent,
+                    current_word: tgt.wordIdx,
+                    current_voice_seconds: Number(tNow.toFixed(2)),
+                    current_percent: pctBg,
+                  });
+                }
+                if (tgt.sent !== curSentIdxRef.current) {
+                  curSentIdxRef.current = tgt.sent;
+                  setCurSentIdx(tgt.sent);
+                }
+                curWordIdxRef.current = tgt.wordIdx;
+              }
+            }
+          }
+        };
 
         audio.onended = () => {
           pausedTimeSecRef.current = 0;
@@ -1444,16 +1457,13 @@ export function StudioNeuralPlayer({
           }
         };
         audio.onstalled = () => {
-          if (myGen === jobGenRef.current && playingRef.current && audio!.paused) {
-            void audio!.play().catch(() => {});
+          if (myGen === jobGenRef.current && playingRef.current && audio.paused) {
+            void audio.play().catch(() => {});
           }
         };
 
         lastAudioTimeRef.current = { t: audio.currentTime || 0, at: Date.now() };
         await audio.play();
-
-        // Re-check buffer telemetry & prime standby slot now that active audio duration is live
-        kickRollingBuffer(m, chunk.nextCursor, soloVoice, activeSpeed, activeDuo, myBufGen);
       } catch (err) {
         if (myGen !== jobGenRef.current) return;
         setLoadingClip(false);
@@ -1590,7 +1600,8 @@ export function StudioNeuralPlayer({
     return () => window.cancelAnimationFrame(raf);
   }, [playing, persistLocalCursor, saver]);
 
-  // Mobile Playback Stall Watchdog: detects frozen audio/missed onended & recovers automatically!
+  // Foreground-only Playback Stall Watchdog:
+  // NEVER kills or restarts healthy background audio when screen is locked / app is hidden!
   useEffect(() => {
     if (!playing || loadingClip || engineUsed === "device") return;
     lastAudioTimeRef.current = {
@@ -1606,7 +1617,7 @@ export function StudioNeuralPlayer({
         lastAudioTimeRef.current = { t, at: now };
         return;
       }
-      // If clip finished but mobile Chrome failed to fire onended, advance smoothly!
+      // If clip finished but mobile Chrome failed to fire onended, advance cleanly!
       if (
         audio.ended ||
         (Number.isFinite(audio.duration) &&
@@ -1619,8 +1630,12 @@ export function StudioNeuralPlayer({
         void advanceAfterFinishRef.current?.();
         return;
       }
-      // If frozen for >= 9 seconds without moving, nudge audio.play() or re-synthesize at exact spot
-      if (now - lastAudioTimeRef.current.at >= 9000) {
+      // NEVER kill background playback while tab is hidden (OS handles audio pacing in background!)
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      // If frozen for >= 12 seconds in the foreground without moving, nudge audio.play() or recover
+      if (now - lastAudioTimeRef.current.at >= 12_000) {
         lastAudioTimeRef.current = { t, at: now };
         if (audio.paused && audio.src && audio.src !== SILENT_WAV_DATA_URI) {
           void audio.play().catch(() => {
@@ -1688,12 +1703,17 @@ export function StudioNeuralPlayer({
           ? [{ src: book.cover_url, sizes: "512x512", type: "image/jpeg" }]
           : [],
       });
-      navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+      const ambOn = getStudioAmbienceEngine().getPlaying();
+      navigator.mediaSession.playbackState = playing || ambOn ? "playing" : "paused";
       navigator.mediaSession.setActionHandler("play", () => {
         void playCursor(curPageRef.current, curSentIdxRef.current);
       });
       navigator.mediaSession.setActionHandler("pause", () => {
-        stopPlayback();
+        if (playingRef.current) {
+          stopPlayback();
+        } else if (getStudioAmbienceEngine().getPlaying()) {
+          getStudioAmbienceEngine().stop(300);
+        }
       });
       navigator.mediaSession.setActionHandler("previoustrack", () => {
         void (async () => {
@@ -1779,6 +1799,7 @@ export function StudioNeuralPlayer({
             const m = modelRef.current;
             if (m) {
               const myBufGen = ++bufferGenRef.current;
+              activeRollingCursorKeyRef.current = null;
               kickRollingBuffer(
                 m,
                 activeChunk.nextCursor,
@@ -1786,6 +1807,7 @@ export function StudioNeuralPlayer({
                 speedRef.current,
                 duoConfigRef.current,
                 myBufGen,
+                "deep",
               );
             }
             return;
@@ -2403,8 +2425,9 @@ export function StudioNeuralPlayer({
       bufferGenRef.current += 1;
       playingRef.current = false;
       flushNow();
-      for (const u of blobUrlsRef.current) {
-        if (u) URL.revokeObjectURL(u);
+      if (currentBlobUrlRef.current) {
+        URL.revokeObjectURL(currentBlobUrlRef.current);
+        currentBlobUrlRef.current = null;
       }
       if (standbyReadyRef.current) {
         URL.revokeObjectURL(standbyReadyRef.current.objUrl);
@@ -2412,11 +2435,6 @@ export function StudioNeuralPlayer({
     };
   }, [saver, persistLocalCursor]);
 
-  // Dual headless <audio> elements for 0.00ms gapless ping-pong handoff!
-  return (
-    <>
-      <audio ref={audioARef} preload="auto" playsInline className="hidden" />
-      <audio ref={audioBRef} preload="auto" playsInline className="hidden" />
-    </>
-  );
+  // Single persistent headless <audio> element (keeps Android/iOS background audio session alive across chunks!)
+  return <audio ref={audioARef} preload="auto" playsInline className="hidden" />;
 }

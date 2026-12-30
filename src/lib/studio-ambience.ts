@@ -218,6 +218,33 @@ const IDB_NAME = "studio-ambience-db";
 const IDB_STORE = "tracks";
 const CUSTOM_KEY = "custom-track";
 export const AMBIENCE_SYNC_EVENT = "ml:studio-ambience-change";
+export const AMBIENCE_PLAYSTATE_EVENT = "ml:studio-ambience-playstate";
+
+function createSilentKeepaliveWavUrl(durationSec = 10): string | null {
+  if (typeof window === "undefined" || typeof Blob === "undefined") return null;
+  const sampleRate = 8000;
+  const dataSize = sampleRate * durationSec;
+  const buf = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buf);
+  const writeStr = (off: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+  new Uint8Array(buf, 44).fill(0x80);
+  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+}
 
 function normalizeVibeBias(raw: unknown): AmbienceVibeBias {
   if (raw === "lively" || raw === "cinematic" || raw === "calm") return raw;
@@ -713,10 +740,127 @@ export class StudioAmbienceEngine {
   private customAudio: HTMLAudioElement | null = null;
   private customBlobUrl: string | null = null;
   private customFadeRaf = 0;
+  private keepaliveAudio: HTMLAudioElement | null = null;
+  private keepaliveUrl: string | null = null;
+  private watchdogId: number | null = null;
+  private boundWake: (() => void) | null = null;
 
   private isPlaying = false;
   private isVoiceSpeaking = false;
   private volumePct = 28;
+
+  private attachWakeListeners(): void {
+    if (this.boundWake || typeof document === "undefined") return;
+    this.boundWake = () => {
+      if (!this.isPlaying) return;
+      if (this.activeMode === "custom") {
+        if (this.customAudio && this.customAudio.paused) {
+          void this.customAudio.play().catch(() => {});
+        }
+        return;
+      }
+      if (this.ctx) {
+        const st = this.ctx.state as string;
+        if (st === "suspended" || st === "interrupted") {
+          void this.ctx.resume().catch(() => {});
+        }
+      }
+      this.startKeepalive();
+    };
+    document.addEventListener("visibilitychange", this.boundWake);
+    window.addEventListener("focus", this.boundWake);
+    window.addEventListener("pageshow", this.boundWake);
+  }
+
+  private startWatchdog(): void {
+    if (typeof window === "undefined" || this.watchdogId !== null) return;
+    this.watchdogId = window.setInterval(() => {
+      if (!this.isPlaying) {
+        this.stopWatchdog();
+        return;
+      }
+      if (this.activeMode === "custom") {
+        if (this.customAudio && this.customAudio.paused) {
+          void this.customAudio.play().catch(() => {});
+        }
+        return;
+      }
+      if (this.ctx) {
+        const st = this.ctx.state as string;
+        if (st === "suspended" || st === "interrupted") {
+          void this.ctx.resume().catch(() => {});
+        }
+        if (this.masterGain && st === "running") {
+          const want = Math.max(0.0002, this.targetGain());
+          if (this.masterGain.gain.value < want * 0.15) {
+            this.masterGain.gain.setTargetAtTime(want, this.ctx.currentTime, 0.25);
+          }
+        }
+        if (
+          this.timers.size === 0 &&
+          this.cleanupSet.size === 0 &&
+          this.activeMode
+        ) {
+          try {
+            this.buildMode(this.ctx, this.activeMode);
+          } catch {}
+        }
+      }
+      if (this.keepaliveAudio && this.keepaliveAudio.paused) {
+        this.startKeepalive();
+      }
+    }, 4000);
+  }
+
+  private stopWatchdog(): void {
+    if (typeof window !== "undefined" && this.watchdogId !== null) {
+      window.clearInterval(this.watchdogId);
+      this.watchdogId = null;
+    }
+  }
+
+  getPlaying(): boolean {
+    return this.isPlaying;
+  }
+
+  private emitPlayState(): void {
+    if (typeof window === "undefined") return;
+    try {
+      window.dispatchEvent(
+        new CustomEvent(AMBIENCE_PLAYSTATE_EVENT, {
+          detail: { playing: this.isPlaying, mode: this.activeMode },
+        }),
+      );
+    } catch {}
+  }
+
+  private startKeepalive(): void {
+    if (typeof window === "undefined" || typeof Audio === "undefined") return;
+    try {
+      if (!this.keepaliveAudio) {
+        if (!this.keepaliveUrl) {
+          this.keepaliveUrl = createSilentKeepaliveWavUrl(10);
+        }
+        if (!this.keepaliveUrl) return;
+        const a = new Audio(this.keepaliveUrl);
+        a.loop = true;
+        a.preload = "auto";
+        a.volume = 0.01;
+        a.setAttribute("playsinline", "");
+        this.keepaliveAudio = a;
+      }
+      if (this.keepaliveAudio.paused) {
+        void this.keepaliveAudio.play().catch(() => {});
+      }
+    } catch {}
+  }
+
+  private stopKeepalive(): void {
+    if (!this.keepaliveAudio) return;
+    try {
+      this.keepaliveAudio.pause();
+    } catch {}
+  }
 
   ensureContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
@@ -821,8 +965,16 @@ export class StudioAmbienceEngine {
         const oImag = new Float32Array(oReal.length);
         this.organWave = ctx.createPeriodicWave(oReal, oImag);
       }
+      ctx.onstatechange = () => {
+        const st = ctx.state as string;
+        if (this.isPlaying && this.activeMode !== "custom" && (st === "suspended" || st === "interrupted")) {
+          void ctx.resume().catch(() => {});
+        }
+      };
+      this.attachWakeListeners();
     }
-    if (this.ctx.state === "suspended") {
+    const curSt = this.ctx.state as string;
+    if (curSt === "suspended" || curSt === "interrupted") {
       void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
@@ -920,7 +1072,27 @@ export class StudioAmbienceEngine {
     if (typeof window === "undefined") return;
     const id = window.setTimeout(() => {
       this.timers.delete(id);
-      fn();
+      try {
+        fn();
+      } catch {
+        // Self-heal if a Web Audio scheduling error ever interrupts a bar loop
+        if (this.isPlaying && this.activeMode && this.activeMode !== "custom" && this.ctx) {
+          this.schedule(() => {
+            if (
+              this.isPlaying &&
+              this.timers.size === 0 &&
+              this.cleanupSet.size === 0 &&
+              this.activeMode &&
+              this.activeMode !== "custom" &&
+              this.ctx
+            ) {
+              try {
+                this.buildMode(this.ctx, this.activeMode);
+              } catch {}
+            }
+          }, 600);
+        }
+      }
     }, ms);
     this.timers.add(id);
   }
@@ -967,11 +1139,13 @@ export class StudioAmbienceEngine {
       if (myGen !== this.switchGen) return;
     }
 
-    this.stopImmediate();
+    this.stopImmediate(wasPlayingWebAudio);
     this.activeMode = mode;
     this.isPlaying = true;
+    this.emitPlayState();
 
     if (mode === "custom") {
+      this.stopKeepalive();
       let blob = customBlob ?? null;
       if (!blob) {
         const stored = await loadCustomAmbienceTrack();
@@ -980,6 +1154,7 @@ export class StudioAmbienceEngine {
       if (!blob || !this.isPlaying || this.activeMode !== "custom") {
         this.isPlaying = false;
         this.activeMode = null;
+        this.emitPlayState();
         return;
       }
       if (this.customBlobUrl) URL.revokeObjectURL(this.customBlobUrl);
@@ -997,6 +1172,9 @@ export class StudioAmbienceEngine {
 
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain || !this.duckGain) return;
+    // Keep OS background / lock-screen MediaSession player alive while Web Audio soundscape plays!
+    this.startKeepalive();
+    this.startWatchdog();
 
     const now = ctx.currentTime;
     this.duckGain.gain.cancelScheduledValues(now);
@@ -1008,6 +1186,10 @@ export class StudioAmbienceEngine {
       now + 1.0,
     );
 
+    this.buildMode(ctx, mode);
+  }
+
+  private buildMode(ctx: AudioContext, mode: ConcreteSoundscapeId): void {
     switch (mode) {
       case "cinema_pulse": this.buildCinemaPulse(ctx); break;
       case "heroic_strings": this.buildHeroicStrings(ctx); break;
@@ -1056,10 +1238,17 @@ export class StudioAmbienceEngine {
   }
 
   stop(fadeMs = 850): void {
-    if (!this.isPlaying) return;
+    ++this.switchGen;
+    if (!this.isPlaying) {
+      this.stopWatchdog();
+      this.stopKeepalive();
+      return;
+    }
     this.isPlaying = false;
+    this.stopWatchdog();
     const prevMode = this.activeMode;
     this.activeMode = null;
+    this.emitPlayState();
 
     if (prevMode === "custom" && this.customAudio) {
       const el = this.customAudio;
@@ -1077,11 +1266,14 @@ export class StudioAmbienceEngine {
       this.masterGain.gain.setTargetAtTime(0.0001, now, Math.max(0.08, fadeMs / 3500));
     }
     this.schedule(() => {
-      if (!this.isPlaying) this.clearSynthNodes();
+      if (!this.isPlaying) {
+        this.clearSynthNodes();
+        this.stopKeepalive();
+      }
     }, fadeMs + 150);
   }
 
-  private stopImmediate(): void {
+  private stopImmediate(preserveKeepalive = false): void {
     this.clearSynthNodes();
     if (typeof window !== "undefined") {
       window.cancelAnimationFrame(this.customFadeRaf);
@@ -1092,6 +1284,9 @@ export class StudioAmbienceEngine {
         this.customAudio.src = "";
       } catch {}
       this.customAudio = null;
+    }
+    if (!preserveKeepalive) {
+      this.stopKeepalive();
     }
     this.isPlaying = false;
     this.activeMode = null;
