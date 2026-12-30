@@ -42,7 +42,14 @@ import { useAuth } from "@/contexts/AuthContext";
 import { getBook, getCachedBook, listBooks } from "@/lib/books";
 import { proxyFileUrl } from "@/lib/cloudinary";
 import { getOfflineBookBlobUrl } from "@/lib/offline-cache";
-import { getProgress } from "@/lib/progress";
+import {
+  PROGRESS_SYNC_EVENT,
+  getProgress,
+  readLocalPosition,
+  recordReadingPosition,
+  resolveAuthoritativePosition,
+  type ProgressSyncStatus,
+} from "@/lib/progress";
 import type { Book, ReadingProgressDoc } from "@/lib/types";
 import { useBookAudio } from "@/components/audio/BookAudioProvider";
 
@@ -97,8 +104,28 @@ function ReadContent() {
   const [progressLoaded, setProgressLoaded] = useState<boolean>(false);
   const [livePct, setLivePct] = useState<number | null>(null);
   const [livePage, setLivePage] = useState<number | null>(null);
+  const [syncBadge, setSyncBadge] = useState<ProgressSyncStatus | null>(null);
   const [sessionStartPage, setSessionStartPage] = useState<number>(1);
   const sessionOpenedMsRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    if (!bookId) return;
+    let hideTimer: number | null = null;
+    const onStatus = (ev: Event) => {
+      const detail = (ev as CustomEvent<ProgressSyncStatus>).detail;
+      if (!detail || detail.bookId !== bookId) return;
+      setSyncBadge(detail);
+      if (hideTimer) window.clearTimeout(hideTimer);
+      if (detail.state === "saved") {
+        hideTimer = window.setTimeout(() => setSyncBadge(null), 2400);
+      }
+    };
+    window.addEventListener(PROGRESS_SYNC_EVENT, onStatus);
+    return () => {
+      window.removeEventListener(PROGRESS_SYNC_EVENT, onStatus);
+      if (hideTimer) window.clearTimeout(hideTimer);
+    };
+  }, [bookId]);
 
   const audio = useBookAudio();
   const [proxyUrls, setProxyUrls] = useState<Partial<Record<Mode, string>>>({});
@@ -301,59 +328,36 @@ function ReadContent() {
     let cancelled = false;
     setProgressLoaded(false);
 
-    // Check instant localStorage fallback (in case user exited and reopened immediately)
-    let localPage: number | null = null;
-    let localTs = 0;
-    try {
-      const raw = window.localStorage.getItem(
-        `ml.resume.${firebaseUser.uid}.${bookId}`,
-      );
-      if (raw) {
-        const parsed = JSON.parse(raw) as { page?: number; updatedAt?: number };
-        if (typeof parsed.page === "number" && parsed.page >= 1) {
-          localPage = parsed.page;
-          localTs = parsed.updatedAt ?? 0;
-        }
-      }
-      const vraw = window.localStorage.getItem(
-        `ml.voiceCursor.${firebaseUser.uid}.${bookId}`,
-      );
-      if (vraw) {
-        const vp = JSON.parse(vraw) as { page?: number; updatedAt?: number };
-        if (
-          typeof vp.page === "number" &&
-          vp.page >= 1 &&
-          (vp.updatedAt ?? 0) > localTs
-        ) {
-          localPage = vp.page;
-          localTs = vp.updatedAt ?? 0;
-        }
-      }
-    } catch {}
-
     getProgress(firebaseUser.uid, bookId)
       .then((p) => {
         if (cancelled) return;
         setProgress(p);
         setLivePct(p?.current_percent ?? null);
-        const cloudMs =
-          (
-            p?.last_read_at as { toMillis?: () => number } | undefined
-          )?.toMillis?.() ?? 0;
+        const authPos = resolveAuthoritativePosition(firebaseUser.uid, bookId, p);
         const resolvedPage =
-          requestedPageParam >= 1
-            ? requestedPageParam
-            : localPage && localTs > cloudMs + 1500
-              ? localPage
-              : (p?.current_page ?? localPage ?? 1);
+          requestedPageParam >= 1 ? requestedPageParam : authPos.page;
         setLivePage(resolvedPage);
         setSessionStartPage(resolvedPage);
         setProgressLoaded(true);
+
+        // If this is a brand-new book with no cloud or local progress yet, register Page 1 cleanly!
+        if (!p && !readLocalPosition(firebaseUser.uid, bookId)) {
+          recordReadingPosition(firebaseUser.uid, bookId, {
+            page: resolvedPage,
+            percent: 0,
+            sentence: 0,
+            word: null,
+            voiceSeconds: 0,
+            source: "manual",
+            immediate: true,
+          });
+        }
       })
       .catch(() => {
         if (!cancelled) {
+          const local = readLocalPosition(firebaseUser.uid, bookId);
           const fallback =
-            requestedPageParam >= 1 ? requestedPageParam : (localPage ?? 1);
+            requestedPageParam >= 1 ? requestedPageParam : (local?.page ?? 1);
           setLivePage(fallback);
           setSessionStartPage(fallback);
           setProgressLoaded(true);
@@ -502,6 +506,24 @@ function ReadContent() {
                 <span className="font-mono text-[0.65rem] text-ink-500">
                   {displayPct}%
                 </span>
+                {syncBadge && (
+                  <span
+                    className={
+                      "text-[10px] font-medium " +
+                      (syncBadge.state === "saved"
+                        ? "text-forest-700"
+                        : syncBadge.state === "offline"
+                          ? "text-amber-600"
+                          : "text-ink-400")
+                    }
+                  >
+                    {syncBadge.state === "saved"
+                      ? `· Saved p.${syncBadge.page}`
+                      : syncBadge.state === "offline"
+                        ? "· Saved locally"
+                        : "· Saving…"}
+                  </span>
+                )}
                 {displayPct >= 95 && !isMastered && (
                   <Link
                     href={`/book/${book.id}/reflect`}

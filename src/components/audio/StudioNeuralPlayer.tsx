@@ -16,7 +16,11 @@ import {
   peekMemoryTtsClip,
   type StudioTtsClipResult,
 } from "@/lib/offline-cache";
-import { makeDebouncedSaver } from "@/lib/progress";
+import {
+  flushReadingPositionKeepalive,
+  makeDebouncedSaver,
+  recordReadingPosition,
+} from "@/lib/progress";
 import {
   DUO_SYNC_EVENT,
   loadDuoConfig,
@@ -159,10 +163,6 @@ function normWordTok(w: string): string {
   return w.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function cursorStorageKey(userId: string, bookId: string): string {
-  return `ml.voiceCursor.${userId}.${bookId}`;
-}
-
 export function StudioNeuralPlayer({
   book,
   userId,
@@ -298,24 +298,6 @@ export function StudioNeuralPlayer({
   useEffect(() => {
     audioRef.current = audioARef.current;
   });
-
-  const persistLocalCursor = useCallback(
-    (pg: number, si: number, wi: number | null, sec: number) => {
-      try {
-        window.localStorage.setItem(
-          cursorStorageKey(userId, book.id),
-          JSON.stringify({
-            page: pg,
-            sentence: si,
-            word: wi,
-            seconds: Number(sec.toFixed(2)),
-            updatedAt: Date.now(),
-          }),
-        );
-      } catch {}
-    },
-    [userId, book.id],
-  );
 
   const saver = useMemo(
     () => makeDebouncedSaver(userId, book.id, 1500),
@@ -628,7 +610,7 @@ export function StudioNeuralPlayer({
       // Immediately flush exact page + sentence + word + timestamp so pausing or exiting ALWAYS resumes at the exact word!
       const m = modelRef.current;
       const pct = m
-        ? Math.round(((curPageRef.current - 1) / Math.max(1, m.numPages - 1)) * 100)
+        ? Math.min(95, Math.round(((curPageRef.current - 1) / Math.max(1, m.numPages - 1)) * 100))
         : undefined;
       let minutesDelta: number | undefined;
       if (activePlayStartMsRef.current) {
@@ -639,23 +621,18 @@ export function StudioNeuralPlayer({
         if (elapsedMin >= 0.2) minutesDelta = elapsedMin;
       }
 
-      persistLocalCursor(
-        curPageRef.current,
-        curSentIdxRef.current,
-        curWordIdxRef.current,
-        savedSec,
-      );
-      saver.save({
-        current_page: curPageRef.current,
-        current_sentence: curSentIdxRef.current,
-        current_word: curWordIdxRef.current,
-        current_voice_seconds: Number(savedSec.toFixed(2)),
-        ...(pct !== undefined ? { current_percent: pct } : {}),
-        ...(minutesDelta !== undefined ? { minutes_delta: minutesDelta } : {}),
+      recordReadingPosition(userId, book.id, {
+        page: curPageRef.current,
+        percent: pct,
+        sentence: curSentIdxRef.current,
+        word: curWordIdxRef.current,
+        voiceSeconds: Number(savedSec.toFixed(2)),
+        minutesDelta,
+        source: "voice",
+        immediate: true,
       });
-      void saver.flush();
     },
-    [saver, persistLocalCursor],
+    [userId, book.id],
   );
 
   // Sleep Timer countdown
@@ -1176,20 +1153,19 @@ export function StudioNeuralPlayer({
         95,
         Math.round(((pg - 1) / Math.max(1, m.numPages - 1)) * 100),
       );
-      persistLocalCursor(pg, si, initWord, wantResumeSec);
       const nowMs = Date.now();
-      if (
-        pg !== lastFirestoreSyncRef.current.page ||
-        nowMs - lastFirestoreSyncRef.current.at >= 15_000
-      ) {
+      const pageTurned = pg !== lastFirestoreSyncRef.current.page;
+      if (pageTurned || nowMs - lastFirestoreSyncRef.current.at >= 12_000) {
         lastFirestoreSyncRef.current = { page: pg, at: nowMs };
-        saver.save({
-          current_page: pg,
-          current_sentence: si,
-          current_word: initWord,
-          current_voice_seconds: Number(wantResumeSec.toFixed(2)),
-          current_percent: pct,
-          preferred_voice: soloVoice,
+        recordReadingPosition(userId, book.id, {
+          page: pg,
+          percent: pct,
+          sentence: si,
+          word: initWord,
+          voiceSeconds: Number(wantResumeSec.toFixed(2)),
+          preferredVoice: soloVoice,
+          source: "voice",
+          immediate: pageTurned,
         });
       }
 
@@ -1421,17 +1397,18 @@ export function StudioNeuralPlayer({
                   setCurPage(tgt.page);
                   const ps = chunkPagesRef.current.get(tgt.page);
                   if (ps) setPageSentences(ps);
-                  persistLocalCursor(tgt.page, tgt.sent, tgt.wordIdx, tNow);
                   const pctBg = Math.min(
                     95,
                     Math.round(((tgt.page - 1) / Math.max(1, m.numPages - 1)) * 100),
                   );
-                  saver.save({
-                    current_page: tgt.page,
-                    current_sentence: tgt.sent,
-                    current_word: tgt.wordIdx,
-                    current_voice_seconds: Number(tNow.toFixed(2)),
-                    current_percent: pctBg,
+                  recordReadingPosition(userId, book.id, {
+                    page: tgt.page,
+                    percent: pctBg,
+                    sentence: tgt.sent,
+                    word: tgt.wordIdx,
+                    voiceSeconds: Number(tNow.toFixed(2)),
+                    source: "voice",
+                    immediate: true,
                   });
                 }
                 if (tgt.sent !== curSentIdxRef.current) {
@@ -1530,13 +1507,12 @@ export function StudioNeuralPlayer({
     },
     [
       ensureModel,
-      saver,
       idTokenGetter,
+      userId,
       book.id,
       packWebChunk,
       getChapterEndPage,
       stopPlayback,
-      persistLocalCursor,
       kickRollingBuffer,
     ],
   );
@@ -1567,25 +1543,20 @@ export function StudioNeuralPlayer({
             setCurPage(target.page);
             const ps = chunkPagesRef.current.get(target.page);
             if (ps) setPageSentences(ps);
-            persistLocalCursor(target.page, target.sent, target.wordIdx, t);
-            const nowMs = Date.now();
-            if (
-              target.page !== lastFirestoreSyncRef.current.page ||
-              nowMs - lastFirestoreSyncRef.current.at >= 15_000
-            ) {
-              const m = modelRef.current;
-              const pct = m
-                ? Math.min(95, Math.round(((target.page - 1) / Math.max(1, m.numPages - 1)) * 100))
-                : undefined;
-              lastFirestoreSyncRef.current = { page: target.page, at: nowMs };
-              saver.save({
-                current_page: target.page,
-                current_sentence: target.sent,
-                current_word: target.wordIdx,
-                current_voice_seconds: Number(t.toFixed(2)),
-                ...(pct !== undefined ? { current_percent: pct } : {}),
-              });
-            }
+            const m = modelRef.current;
+            const pct = m
+              ? Math.min(95, Math.round(((target.page - 1) / Math.max(1, m.numPages - 1)) * 100))
+              : undefined;
+            lastFirestoreSyncRef.current = { page: target.page, at: Date.now() };
+            recordReadingPosition(userId, book.id, {
+              page: target.page,
+              percent: pct,
+              sentence: target.sent,
+              word: target.wordIdx,
+              voiceSeconds: Number(t.toFixed(2)),
+              source: "voice",
+              immediate: true,
+            });
           }
           if (target.sent !== curSentIdxRef.current) {
             curSentIdxRef.current = target.sent;
@@ -1598,7 +1569,7 @@ export function StudioNeuralPlayer({
     };
     raf = window.requestAnimationFrame(loop);
     return () => window.cancelAnimationFrame(raf);
-  }, [playing, persistLocalCursor, saver]);
+  }, [playing, userId, book.id]);
 
   // Foreground-only Playback Stall Watchdog:
   // NEVER kills or restarts healthy background audio when screen is locked / app is hidden!
@@ -1952,20 +1923,20 @@ export function StudioNeuralPlayer({
         loadedClipKeyRef.current = null;
         activeChunkRef.current = null;
         lastExternalPageRef.current = clamped;
-        // Keep local voice cursor aligned so reopening NEVER pulls back to an older chapter
-        persistLocalCursor(clamped, 0, null, 0);
+        // Keep unified position store aligned when user explicitly jumps to a chapter/page
         const m = modelRef.current;
         const pct = m
           ? Math.min(95, Math.round(((clamped - 1) / Math.max(1, m.numPages - 1)) * 100))
           : undefined;
-        saver.save({
-          current_page: clamped,
-          current_sentence: 0,
-          current_word: null,
-          current_voice_seconds: 0,
-          ...(pct !== undefined ? { current_percent: pct } : {}),
+        recordReadingPosition(userId, book.id, {
+          page: clamped,
+          percent: pct,
+          sentence: 0,
+          word: null,
+          voiceSeconds: 0,
+          source: "jump",
+          immediate: true,
         });
-        void saver.flush();
       },
       async seekToSentence(page: number, sentenceIndex: number) {
         unlockAudio();
@@ -2384,47 +2355,47 @@ export function StudioNeuralPlayer({
     return () => onControlsReady(null);
   }, [handle, onControlsReady]);
 
-  // Persist exact voice cursor on pagehide, tab switch, and unmount — ONLY when voice was actually used!
-  // Never clobber manual reading progress with an untouched initial page!
+  // Flush exact voice cursor on pagehide, tab switch, and unmount — ONLY when voice is ACTIVELY playing!
+  // If voice is paused/idle, NEVER clobber newer manual reading progress — just keepalive-flush whatever is dirty!
   useEffect(() => {
     const flushNow = () => {
-      if (!voiceSessionTouchedRef.current) return;
-      const el = audioRef.current;
-      const curSec =
-        el && Number.isFinite(el.currentTime) && el.currentTime > 0
-          ? el.currentTime
-          : pausedTimeSecRef.current;
-      persistLocalCursor(
-        curPageRef.current,
-        curSentIdxRef.current,
-        curWordIdxRef.current,
-        curSec,
-      );
-      const m = modelRef.current;
-      const pct = m
-        ? Math.min(95, Math.round(((curPageRef.current - 1) / Math.max(1, m.numPages - 1)) * 100))
-        : undefined;
-      saver.save({
-        current_page: curPageRef.current,
-        current_sentence: curSentIdxRef.current,
-        current_word: curWordIdxRef.current,
-        current_voice_seconds: Number(curSec.toFixed(2)),
-        ...(pct !== undefined ? { current_percent: pct } : {}),
-      });
+      if (playingRef.current) {
+        const el = audioRef.current;
+        const curSec =
+          el && Number.isFinite(el.currentTime) && el.currentTime > 0
+            ? el.currentTime
+            : pausedTimeSecRef.current;
+        const m = modelRef.current;
+        const pct = m
+          ? Math.min(95, Math.round(((curPageRef.current - 1) / Math.max(1, m.numPages - 1)) * 100))
+          : undefined;
+        recordReadingPosition(userId, book.id, {
+          page: curPageRef.current,
+          percent: pct,
+          sentence: curSentIdxRef.current,
+          word: curWordIdxRef.current,
+          voiceSeconds: Number(curSec.toFixed(2)),
+          source: "voice",
+          immediate: false,
+        });
+      }
+      flushReadingPositionKeepalive(userId, book.id);
       void saver.flush();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") flushNow();
     };
     window.addEventListener("pagehide", flushNow);
+    window.addEventListener("beforeunload", flushNow);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("pagehide", flushNow);
+      window.removeEventListener("beforeunload", flushNow);
       document.removeEventListener("visibilitychange", onVisibility);
+      flushNow();
       jobGenRef.current += 1;
       bufferGenRef.current += 1;
       playingRef.current = false;
-      flushNow();
       if (currentBlobUrlRef.current) {
         URL.revokeObjectURL(currentBlobUrlRef.current);
         currentBlobUrlRef.current = null;
@@ -2433,7 +2404,7 @@ export function StudioNeuralPlayer({
         URL.revokeObjectURL(standbyReadyRef.current.objUrl);
       }
     };
-  }, [saver, persistLocalCursor]);
+  }, [saver, userId, book.id]);
 
   // Single persistent headless <audio> element (keeps Android/iOS background audio session alive across chunks!)
   return <audio ref={audioARef} preload="auto" playsInline className="hidden" />;

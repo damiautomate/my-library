@@ -32,7 +32,11 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { getBook } from "@/lib/books";
-import { getProgress } from "@/lib/progress";
+import {
+  getProgress,
+  readLocalPosition,
+  resolveAuthoritativePosition,
+} from "@/lib/progress";
 import { chapterForPage } from "@/lib/chapters";
 import {
   chapterForPageIndex,
@@ -271,93 +275,36 @@ export function BookAudioProvider({
   useEffect(() => {
     if (!firebaseUser || !bookId) return;
     let cancelled = false;
-    // Compare BOTH local manual resume (`ml.resume.*`) and voice cursor (`ml.voiceCursor.*`) against Firestore!
-    let localResume: { page?: number; updatedAt?: number } | null = null;
-    let localCursor: {
-      page?: number;
-      sentence?: number;
-      word?: number | null;
-      seconds?: number;
-      updatedAt?: number;
-    } | null = null;
-    try {
-      const rraw = window.localStorage.getItem(
-        `ml.resume.${firebaseUser.uid}.${bookId}`,
-      );
-      if (rraw) localResume = JSON.parse(rraw);
-      const raw = window.localStorage.getItem(
-        `ml.voiceCursor.${firebaseUser.uid}.${bookId}`,
-      );
-      if (raw) localCursor = JSON.parse(raw);
-    } catch {}
 
     getProgress(firebaseUser.uid, bookId)
       .then((p) => {
         if (cancelled) return;
-        const cloudMs =
-          (
-            p?.last_read_at as { toMillis?: () => number } | undefined
-          )?.toMillis?.() ?? 0;
-        const resumeTs =
-          localResume && typeof localResume.page === "number" && localResume.page >= 1
-            ? (localResume.updatedAt ?? 0)
-            : 0;
-        const voiceTs =
-          localCursor && typeof localCursor.page === "number" && localCursor.page >= 1
-            ? (localCursor.updatedAt ?? 0)
-            : 0;
-
-        let chosenPage = p?.current_page;
-        let chosenSent = p?.current_sentence;
-        let chosenWord = p?.current_word ?? null;
-        let chosenSec = p?.current_voice_seconds;
-
-        if (resumeTs > voiceTs && resumeTs > cloudMs + 1500) {
-          // User manually scrolled/jumped more recently than voice or cloud
-          chosenPage = localResume!.page;
-          if (chosenPage !== p?.current_page) {
-            chosenSent = 0;
-            chosenWord = null;
-            chosenSec = 0;
-          }
-        } else if (voiceTs >= resumeTs && voiceTs > cloudMs + 1500) {
-          chosenPage = localCursor!.page;
-          chosenSent = localCursor!.sentence;
-          chosenWord = localCursor!.word ?? null;
-          chosenSec = localCursor!.seconds;
-        } else if (chosenPage == null) {
-          chosenPage = localResume?.page ?? localCursor?.page;
-        }
-
+        const authPos = resolveAuthoritativePosition(firebaseUser.uid, bookId, p);
         setResume({
-          initialPage: chosenPage,
-          initialSentence: chosenSent,
-          initialWord: chosenWord,
-          initialVoice: p?.preferred_voice,
+          initialPage: authPos.page,
+          initialSentence: authPos.sentence,
+          initialWord: authPos.word,
+          initialVoice: authPos.preferredVoice ?? p?.preferred_voice,
           initialSegmentIndex: p?.current_voice_segment_index,
-          initialSeconds: chosenSec,
+          initialSeconds: authPos.voiceSeconds,
         });
-        setPage(chosenPage ?? null);
+        setPage(authPos.page);
       })
       .catch(() => {
         if (!cancelled) {
-          const fallbackPage =
-            (localResume?.updatedAt ?? 0) >= (localCursor?.updatedAt ?? 0)
-              ? (localResume?.page ?? localCursor?.page)
-              : (localCursor?.page ?? localResume?.page);
+          const local = readLocalPosition(firebaseUser.uid, bookId);
           setResume(
-            fallbackPage
+            local
               ? {
-                  initialPage: fallbackPage,
-                  initialSentence:
-                    fallbackPage === localCursor?.page ? localCursor?.sentence : 0,
-                  initialWord:
-                    fallbackPage === localCursor?.page ? localCursor?.word : null,
-                  initialSeconds:
-                    fallbackPage === localCursor?.page ? localCursor?.seconds : 0,
+                  initialPage: local.page,
+                  initialSentence: local.sentence,
+                  initialWord: local.word,
+                  initialVoice: local.preferredVoice,
+                  initialSeconds: local.voiceSeconds,
                 }
               : {},
           );
+          if (local) setPage(local.page);
         }
       });
     return () => {

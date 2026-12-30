@@ -61,8 +61,10 @@ import { LiquidReader } from "@/components/readers/LiquidReader";
 import { exportAnnotatedPdf } from "@/lib/annotated-pdf-export";
 import {
   GUEST_USER_ID,
+  flushReadingPositionKeepalive,
   getProgress,
   makeDebouncedSaver,
+  recordReadingPosition,
 } from "@/lib/progress";
 import {
   chapterForPageIndex,
@@ -668,7 +670,6 @@ export function PDFReader({
   const stageRef = useRef<HTMLDivElement>(null);
   const pdfStackRef = useRef<HTMLDivElement>(null);
   const pageSlotRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const hasExistingProgressRef = useRef<boolean>(false);
   const programmaticScrollUntilRef = useRef<number>(
     (initialPage ?? 1) > 1 ? Date.now() + 3000 : 0,
   );
@@ -702,27 +703,24 @@ export function PDFReader({
     [userId, bookId],
   );
 
-  // Flush exact page progress to Firestore + localStorage on exit, tab hide, AND app switch (crucial on mobile Safari/Chrome!)
+  // Mobile-safe exit/background flush: ONLY flushes already-recorded dirty progress via keepalive API (NEVER invents stale page!)
   useEffect(() => {
     if (isGuest) return;
-    const flushPage = () => {
-      try {
-        window.localStorage.setItem(
-          `ml.resume.${userId}.${bookId}`,
-          JSON.stringify({ page: pageRef.current, updatedAt: Date.now() }),
-        );
-      } catch {}
+    const flushPending = () => {
+      flushReadingPositionKeepalive(userId, bookId);
       void saver.flush();
     };
     const onVis = () => {
-      if (document.visibilityState === "hidden") flushPage();
+      if (document.visibilityState === "hidden") flushPending();
     };
-    window.addEventListener("pagehide", flushPage);
+    window.addEventListener("pagehide", flushPending);
+    window.addEventListener("beforeunload", flushPending);
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      window.removeEventListener("pagehide", flushPage);
+      window.removeEventListener("pagehide", flushPending);
+      window.removeEventListener("beforeunload", flushPending);
       document.removeEventListener("visibilitychange", onVis);
-      flushPage();
+      flushPending();
     };
   }, [isGuest, userId, bookId, saver]);
 
@@ -733,7 +731,6 @@ export function PDFReader({
     getProgress(userId, bookId)
       .then((p) => {
         if (cancelled || !p) return;
-        hasExistingProgressRef.current = true;
         if (Array.isArray(p.studied_chapters)) setStudiedChapters(p.studied_chapters);
         if (Array.isArray(p.bookmarks)) setBookmarks(p.bookmarks);
         if (p.ink_annotations && typeof p.ink_annotations === "object") {
@@ -883,26 +880,19 @@ export function PDFReader({
       onPageChange?.(newPage);
       // Only skip saving scroll-peeks while voice is ACTIVELY playing (never drop manual reading saves!)
       if (voicePlaying && !opts?.force) return;
-      if (!isGuest) {
-        try {
-          window.localStorage.setItem(
-            `ml.resume.${userId}.${bookId}`,
-            JSON.stringify({ page: newPage, updatedAt: Date.now() }),
-          );
-        } catch {}
-      }
-      saver.save({ current_page: newPage, current_percent: pct });
-      if (opts?.immediate) {
-        void saver.flush();
-      }
+      recordReadingPosition(userId, bookId, {
+        page: newPage,
+        percent: pct,
+        ...(opts?.force ? { sentence: 0, word: null, voiceSeconds: 0 } : {}),
+        source: opts?.force ? "jump" : "manual",
+        immediate: Boolean(opts?.immediate),
+      });
     },
     [
       numPages,
       onPercentChange,
       onPageChange,
       voicePlaying,
-      saver,
-      isGuest,
       userId,
       bookId,
     ],
@@ -1249,19 +1239,6 @@ export function PDFReader({
       );
       onPercentChange?.(pct);
 
-      // Register a brand-new book immediately in reading_progress so starting a book NEVER gets lost!
-      if (!isGuest && !hasExistingProgressRef.current) {
-        hasExistingProgressRef.current = true;
-        try {
-          window.localStorage.setItem(
-            `ml.resume.${userId}.${bookId}`,
-            JSON.stringify({ page: startPage, updatedAt: Date.now() }),
-          );
-        } catch {}
-        saver.save({ current_page: startPage, current_percent: pct });
-        void saver.flush();
-      }
-
       const m = new StudioPdfModel(info);
       setStudioModel(m);
 
@@ -1363,39 +1340,48 @@ export function PDFReader({
     };
   }, [dockOpen, dockTab, studioModel, hasEmbeddedOutline, outline, scanningSmartToc]);
 
-  // IntersectionObserver for Continuous Scroll Mode (attaches ONCE per document!)
+  // Exact reading-line scroll tracker for Continuous Scroll Mode (works cleanly at ANY mobile zoom level!)
   useEffect(() => {
     if (viewMode !== "scroll" || !numPages) return;
-    const visibleRatios = new Map<number, number>();
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          const pg = Number((e.target as HTMLElement).dataset.pageNum);
-          if (!Number.isFinite(pg)) continue;
-          if (e.isIntersecting) visibleRatios.set(pg, e.intersectionRatio);
-          else visibleRatios.delete(pg);
-        }
-        if (Date.now() < programmaticScrollUntilRef.current) return;
-        if (pageRef.current > 1 && !initialScrolledRef.current) return;
-        let bestPage: number | null = null;
-        let bestRatio = -1;
-        visibleRatios.forEach((ratio, pg) => {
-          if (ratio > bestRatio) {
-            bestRatio = ratio;
-            bestPage = pg;
+    let raf = 0;
+    const detectVisiblePage = () => {
+      raf = 0;
+      if (Date.now() < programmaticScrollUntilRef.current) return;
+      if (pageRef.current > 1 && !initialScrolledRef.current) return;
+      const anchorY = window.innerHeight * 0.32;
+      let chosenPg: number | null = null;
+      let bestDist = Infinity;
+      pageSlotRefs.current.forEach((el, pg) => {
+        const r = el.getBoundingClientRect();
+        if (r.height <= 0) return;
+        if (r.top <= anchorY && r.bottom >= anchorY) {
+          chosenPg = pg;
+          bestDist = -1;
+        } else if (bestDist >= 0) {
+          const d = r.top > anchorY ? r.top - anchorY : anchorY - r.bottom;
+          if (d < bestDist) {
+            bestDist = d;
+            chosenPg = pg;
           }
-        });
-        if (bestPage !== null && bestPage !== pageRef.current) {
-          setPage(bestPage);
-          persistProgressRef.current(bestPage);
         }
-      },
-      { threshold: [0.15, 0.35, 0.6, 0.85], rootMargin: "-10% 0px -15% 0px" },
-    );
-
-    pageSlotRefs.current.forEach((el) => io.observe(el));
-    return () => io.disconnect();
-  }, [viewMode, numPages]);
+      });
+      if (chosenPg !== null && chosenPg !== pageRef.current) {
+        setPage(chosenPg);
+        persistProgressRef.current(chosenPg);
+      }
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(detectVisiblePage);
+    };
+    const cont = containerRef.current;
+    window.addEventListener("scroll", onScroll, { passive: true });
+    cont?.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      cont?.removeEventListener("scroll", onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [viewMode, numPages, isFullscreen]);
 
   // Legacy Pre-Recorded Voice fallback span highlighting (ONLY when Studio per-word rects aren't active)
   useEffect(() => {

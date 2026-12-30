@@ -15,7 +15,8 @@ import {
   Unsubscribe,
   where,
 } from "firebase/firestore";
-import { db } from "./firebase/client";
+import { onIdTokenChanged } from "firebase/auth";
+import { auth, db } from "./firebase/client";
 import type {
   CompletionReflection,
   Highlight,
@@ -196,11 +197,32 @@ export async function saveProgress(
     knownProgressMeta.set(docKey, meta);
   }
 
-  const { minutes_delta, ...restPayload } = payload;
+  const { minutes_delta, ...rawRest } = payload;
+  const restPayload: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rawRest)) {
+    if (v === undefined) continue;
+    if (typeof v === "number" && !Number.isFinite(v)) continue;
+    restPayload[k] = v;
+  }
+  if (typeof restPayload.current_page === "number") {
+    restPayload.current_page = Math.max(1, Math.min(100000, Math.round(restPayload.current_page)));
+  }
+  if (typeof restPayload.current_percent === "number") {
+    restPayload.current_percent = Math.max(0, Math.min(100, Math.round(restPayload.current_percent)));
+  }
+  if (typeof restPayload.current_sentence === "number") {
+    restPayload.current_sentence = Math.max(0, Math.round(restPayload.current_sentence));
+  }
+  if (typeof restPayload.current_word === "number") {
+    restPayload.current_word = Math.max(0, Math.round(restPayload.current_word));
+  }
+  if (typeof restPayload.current_voice_seconds === "number") {
+    restPayload.current_voice_seconds = Math.max(0, Number(restPayload.current_voice_seconds.toFixed(2)));
+  }
 
   // Enforce Mastery Gate: reading progress alone caps at 95% until the Book Completion Exercise is written!
   const reflectionCompleted =
-    Boolean(restPayload.completion_reflection?.completed_at) ||
+    Boolean((restPayload.completion_reflection as CompletionReflection | undefined)?.completed_at) ||
     meta.hasCompletedReflection;
   if (
     typeof restPayload.current_percent === "number" &&
@@ -211,23 +233,29 @@ export async function saveProgress(
   }
 
   if (!meta.exists) {
-    const initPage = restPayload.current_page ?? 1;
-    await setDoc(ref, {
-      user_id: userId,
-      book_id: bookId,
-      status: "currently_reading" satisfies ReadingStatus,
-      started_at: serverTimestamp(),
-      last_read_at: serverTimestamp(),
-      max_page_reached: initPage,
-      total_minutes_spent: minutes_delta && minutes_delta > 0 ? minutes_delta : 0,
-      ...restPayload,
-    });
+    const initPage = typeof restPayload.current_page === "number" ? restPayload.current_page : 1;
+    await setDoc(
+      ref,
+      {
+        user_id: userId,
+        book_id: bookId,
+        status: "currently_reading" satisfies ReadingStatus,
+        started_at: serverTimestamp(),
+        last_read_at: serverTimestamp(),
+        max_page_reached: initPage,
+        total_minutes_spent: minutes_delta && minutes_delta > 0 ? minutes_delta : 0,
+        ...restPayload,
+      },
+      { merge: true },
+    );
     knownProgressMeta.set(docKey, {
       exists: true,
       maxPage: initPage,
       status: "currently_reading",
       hasStartedAt: true,
-      hasCompletedReflection: Boolean(restPayload.completion_reflection?.completed_at),
+      hasCompletedReflection: Boolean(
+        (restPayload.completion_reflection as CompletionReflection | undefined)?.completed_at,
+      ),
     });
     return;
   }
@@ -240,6 +268,8 @@ export async function saveProgress(
     restPayload.current_voice_segment_index !== undefined ||
     restPayload.completion_reflection !== undefined;
   const next: Record<string, unknown> = {
+    user_id: userId,
+    book_id: bookId,
     ...restPayload,
     ...(touchesReadingLocation
       ? { last_read_at: serverTimestamp() }
@@ -263,7 +293,7 @@ export async function saveProgress(
       meta.hasStartedAt = true;
     }
   }
-  if (restPayload.completion_reflection?.completed_at) {
+  if ((restPayload.completion_reflection as CompletionReflection | undefined)?.completed_at) {
     meta.hasCompletedReflection = true;
   }
   await setDoc(ref, next, { merge: true });
@@ -409,38 +439,50 @@ export async function setRatingAndNotes(
 export function makeDebouncedSaver(
   userId: string,
   bookId: string,
-  wait = 1500,
+  wait = 1000,
 ): {
   save: (p: SavePayload) => void;
   flush: () => Promise<void>;
 } {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: SavePayload | null = null;
+  let retries = 0;
 
-  function schedule() {
+  async function commit(payload: SavePayload) {
+    try {
+      if (userId === GUEST_USER_ID) {
+        saveGuestProgress(bookId, payload);
+      } else {
+        await saveProgress(userId, bookId, payload);
+      }
+      retries = 0;
+    } catch (e) {
+      console.error("[progress] save failed, retrying", e);
+      // Never drop unsaved changes on transient failure: re-queue behind any newer edits
+      pending = { ...payload, ...(pending ?? {}) };
+      if (retries < 3) {
+        retries += 1;
+        schedule(retries * 2000);
+      }
+    }
+  }
+
+  function schedule(delay = wait) {
     if (timer) clearTimeout(timer);
     timer = setTimeout(async () => {
       const payload = pending;
       pending = null;
       timer = null;
       if (payload) {
-        try {
-          if (userId === GUEST_USER_ID) {
-            saveGuestProgress(bookId, payload);
-          } else {
-            await saveProgress(userId, bookId, payload);
-          }
-        } catch (e) {
-          console.error("[progress] save failed", e);
-        }
+        await commit(payload);
       }
-    }, wait);
+    }, delay);
   }
 
   return {
     save(p: SavePayload) {
       pending = { ...(pending ?? {}), ...p };
-      schedule();
+      schedule(wait);
     },
     async flush() {
       if (timer) {
@@ -450,13 +492,550 @@ export function makeDebouncedSaver(
       if (pending) {
         const payload = pending;
         pending = null;
-        if (userId === GUEST_USER_ID) {
-          saveGuestProgress(bookId, payload);
-        } else {
-          await saveProgress(userId, bookId, payload);
-        }
+        await commit(payload);
       }
     },
+  };
+}
+
+// ============================================================================
+// UNIFIED SINGLE-SOURCE-OF-TRUTH READING POSITION STORE
+// Eliminates dual-key races between PDFReader, LiquidReader & StudioNeuralPlayer,
+// survives mobile pagehide/app-kill via `keepalive: true` POST /api/progress/save,
+// and auto-retries offline/flaky writes until confirmed synced to Firestore.
+// ============================================================================
+
+export interface UnifiedReadingPosition {
+  page: number;
+  percent?: number;
+  sentence: number;
+  word: number | null;
+  voiceSeconds: number;
+  preferredVoice?: string;
+  source: "manual" | "voice" | "jump";
+  updatedAt: number;
+  dirty: boolean;
+}
+
+export interface ProgressSyncStatus {
+  bookId: string;
+  state: "saving" | "saved" | "offline";
+  page: number;
+  updatedAt: number;
+}
+
+export const PROGRESS_SYNC_EVENT = "ml:progress-sync-status";
+
+let cachedAuthToken: string | null = null;
+let authListenerWired = false;
+let onlineListenerWired = false;
+
+function ensureAuthTokenCache(): void {
+  if (typeof window === "undefined" || authListenerWired) return;
+  authListenerWired = true;
+  try {
+    onIdTokenChanged(auth, (u) => {
+      if (!u) {
+        cachedAuthToken = null;
+        return;
+      }
+      void u.getIdToken().then((tok) => {
+        cachedAuthToken = tok;
+      }).catch(() => {});
+    });
+    if (auth.currentUser) {
+      void auth.currentUser.getIdToken().then((tok) => {
+        cachedAuthToken = tok;
+      }).catch(() => {});
+    }
+  } catch {}
+}
+
+function posKey(userId: string, bookId: string): string {
+  return `ml.pos.${userId}.${bookId}`;
+}
+
+function emitSyncStatus(status: ProgressSyncStatus): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.dispatchEvent(new CustomEvent(PROGRESS_SYNC_EVENT, { detail: status }));
+  } catch {}
+}
+
+/**
+ * Reads the single authoritative local reading position for (userId, bookId).
+ * Transparently migrates legacy `ml.resume.*` and `ml.voiceCursor.*` keys once.
+ */
+export function readLocalPosition(
+  userId: string,
+  bookId: string,
+): UnifiedReadingPosition | null {
+  if (typeof window === "undefined" || !userId || !bookId) return null;
+  if (userId === GUEST_USER_ID) {
+    const g = getGuestProgress(bookId);
+    if (!g?.current_page) return null;
+    return {
+      page: Math.max(1, Math.round(g.current_page)),
+      percent: g.current_percent,
+      sentence: Math.max(0, Math.round(g.current_sentence ?? 0)),
+      word: g.current_word ?? null,
+      voiceSeconds: g.current_voice_seconds ?? 0,
+      source: "manual",
+      updatedAt: Date.now(),
+      dirty: false,
+    };
+  }
+  try {
+    const raw = window.localStorage.getItem(posKey(userId, bookId));
+    if (raw) {
+      const p = JSON.parse(raw) as Partial<UnifiedReadingPosition>;
+      if (typeof p.page === "number" && Number.isFinite(p.page) && p.page >= 1) {
+        return {
+          page: Math.round(p.page),
+          percent: typeof p.percent === "number" ? p.percent : undefined,
+          sentence: typeof p.sentence === "number" && p.sentence >= 0 ? Math.round(p.sentence) : 0,
+          word: typeof p.word === "number" && p.word >= 0 ? Math.round(p.word) : null,
+          voiceSeconds: typeof p.voiceSeconds === "number" && p.voiceSeconds >= 0 ? p.voiceSeconds : 0,
+          preferredVoice: typeof p.preferredVoice === "string" ? p.preferredVoice : undefined,
+          source: p.source === "voice" || p.source === "jump" ? p.source : "manual",
+          updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : 0,
+          dirty: Boolean(p.dirty),
+        };
+      }
+    }
+    // Migrate legacy keys (ml.resume & ml.voiceCursor) if present
+    let best: UnifiedReadingPosition | null = null;
+    const rRaw = window.localStorage.getItem(`ml.resume.${userId}.${bookId}`);
+    if (rRaw) {
+      const r = JSON.parse(rRaw) as { page?: number; updatedAt?: number };
+      if (typeof r.page === "number" && r.page >= 1) {
+        best = {
+          page: Math.round(r.page),
+          sentence: 0,
+          word: null,
+          voiceSeconds: 0,
+          source: "manual",
+          updatedAt: r.updatedAt ?? 0,
+          dirty: false,
+        };
+      }
+    }
+    const vRaw = window.localStorage.getItem(`ml.voiceCursor.${userId}.${bookId}`);
+    if (vRaw) {
+      const v = JSON.parse(vRaw) as {
+        page?: number;
+        sentence?: number;
+        word?: number | null;
+        seconds?: number;
+        updatedAt?: number;
+      };
+      if (typeof v.page === "number" && v.page >= 1 && (v.updatedAt ?? 0) >= (best?.updatedAt ?? 0)) {
+        best = {
+          page: Math.round(v.page),
+          sentence: Math.max(0, Math.round(v.sentence ?? 0)),
+          word: typeof v.word === "number" ? Math.max(0, Math.round(v.word)) : null,
+          voiceSeconds: Math.max(0, v.seconds ?? 0),
+          source: "voice",
+          updatedAt: v.updatedAt ?? 0,
+          dirty: false,
+        };
+      }
+    }
+    return best;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalPosition(
+  userId: string,
+  bookId: string,
+  pos: UnifiedReadingPosition,
+): void {
+  if (typeof window === "undefined" || userId === GUEST_USER_ID) return;
+  try {
+    window.localStorage.setItem(posKey(userId, bookId), JSON.stringify(pos));
+    // Remove legacy keys so they can NEVER resurrect stale positions!
+    window.localStorage.removeItem(`ml.resume.${userId}.${bookId}`);
+    window.localStorage.removeItem(`ml.voiceCursor.${userId}.${bookId}`);
+  } catch {}
+}
+
+interface ActivePositionEntry {
+  userId: string;
+  bookId: string;
+  pos: UnifiedReadingPosition;
+  pendingMinutesDelta: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  inFlight: boolean;
+  retryCount: number;
+}
+
+const activePositions = new Map<string, ActivePositionEntry>();
+
+function ensureOnlineRetryHook(): void {
+  if (typeof window === "undefined" || onlineListenerWired) return;
+  onlineListenerWired = true;
+  window.addEventListener("online", () => {
+    activePositions.forEach((entry) => {
+      if (entry.pos.dirty) {
+        void commitPositionEntry(entry);
+      }
+    });
+  });
+}
+
+async function sendViaKeepaliveApi(
+  bookId: string,
+  pos: UnifiedReadingPosition,
+  minutesDelta: number,
+  useKeepalive: boolean,
+): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  let token = cachedAuthToken;
+  if (!token && !useKeepalive && auth.currentUser) {
+    try {
+      token = await auth.currentUser.getIdToken();
+      cachedAuthToken = token;
+    } catch {}
+  }
+  if (!token) return false;
+  const body = JSON.stringify({
+    bookId,
+    current_page: pos.page,
+    ...(pos.percent !== undefined ? { current_percent: pos.percent } : {}),
+    current_sentence: pos.sentence,
+    current_word: pos.word,
+    current_voice_seconds: pos.voiceSeconds,
+    ...(pos.preferredVoice ? { preferred_voice: pos.preferredVoice } : {}),
+    ...(minutesDelta > 0 ? { minutes_delta: Number(minutesDelta.toFixed(2)) } : {}),
+  });
+  try {
+    const res = await fetch("/api/progress/save", {
+      method: "POST",
+      keepalive: useKeepalive,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function commitPositionEntry(entry: ActivePositionEntry): Promise<void> {
+  if (entry.inFlight || !entry.pos.dirty) return;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (entry.userId === GUEST_USER_ID) {
+    saveGuestProgress(entry.bookId, {
+      current_page: entry.pos.page,
+      current_percent: entry.pos.percent,
+      current_sentence: entry.pos.sentence,
+      current_word: entry.pos.word,
+      current_voice_seconds: entry.pos.voiceSeconds,
+    });
+    entry.pos.dirty = false;
+    return;
+  }
+
+  entry.inFlight = true;
+  const snapshot = { ...entry.pos };
+  const snapshotTs = snapshot.updatedAt;
+  const minDelta = entry.pendingMinutesDelta;
+  entry.pendingMinutesDelta = 0;
+
+  emitSyncStatus({
+    bookId: entry.bookId,
+    state: "saving",
+    page: snapshot.page,
+    updatedAt: snapshotTs,
+  });
+
+  let ok = false;
+  try {
+    await saveProgress(entry.userId, entry.bookId, {
+      current_page: snapshot.page,
+      ...(snapshot.percent !== undefined ? { current_percent: snapshot.percent } : {}),
+      current_sentence: snapshot.sentence,
+      current_word: snapshot.word,
+      current_voice_seconds: snapshot.voiceSeconds,
+      ...(snapshot.preferredVoice ? { preferred_voice: snapshot.preferredVoice } : {}),
+      ...(minDelta > 0 ? { minutes_delta: minDelta } : {}),
+    });
+    ok = true;
+  } catch (err) {
+    console.warn("[progress] direct Firestore write failed, falling back to /api/progress/save:", err);
+    ok = await sendViaKeepaliveApi(entry.bookId, snapshot, minDelta, false);
+  } finally {
+    entry.inFlight = false;
+  }
+
+  if (ok) {
+    entry.retryCount = 0;
+    if (entry.pos.updatedAt === snapshotTs) {
+      entry.pos.dirty = false;
+      writeLocalPosition(entry.userId, entry.bookId, entry.pos);
+      emitSyncStatus({
+        bookId: entry.bookId,
+        state: "saved",
+        page: entry.pos.page,
+        updatedAt: entry.pos.updatedAt,
+      });
+    } else {
+      // Newer progress arrived while we were saving -> flush it immediately!
+      void commitPositionEntry(entry);
+    }
+  } else {
+    entry.pendingMinutesDelta += minDelta;
+    entry.pos.dirty = true;
+    writeLocalPosition(entry.userId, entry.bookId, entry.pos);
+    emitSyncStatus({
+      bookId: entry.bookId,
+      state: "offline",
+      page: entry.pos.page,
+      updatedAt: entry.pos.updatedAt,
+    });
+    if (entry.retryCount < 4) {
+      entry.retryCount += 1;
+      const delay = [1500, 4000, 9000, 18000][entry.retryCount - 1] ?? 15000;
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        void commitPositionEntry(entry);
+      }, delay);
+    }
+  }
+}
+
+/**
+ * Record a real reading position change (manual scroll, explicit jump, or voice advance/pause).
+ * Synchronously persists to localStorage (`dirty: true`), then syncs to Firestore within 400ms
+ * (or immediately when `immediate: true`) with automatic server fallback & retry.
+ */
+export function recordReadingPosition(
+  userId: string,
+  bookId: string,
+  update: {
+    page: number;
+    percent?: number;
+    sentence?: number;
+    word?: number | null;
+    voiceSeconds?: number;
+    preferredVoice?: string;
+    minutesDelta?: number;
+    source: "manual" | "voice" | "jump";
+    immediate?: boolean;
+  },
+): UnifiedReadingPosition {
+  ensureAuthTokenCache();
+  ensureOnlineRetryHook();
+  const key = progressId(userId, bookId);
+  const existing = activePositions.get(key);
+  const prevPos = existing?.pos ?? readLocalPosition(userId, bookId);
+
+  const clampedPage = Math.max(1, Math.min(100000, Math.round(update.page)));
+  const pageChanged = prevPos ? clampedPage !== prevPos.page : true;
+  const nextSentence =
+    update.sentence !== undefined
+      ? Math.max(0, Math.round(update.sentence))
+      : pageChanged
+        ? 0
+        : (prevPos?.sentence ?? 0);
+  const nextWord =
+    update.word !== undefined
+      ? update.word === null
+        ? null
+        : Math.max(0, Math.round(update.word))
+      : pageChanged
+        ? null
+        : (prevPos?.word ?? null);
+  const nextVoiceSec =
+    update.voiceSeconds !== undefined
+      ? Math.max(0, Number(update.voiceSeconds.toFixed(2)))
+      : pageChanged
+        ? 0
+        : (prevPos?.voiceSeconds ?? 0);
+
+  const nextPos: UnifiedReadingPosition = {
+    page: clampedPage,
+    percent:
+      typeof update.percent === "number" && Number.isFinite(update.percent)
+        ? Math.max(0, Math.min(100, Math.round(update.percent)))
+        : prevPos?.percent,
+    sentence: nextSentence,
+    word: nextWord,
+    voiceSeconds: nextVoiceSec,
+    preferredVoice: update.preferredVoice ?? prevPos?.preferredVoice,
+    source: update.source,
+    updatedAt: Date.now(),
+    dirty: true,
+  };
+
+  const entry: ActivePositionEntry = existing ?? {
+    userId,
+    bookId,
+    pos: nextPos,
+    pendingMinutesDelta: 0,
+    timer: null,
+    inFlight: false,
+    retryCount: 0,
+  };
+  entry.pos = nextPos;
+  if (typeof update.minutesDelta === "number" && update.minutesDelta > 0) {
+    entry.pendingMinutesDelta += update.minutesDelta;
+  }
+  activePositions.set(key, entry);
+  writeLocalPosition(userId, bookId, nextPos);
+
+  if (update.immediate) {
+    void commitPositionEntry(entry);
+  } else {
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      void commitPositionEntry(entry);
+    }, 400);
+  }
+
+  return nextPos;
+}
+
+/**
+ * Mobile-safe exit/background flush.
+ * CRITICAL: NEVER invents a page from stale component state — ONLY flushes if the
+ * unified store has an unsynced (`dirty: true`) position, using `keepalive: true`
+ * POST /api/progress/save so Android Chrome & iOS Safari deliver it even after tab close!
+ */
+export function flushReadingPositionKeepalive(
+  userId: string,
+  bookId: string,
+): void {
+  ensureAuthTokenCache();
+  if (!userId || !bookId || userId === GUEST_USER_ID) return;
+  const key = progressId(userId, bookId);
+  const entry = activePositions.get(key);
+  const local = entry?.pos ?? readLocalPosition(userId, bookId);
+  if (!local || !local.dirty) return;
+
+  const minDelta = entry?.pendingMinutesDelta ?? 0;
+  // Synchronous keepalive dispatch survives iOS Safari & Android Chrome tab close / app kill!
+  void sendViaKeepaliveApi(bookId, local, minDelta, true).then((ok) => {
+    if (ok && entry && entry.pos.updatedAt === local.updatedAt) {
+      entry.pos.dirty = false;
+      entry.pendingMinutesDelta = Math.max(0, entry.pendingMinutesDelta - minDelta);
+      writeLocalPosition(userId, bookId, entry.pos);
+    }
+  });
+  // Also kick normal Firestore write if page stays alive (e.g., quick tab switch)
+  if (entry && !entry.inFlight) {
+    void commitPositionEntry(entry);
+  }
+}
+
+/**
+ * Single deterministic resolver used by BOTH ReadPage and BookAudioProvider.
+ * Picks the strictly freshest position between local (especially if dirty/offline)
+ * and Firestore cloud, and immediately pushes any unsynced local position to cloud!
+ */
+export function resolveAuthoritativePosition(
+  userId: string,
+  bookId: string,
+  cloudProgress: ReadingProgressDoc | null,
+): {
+  page: number;
+  sentence: number;
+  word: number | null;
+  voiceSeconds: number;
+  preferredVoice?: string;
+} {
+  ensureAuthTokenCache();
+  const local = readLocalPosition(userId, bookId);
+  const cloudMs =
+    (
+      cloudProgress?.last_read_at as { toMillis?: () => number } | undefined
+    )?.toMillis?.() ?? 0;
+  const cloudPage =
+    typeof cloudProgress?.current_page === "number" && cloudProgress.current_page >= 1
+      ? Math.round(cloudProgress.current_page)
+      : null;
+
+  // 1. If local has an unsynced dirty save OR is strictly newer than Firestore (>1.5s), local wins!
+  if (local && (local.dirty || local.updatedAt > cloudMs + 1500 || cloudPage === null)) {
+    if (local.dirty && userId !== GUEST_USER_ID) {
+      // Replay unsynced offline/killed-tab progress to Firestore immediately!
+      const key = progressId(userId, bookId);
+      const entry: ActivePositionEntry = activePositions.get(key) ?? {
+        userId,
+        bookId,
+        pos: local,
+        pendingMinutesDelta: 0,
+        timer: null,
+        inFlight: false,
+        retryCount: 0,
+      };
+      entry.pos = local;
+      activePositions.set(key, entry);
+      void commitPositionEntry(entry);
+    }
+    return {
+      page: local.page,
+      sentence: local.sentence,
+      word: local.word,
+      voiceSeconds: local.voiceSeconds,
+      preferredVoice: local.preferredVoice ?? cloudProgress?.preferred_voice,
+    };
+  }
+
+  // 2. Otherwise cloud is fresher (e.g. read on another device!) -> adopt cloud & align local cleanly
+  if (cloudPage !== null) {
+    const adopted: UnifiedReadingPosition = {
+      page: cloudPage,
+      percent: cloudProgress?.current_percent,
+      sentence: Math.max(0, Math.round(cloudProgress?.current_sentence ?? 0)),
+      word:
+        typeof cloudProgress?.current_word === "number"
+          ? Math.max(0, Math.round(cloudProgress.current_word))
+          : null,
+      voiceSeconds: Math.max(0, cloudProgress?.current_voice_seconds ?? 0),
+      preferredVoice: cloudProgress?.preferred_voice,
+      source: "manual",
+      updatedAt: cloudMs || Date.now(),
+      dirty: false,
+    };
+    writeLocalPosition(userId, bookId, adopted);
+    const key = progressId(userId, bookId);
+    const existing = activePositions.get(key);
+    if (!existing || !existing.pos.dirty) {
+      activePositions.set(key, {
+        userId,
+        bookId,
+        pos: adopted,
+        pendingMinutesDelta: 0,
+        timer: null,
+        inFlight: false,
+        retryCount: 0,
+      });
+    }
+    return {
+      page: adopted.page,
+      sentence: adopted.sentence,
+      word: adopted.word,
+      voiceSeconds: adopted.voiceSeconds,
+      preferredVoice: adopted.preferredVoice,
+    };
+  }
+
+  return {
+    page: 1,
+    sentence: 0,
+    word: null,
+    voiceSeconds: 0,
+    preferredVoice: cloudProgress?.preferred_voice,
   };
 }
 

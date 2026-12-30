@@ -274,14 +274,20 @@ export function LiquidReader({
   const pageElsRef = useRef<Map<number, HTMLElement>>(new Map());
   const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
   const topSentinelRef = useRef<HTMLDivElement | null>(null);
-  const programmaticScrollUntilRef = useRef<number>(Date.now() + 900);
-  const initialAnchoredRef = useRef<boolean>(false);
+  const programmaticScrollUntilRef = useRef<number>(
+    currentPage > 1 ? Date.now() + 1200 : 0,
+  );
+  const initialAnchoredRef = useRef<boolean>(currentPage <= 1);
   const pendingScrollTargetRef = useRef<{
     page: number;
     sentenceIndex?: number | null;
     pulse?: boolean;
     smooth?: boolean;
-  } | null>({ page: currentPage, sentenceIndex: null, pulse: false, smooth: false });
+  } | null>(
+    currentPage > 1
+      ? { page: currentPage, sentenceIndex: null, pulse: false, smooth: false }
+      : null,
+  );
   const lastReportedPageRef = useRef<number>(currentPage);
   const lastJumpSeqRef = useRef<number>(jumpSignal?.seq ?? 0);
   const lastLocateSeqRef = useRef<number>(locateSignal?.seq ?? 0);
@@ -506,36 +512,48 @@ export function LiquidReader({
     return () => io.disconnect();
   }, [windowEnd, numPages]);
 
-  // Track which page the user is actively reading as they scroll through Liquid Mode
+  // Track exact page under the reading line (32% down viewport) on scroll — 100% immune to short vs. tall pages!
   useEffect(() => {
-    const visibleRatios = new Map<number, number>();
-    const io = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          const pg = Number((e.target as HTMLElement).dataset.liquidPage);
-          if (!Number.isFinite(pg)) continue;
-          if (e.isIntersecting) visibleRatios.set(pg, e.intersectionRatio);
-          else visibleRatios.delete(pg);
-        }
-        if (Date.now() < programmaticScrollUntilRef.current) return;
-        let bestPg: number | null = null;
-        let bestRatio = -1;
-        visibleRatios.forEach((ratio, pg) => {
-          if (ratio > bestRatio) {
-            bestRatio = ratio;
-            bestPg = pg;
+    let raf = 0;
+    const detectVisiblePage = () => {
+      raf = 0;
+      if (
+        !initialAnchoredRef.current ||
+        pendingScrollTargetRef.current !== null ||
+        Date.now() < programmaticScrollUntilRef.current
+      ) {
+        return;
+      }
+      const anchorY = window.innerHeight * 0.32;
+      let chosenPg: number | null = null;
+      let bestDist = Infinity;
+      pageElsRef.current.forEach((el, pg) => {
+        const r = el.getBoundingClientRect();
+        if (r.height <= 0) return;
+        if (r.top <= anchorY && r.bottom >= anchorY) {
+          chosenPg = pg;
+          bestDist = -1;
+        } else if (bestDist >= 0) {
+          const d = r.top > anchorY ? r.top - anchorY : anchorY - r.bottom;
+          if (d < bestDist) {
+            bestDist = d;
+            chosenPg = pg;
           }
-        });
-        if (bestPg !== null && bestPg !== lastReportedPageRef.current) {
-          lastReportedPageRef.current = bestPg;
-          onVisiblePageChange(bestPg);
         }
-      },
-      { threshold: [0.1, 0.3, 0.55, 0.8], rootMargin: "-14% 0px -30% 0px" },
-    );
-
-    pageElsRef.current.forEach((el) => io.observe(el));
-    return () => io.disconnect();
+      });
+      if (chosenPg !== null && chosenPg !== lastReportedPageRef.current) {
+        lastReportedPageRef.current = chosenPg;
+        onVisiblePageChange(chosenPg);
+      }
+    };
+    const onScroll = () => {
+      if (!raf) raf = requestAnimationFrame(detectVisiblePage);
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (raf) cancelAnimationFrame(raf);
+    };
   }, [windowStart, windowEnd, onVisiblePageChange]);
 
   // Auto-scroll spoken sentence smoothly into view in Liquid Mode
