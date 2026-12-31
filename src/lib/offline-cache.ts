@@ -154,7 +154,7 @@ export interface StudioTtsClipResult {
 
 // Hot in-memory LRU cache (0ms hit — skips IndexedDB roundtrip for rolling advance buffer!)
 const MEMORY_TTS_CACHE = new Map<string, StudioTtsClipResult>();
-const MAX_MEMORY_TTS_CLIPS = 90;
+const MAX_MEMORY_TTS_CLIPS = 140;
 // Deduplicate concurrent network fetches so active playback joins an in-flight prefetch seamlessly!
 const INFLIGHT_TTS_MAP = new Map<string, Promise<StudioTtsClipResult>>();
 
@@ -257,7 +257,7 @@ export async function fetchOrCacheStudioTts(opts: {
     // Enforce a hard network timeout so mobile cellular drops can NEVER hang voice loading forever.
     // Note: intentionally NOT tied to a single caller's AbortSignal so an in-flight prefetch can
     // complete and serve playCursor immediately instead of throwing away 90% completed work!
-    const timeoutMs = opts.timeoutMs ?? 15_000;
+    const timeoutMs = opts.timeoutMs ?? 26_000;
     const ctrl = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {

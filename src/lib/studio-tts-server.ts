@@ -64,17 +64,19 @@ export async function synthesizeWithFallback(opts: {
   const speed = Math.max(0.5, Math.min(2.25, Number(opts.speed || 1.0)));
 
   // 1. Primary: Free Microsoft Edge Neural TTS (13 accents incl. Ezinne & Abeo + exact WordBoundary)
-  // Keep Edge strictly within a fast total budget (~10s normal / ~6s fastFailover) so Google TTS
-  // and AWS Polly fallbacks actually execute well before the client's 15-18s request timeout!
+  // Activity-reset idle timeout ensures actively streaming deep chunks (28-36s audio) are NEVER
+  // killed mid-stream, while hung/unreachable sockets fail fast in ~6s so Google/Polly failover runs cleanly.
   let edgeErrMsg = "";
   try {
     const res = await synthesizeStudioNeural({
       text: opts.text,
       voiceId: voiceInfo.id,
       speed,
-      maxAttempts: opts.fastFailover ? 1 : 2,
-      timeoutMs: opts.fastFailover ? 5_500 : 6_000,
-      totalBudgetMs: opts.fastFailover ? 6_000 : 10_500,
+      maxAttempts: opts.fastFailover ? 1 : 3,
+      connectTimeoutMs: opts.fastFailover ? 5_000 : 6_000,
+      idleTimeoutMs: opts.fastFailover ? 5_500 : 6_000,
+      maxStreamMs: opts.fastFailover ? 10_000 : 18_000,
+      totalBudgetMs: opts.fastFailover ? 10_500 : 21_000,
     });
     return { ...res, engine: "edge" };
   } catch (err) {

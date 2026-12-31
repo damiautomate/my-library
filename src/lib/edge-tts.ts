@@ -371,7 +371,10 @@ function runSingleEdgeStream(opts: {
   spokenText: string;
   edgeVoice: string;
   rateStr: string;
-  timeoutMs: number;
+  connectTimeoutMs: number;
+  idleTimeoutMs: number;
+  maxStreamMs: number;
+  minExpectedWords?: number;
 }): Promise<{ mp3: Buffer; events: RawWordEvent[] }> {
   return new Promise((resolve, reject) => {
     const connId = crypto.randomUUID().replace(/-/g, "");
@@ -383,6 +386,7 @@ function runSingleEdgeStream(opts: {
       `&ConnectionId=${connId}&Sec-MS-GEC=${gec}&Sec-MS-GEC-Version=${SEC_MS_GEC_VERSION}`;
 
     let settled = false;
+    let turnEndReceived = false;
     const audioChunks: Buffer[] = [];
     const events: RawWordEvent[] = [];
 
@@ -393,18 +397,16 @@ function runSingleEdgeStream(opts: {
       family: 4, // IPv4 hardening matching Chapter Reader Studio
     } as tls.ConnectionOptions);
 
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        socket.destroy();
-        reject(new Error("Edge TTS connection timed out"));
-      }
-    }, opts.timeoutMs);
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let maxStreamTimer: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (err?: Error, res?: { mp3: Buffer; events: RawWordEvent[] }) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (connectTimer) clearTimeout(connectTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      if (maxStreamTimer) clearTimeout(maxStreamTimer);
       try {
         socket.end(encodeWsControlFrame(0x8));
       } catch {}
@@ -412,6 +414,24 @@ function runSingleEdgeStream(opts: {
       if (err) reject(err);
       else if (res) resolve(res);
     };
+
+    const resetIdleTimer = () => {
+      if (settled) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        finish(new Error("Edge TTS stream stalled (idle timeout)"));
+      }, opts.idleTimeoutMs);
+    };
+
+    // 1. Connect/upgrade timeout: fails fast if TLS/WS handshake stalls
+    connectTimer = setTimeout(() => {
+      finish(new Error("Edge TTS connection handshake timed out"));
+    }, opts.connectTimeoutMs);
+
+    // 2. Absolute safety ceiling: protects against slow-drip sockets without killing healthy streams
+    maxStreamTimer = setTimeout(() => {
+      finish(new Error("Edge TTS stream exceeded max duration ceiling"));
+    }, opts.maxStreamMs);
 
     socket.on("error", (err) => finish(err));
 
@@ -466,6 +486,7 @@ function runSingleEdgeStream(opts: {
             }
           } catch {}
         } else if (headerStr.includes("Path:turn.end")) {
+          turnEndReceived = true;
           const mp3 = Buffer.concat(audioChunks);
           if (mp3.length === 0) {
             finish(new Error("Edge TTS returned empty audio stream"));
@@ -489,14 +510,20 @@ function runSingleEdgeStream(opts: {
         // PING -> PONG
         socket.write(encodeWsControlFrame(0xa, data));
       } else if (opcode === 0x8) {
-        // CLOSE
+        // CLOSE — guard against mid-sentence truncated streams
         const mp3 = Buffer.concat(audioChunks);
-        if (mp3.length > 0) finish(undefined, { mp3, events });
+        const minWords = opts.minExpectedWords ?? 0;
+        const seemsComplete =
+          turnEndReceived ||
+          (mp3.length > 0 && (minWords <= 4 || events.length >= Math.floor(minWords * 0.75)));
+        if (seemsComplete && mp3.length > 0) finish(undefined, { mp3, events });
         else finish(new Error("Edge TTS WebSocket closed before turn.end"));
       }
     };
 
     socket.on("data", (chunk: Buffer) => {
+      // Activity-reset idle watchdog: actively streaming audio is NEVER killed mid-stream!
+      if (upgraded) resetIdleTimer();
       buf = Buffer.concat([buf, chunk]);
 
       if (!upgraded) {
@@ -517,6 +544,11 @@ function runSingleEdgeStream(opts: {
           return;
         }
         upgraded = true;
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = null;
+        }
+        resetIdleTimer();
 
         // Send speech.config + SSML request
         const ts = edgeTimestamp();
@@ -604,7 +636,11 @@ function runSingleEdgeStream(opts: {
     socket.on("end", () => {
       if (!settled) {
         const mp3 = Buffer.concat(audioChunks);
-        if (mp3.length > 0) finish(undefined, { mp3, events });
+        const minWords = opts.minExpectedWords ?? 0;
+        const seemsComplete =
+          turnEndReceived ||
+          (mp3.length > 0 && (minWords <= 4 || events.length >= Math.floor(minWords * 0.75)));
+        if (seemsComplete && mp3.length > 0) finish(undefined, { mp3, events });
         else finish(new Error("Edge TTS socket ended prematurely"));
       }
     });
@@ -697,6 +733,9 @@ export async function synthesizeStudioNeural(opts: {
   speed?: number;
   maxAttempts?: number;
   timeoutMs?: number;
+  connectTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  maxStreamMs?: number;
   totalBudgetMs?: number;
 }): Promise<StudioSynthesisResult> {
   const voiceInfo = normalizeStudioVoice(opts.voiceId);
@@ -717,6 +756,9 @@ export async function synthesizeStudioNeural(opts: {
 
   const cached = SERVER_TTS_CACHE.get(cacheKey);
   if (cached) {
+    // Refresh LRU order on cache hit
+    SERVER_TTS_CACHE.delete(cacheKey);
+    SERVER_TTS_CACHE.set(cacheKey, cached);
     return {
       ...cached,
       voiceId: voiceInfo.id,
@@ -728,22 +770,27 @@ export async function synthesizeStudioNeural(opts: {
   // (AndrewMultilingual has a noticeably different timbre/cadence than AndrewNeural).
   const attempts = Math.max(1, Math.min(5, Number(opts.maxAttempts || 3)));
   const startedAt = Date.now();
-  const budgetMs = opts.totalBudgetMs ?? 12_000;
+  const budgetMs = opts.totalBudgetMs ?? 21_000;
+  const baseConnectMs = opts.connectTimeoutMs ?? opts.timeoutMs ?? 6_500;
+  const baseIdleMs = opts.idleTimeoutMs ?? opts.timeoutMs ?? 6_000;
+  const baseMaxStreamMs = opts.maxStreamMs ?? Math.max(18_000, opts.timeoutMs ?? 18_000);
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     const remainingMs = budgetMs - (Date.now() - startedAt);
-    if (attempt > 0 && remainingMs < 1_500) break;
-    const perAttemptTimeout = Math.max(
-      2_000,
-      Math.min(opts.timeoutMs ?? (attempt === 0 ? 6_000 : 7_000), remainingMs),
-    );
+    if (attempt > 0 && remainingMs < 2_500) break;
+    const connectTimeoutMs = Math.max(2_500, Math.min(baseConnectMs, remainingMs));
+    const idleTimeoutMs = Math.max(2_500, Math.min(baseIdleMs, remainingMs));
+    const maxStreamMs = Math.max(3_500, Math.min(baseMaxStreamMs, remainingMs));
     const tryEdgeVoice = voiceInfo.edgeVoice;
     try {
       const { mp3, events } = await runSingleEdgeStream({
         spokenText,
         edgeVoice: tryEdgeVoice,
         rateStr,
-        timeoutMs: perAttemptTimeout,
+        connectTimeoutMs,
+        idleTimeoutMs,
+        maxStreamMs,
+        minExpectedWords: displayWords.length,
       });
       const estBytesDur = mp3.length / MP3_BYTES_PER_SEC;
       const lastEvDur =

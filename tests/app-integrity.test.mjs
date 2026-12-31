@@ -1666,6 +1666,29 @@ test("AuthContext snapshot classifier, WhatsApp index fallback, webhook lookup r
   }
 });
 
+test("Studio Neural TTS advance buffering invariants (singleton pump, idle-reset timeout, mobile visibility)", () => {
+  const edgeTts = fs.readFileSync(path.resolve("src/lib/edge-tts.ts"), "utf8");
+  assert.match(edgeTts, /resetIdleTimer/, "Edge TTS must reset an idle watchdog on incoming data packets instead of hard wall-clock killing healthy streams");
+  assert.match(edgeTts, /connectTimeoutMs/, "Edge TTS must separate connect/handshake timeout from stream duration");
+  assert.match(edgeTts, /turnEndReceived/, "Edge TTS must guard against accepting truncated audio before turn.end");
+
+  const ttsServer = fs.readFileSync(path.resolve("src/lib/studio-tts-server.ts"), "utf8");
+  assert.match(ttsServer, /idleTimeoutMs/, "studio-tts-server must pass idleTimeoutMs to synthesizeStudioNeural");
+  assert.match(ttsServer, /maxStreamMs/, "studio-tts-server must pass maxStreamMs ceiling to synthesizeStudioNeural");
+
+  const studioPlayer = fs.readFileSync(path.resolve("src/components/audio/StudioNeuralPlayer.tsx"), "utf8");
+  assert.match(studioPlayer, /pumpRunningGenRef/, "StudioNeuralPlayer must enforce a singleton rolling buffer pump per generation to prevent worker storms");
+  assert.match(studioPlayer, /failedCooldownRef/, "StudioNeuralPlayer must auto-retry transient missed chunks after cooldown instead of leaving permanent gaps");
+  assert.match(studioPlayer, /activeChunk\.nextTier/, "Fast-resume must preserve activeChunk.nextTier so pausing during Chunk #0 still hits warm Chunk #1");
+  assert.match(studioPlayer, /addEventListener\("online"/, "StudioNeuralPlayer must auto-heal buffered gaps on browser online reconnect");
+
+  const audioProvider = fs.readFileSync(path.resolve("src/components/audio/BookAudioProvider.tsx"), "utf8");
+  const bufBlockStart = audioProvider.indexOf("studioState.bufferedAheadSec >= 5");
+  assert.ok(bufBlockStart > 0);
+  const bufBlock = audioProvider.slice(bufBlockStart, bufBlockStart + 500);
+  assert.equal(/className="[^"]*\bhidden\b[^"]*sm:inline-flex/.test(bufBlock), false, "Live buffer pill must stay visible on mobile (<640px)");
+});
+
 // Restore fetch at the end
 test.after(() => {
   globalThis.fetch = origFetch;

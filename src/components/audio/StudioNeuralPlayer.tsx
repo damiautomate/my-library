@@ -151,12 +151,25 @@ interface PackedWebChunk {
   text: string;
   voice: string;
   speakerRole: "A" | "B";
+  tier: "cold" | "warm" | "deep";
+  nextTier: "warm" | "deep";
   tokenMap: PackedTokenTarget[];
   sentencesByPage: Map<number, StudioSentence[]>;
   startPage: number;
   startSent: number;
   nextCursor: { page: number; sent: number } | null;
   sentenceCount: number;
+}
+
+interface RollingBufferTarget {
+  m: StudioPdfModel;
+  nextCursor: { page: number; sent: number } | null;
+  soloVoice: string;
+  speed: number;
+  duo: DuoConfig;
+  bufGen: number;
+  firstTier: "warm" | "deep";
+  targetKey: string;
 }
 
 function normWordTok(w: string): string {
@@ -238,7 +251,21 @@ export function StudioNeuralPlayer({
   } | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const bufferGenRef = useRef(0);
-  const activeRollingCursorKeyRef = useRef<string | null>(null);
+  const bufferTargetRef = useRef<RollingBufferTarget | null>(null);
+  const bufferPlanRef = useRef<{
+    targetKey: string;
+    bufGen: number;
+    speed: number;
+    chunks: PackedWebChunk[];
+  } | null>(null);
+  const planInflightRef = useRef<{
+    targetKey: string;
+    promise: Promise<PackedWebChunk[]>;
+  } | null>(null);
+  const pumpRunningGenRef = useRef<number>(-1);
+  const failedCooldownRef = useRef<Map<string, { until: number; strikes: number }>>(
+    new Map(),
+  );
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const lastAudioTimeRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const activeStartsRef = useRef<number[]>([]);
@@ -573,9 +600,13 @@ export function StudioNeuralPlayer({
       setPlaying(false);
       setLoadingClip(false);
 
-      // Abort active foreground fetch & stop rolling prefetch queue
+      // Abort active foreground fetch & stop rolling prefetch pump cleanly
       bufferGenRef.current += 1;
-      activeRollingCursorKeyRef.current = null;
+      bufferTargetRef.current = null;
+      bufferPlanRef.current = null;
+      planInflightRef.current = null;
+      pumpRunningGenRef.current = -1;
+      failedCooldownRef.current.clear();
       try {
         fetchAbortRef.current?.abort();
         fetchAbortRef.current = null;
@@ -699,10 +730,10 @@ export function StudioNeuralPlayer({
 
   /**
    * Pack consecutive same-speaker sentences (even across page turns!) into smooth
-   * multi-sentence audiobook chunks (matching Desktop Chapter Reader Studio).
-   * - cold: ~20-34 words (~8-11s audio) for instant start
-   * - warm: ~56-80 words (~22-28s audio)
-   * - deep: ~88-118 words (~32-44s audio per chunk -> 3.5 to 5+ MINUTES buffered ahead!)
+   * multi-sentence audiobook chunks tuned for fast serverless Edge Neural synthesis:
+   * - cold: ~16-26 words (~7-9s audio) for near-instant startup
+   * - warm: ~46-66 words (~18-25s audio) so Chunk #1 finishes well before Cold ends
+   * - deep: ~72-96 words (~28-36s audio per chunk -> 12 lookahead chunks = 5.5 to 7 MINUTES buffered!)
    */
   const packWebChunk = useCallback(
     async (
@@ -714,7 +745,7 @@ export function StudioNeuralPlayer({
       tier: "cold" | "warm" | "deep",
     ): Promise<PackedWebChunk | null> => {
       const [targetWords, maxWords] =
-        tier === "cold" ? [20, 34] : tier === "warm" ? [56, 80] : [88, 118];
+        tier === "cold" ? [16, 26] : tier === "warm" ? [46, 66] : [72, 96];
 
       let pg = Math.max(1, Math.min(startPage, m.numPages));
       let si = Math.max(0, startSent);
@@ -803,6 +834,8 @@ export function StudioNeuralPlayer({
         text: partsText.join(" "),
         voice: firstSpeaker.voiceId,
         speakerRole: firstSpeaker.role,
+        tier,
+        nextTier: tier === "cold" ? "warm" : "deep",
         tokenMap,
         sentencesByPage,
         startPage: startPgResolved,
@@ -839,8 +872,109 @@ export function StudioNeuralPlayer({
     [],
   );
 
-  // 2-Worker Parallel Multi-Sentence Lookahead Engine (10 deep packed chunks = 5 to 7 MINUTES buffered!)
-  // CRITICAL: `firstTier` MUST match `advanceAfterFinish`'s exact next tier so every single chunk is a 100% cache hit!
+  // Recompute live buffered seconds + standby Blob URL strictly from the LATEST active plan (never stale closures!)
+  const recomputeBufferTelemetryAndStandby = useCallback(() => {
+    const plan = bufferPlanRef.current;
+    const target = bufferTargetRef.current;
+    if (
+      !plan ||
+      !target ||
+      plan.bufGen !== bufferGenRef.current ||
+      plan.targetKey !== target.targetKey
+    ) {
+      return;
+    }
+    const el = audioRef.current;
+    const remCurrent =
+      playingRef.current && el && Number.isFinite(el.duration) && el.duration > 0
+        ? Math.max(0, el.duration - (el.currentTime || 0))
+        : 0;
+    let sec = remCurrent;
+    let sentCnt = 0;
+    for (const ch of plan.chunks) {
+      const hit = peekMemoryTtsClip(ch.voice, plan.speed, ch.text);
+      if (!hit) break;
+      sec += hit.duration;
+      sentCnt += ch.sentenceCount;
+    }
+    setBufferedAheadSec(Math.round(sec));
+    setBufferedSentences(sentCnt);
+    if (plan.chunks[0]) {
+      primeStandbyAudio(plan.chunks[0], plan.speed);
+    }
+  }, [primeStandbyAudio]);
+
+  // Pack the next 12 chunks (~5.5 to 7 minutes!) for the current rolling target, deduplicated across workers
+  const ensurePlanForTarget = useCallback(
+    async (target: RollingBufferTarget): Promise<PackedWebChunk[]> => {
+      if (target.bufGen !== bufferGenRef.current || !target.nextCursor) return [];
+      if (
+        bufferPlanRef.current &&
+        bufferPlanRef.current.targetKey === target.targetKey &&
+        bufferPlanRef.current.bufGen === target.bufGen
+      ) {
+        return bufferPlanRef.current.chunks;
+      }
+      if (planInflightRef.current?.targetKey === target.targetKey) {
+        return planInflightRef.current.promise;
+      }
+
+      const LOOKAHEAD_CHUNKS = 12;
+      const work = (async (): Promise<PackedWebChunk[]> => {
+        const chunks: PackedWebChunk[] = [];
+        let cur: { page: number; sent: number } | null = target.nextCursor;
+        const chEnd = target.nextCursor
+          ? getChapterEndPage(target.nextCursor.page, target.m.numPages)
+          : Infinity;
+
+        for (let k = 0; k < LOOKAHEAD_CHUNKS && cur; k++) {
+          if (target.bufGen !== bufferGenRef.current) return [];
+          if (bufferTargetRef.current?.targetKey !== target.targetKey) return [];
+          if (!continuousChapterRef.current && cur.page >= chEnd) break;
+          // Exact tier alignment with advanceAfterFinish: k===0 uses `firstTier`, all subsequent chunks use "deep"!
+          const tier: "warm" | "deep" = k === 0 ? target.firstTier : "deep";
+          const packed = await packWebChunk(
+            target.m,
+            cur.page,
+            cur.sent,
+            target.soloVoice,
+            target.duo,
+            tier,
+          );
+          if (!packed) break;
+          chunks.push(packed);
+          cur = packed.nextCursor;
+        }
+
+        if (
+          target.bufGen === bufferGenRef.current &&
+          bufferTargetRef.current?.targetKey === target.targetKey
+        ) {
+          bufferPlanRef.current = {
+            targetKey: target.targetKey,
+            bufGen: target.bufGen,
+            speed: target.speed,
+            chunks,
+          };
+          recomputeBufferTelemetryAndStandby();
+        }
+        return chunks;
+      })();
+
+      planInflightRef.current = { targetKey: target.targetKey, promise: work };
+      work.finally(() => {
+        if (planInflightRef.current?.promise === work) {
+          planInflightRef.current = null;
+        }
+      });
+      return work;
+    },
+    [getChapterEndPage, packWebChunk, recomputeBufferTelemetryAndStandby],
+  );
+
+  // Singleton Self-Healing 2-Worker Rolling Buffer Pump (12 deep packed chunks = 5.5 to 7 MINUTES buffered!)
+  // Guarantees at most ONE pump (2 controlled workers max) runs per bufGen, strictly fills earliest gaps
+  // first (k=0, 1, 2...), auto-retries transient misses after cooldown, and NEVER overwrites standby with stale chunks!
   const kickRollingBuffer = useCallback(
     (
       m: StudioPdfModel,
@@ -851,136 +985,268 @@ export function StudioNeuralPlayer({
       myBufGen: number,
       firstTier: "warm" | "deep",
     ) => {
+      if (myBufGen !== bufferGenRef.current) return;
       if (!nextCursor) {
+        bufferTargetRef.current = null;
+        bufferPlanRef.current = null;
         setBufferedAheadSec(0);
         setBufferedSentences(0);
         return;
       }
-      const rollingKey = `${myBufGen}:${nextCursor.page}:${nextCursor.sent}:${firstTier}:${soloVoice}:${activeSpeed}:${activeDuo.enabled ? `${activeDuo.hostA}-${activeDuo.hostB}-${activeDuo.cadence}` : "solo"}`;
-      if (activeRollingCursorKeyRef.current === rollingKey) return;
-      activeRollingCursorKeyRef.current = rollingKey;
 
-      const LOOKAHEAD_CHUNKS = 10;
+      const targetKey = `${myBufGen}:${nextCursor.page}:${nextCursor.sent}:${firstTier}:${soloVoice}:${activeSpeed}:${activeDuo.enabled ? `${activeDuo.hostA}-${activeDuo.hostB}-${activeDuo.cadence}` : "solo"}`;
+      const target: RollingBufferTarget = {
+        m,
+        nextCursor,
+        soloVoice,
+        speed: activeSpeed,
+        duo: activeDuo,
+        bufGen: myBufGen,
+        firstTier,
+        targetKey,
+      };
+
+      const changed = bufferTargetRef.current?.targetKey !== targetKey;
+      bufferTargetRef.current = target;
+      if (changed) {
+        // Immediately refresh lookahead plan so standbyReadyRef & telemetry advance in <2ms!
+        void ensurePlanForTarget(target);
+      } else {
+        recomputeBufferTelemetryAndStandby();
+      }
+
+      // SINGLETON GUARD: if a pump is already active for this bufGen, it dynamically reads the updated
+      // `bufferTargetRef.current` on its next tick — eliminating multi-chunk worker storms!
+      if (pumpRunningGenRef.current === myBufGen) return;
+      pumpRunningGenRef.current = myBufGen;
+
       const PREFETCH_CONCURRENCY = 2;
+      const MAX_RETRY_STRIKES = 6;
+      const inPumpKeys = new Set<string>();
+      let waitingForRetry = false;
 
       void (async () => {
-        const chunks: PackedWebChunk[] = [];
-        let cur: { page: number; sent: number } | null = nextCursor;
-        const chEnd = getChapterEndPage(nextCursor.page, m.numPages);
-
-        for (let k = 0; k < LOOKAHEAD_CHUNKS && cur; k++) {
-          if (myBufGen !== bufferGenRef.current) return;
-          if (!continuousChapterRef.current && cur.page >= chEnd) break;
-          // Exact tier alignment with advanceAfterFinish: k===0 uses `firstTier`, all subsequent chunks use "deep"!
-          const tier: "warm" | "deep" = k === 0 ? firstTier : "deep";
-          const packed = await packWebChunk(
-            m,
-            cur.page,
-            cur.sent,
-            soloVoice,
-            activeDuo,
-            tier,
-          );
-          if (!packed) break;
-          chunks.push(packed);
-          cur = packed.nextCursor;
-        }
-
-        if (myBufGen !== bufferGenRef.current || chunks.length === 0) return;
-
-        const updateTelemetryAndStandby = () => {
-          if (myBufGen !== bufferGenRef.current) return;
-          const el = audioRef.current;
-          const remCurrent =
-            el && Number.isFinite(el.duration) && el.duration > 0
-              ? Math.max(0, el.duration - (el.currentTime || 0))
-              : 0;
-          let sec = remCurrent;
-          let sentCnt = 0;
-          for (const ch of chunks) {
-            const hit = peekMemoryTtsClip(ch.voice, activeSpeed, ch.text);
-            if (!hit) break;
-            sec += hit.duration;
-            sentCnt += ch.sentenceCount;
-          }
-          setBufferedAheadSec(Math.round(sec));
-          setBufferedSentences(sentCnt);
-          if (chunks[0]) {
-            primeStandbyAudio(chunks[0], activeSpeed);
-          }
-        };
-
-        updateTelemetryAndStandby();
-
-        const queue = chunks.filter(
-          (ch) =>
-            !peekMemoryTtsClip(ch.voice, activeSpeed, ch.text) &&
-            !isInflightTtsClip(ch.voice, activeSpeed, ch.text),
-        );
-        if (queue.length === 0) return;
-
         let idTok: string | null = null;
         try {
           idTok = await idTokenGetter(false);
         } catch {}
-        if (myBufGen !== bufferGenRef.current) return;
 
-        let cursor = 0;
-        const runWorker = async (workerIdx: number) => {
-          // Gentle stagger avoids simultaneous Edge TTS TLS bursts from Vercel serverless
-          if (workerIdx > 0) {
-            await new Promise((r) => setTimeout(r, 280 * workerIdx));
+        const pickNextChunk = async (): Promise<
+          | { kind: "work"; chunk: PackedWebChunk; speed: number; key: string }
+          | { kind: "wait"; delayMs: number }
+          | { kind: "done" }
+        > => {
+          if (myBufGen !== bufferGenRef.current) return { kind: "done" };
+          const curTarget = bufferTargetRef.current;
+          if (!curTarget || curTarget.bufGen !== myBufGen || !curTarget.nextCursor) {
+            return { kind: "done" };
           }
-          while (cursor < queue.length) {
-            if (myBufGen !== bufferGenRef.current) return;
-            const item = queue[cursor++];
-            if (!item) return;
-            if (peekMemoryTtsClip(item.voice, activeSpeed, item.text)) {
-              updateTelemetryAndStandby();
+          const chunks = await ensurePlanForTarget(curTarget);
+          if (myBufGen !== bufferGenRef.current) return { kind: "done" };
+          if (bufferTargetRef.current?.targetKey !== curTarget.targetKey) {
+            return { kind: "wait", delayMs: 25 };
+          }
+
+          const now = Date.now();
+          let earliestRetryAt = Infinity;
+
+          // Strict sequential priority: ALWAYS fill k=0, then k=1, then k=2... first!
+          for (const ch of chunks) {
+            const key = `${ch.voice}|${curTarget.speed.toFixed(2)}|${ch.text}`;
+            if (peekMemoryTtsClip(ch.voice, curTarget.speed, ch.text)) continue;
+            if (inPumpKeys.has(key) || isInflightTtsClip(ch.voice, curTarget.speed, ch.text)) {
               continue;
             }
-            for (let attempt = 0; attempt < 3; attempt++) {
-              if (myBufGen !== bufferGenRef.current) return;
+            const cd = failedCooldownRef.current.get(key);
+            if (cd && cd.until > now) {
+              if (cd.strikes < MAX_RETRY_STRIKES && cd.until < earliestRetryAt) {
+                earliestRetryAt = cd.until;
+              }
+              continue;
+            }
+            if (cd && cd.strikes >= MAX_RETRY_STRIKES) {
+              continue;
+            }
+            // Claim synchronously before yielding so sibling worker never duplicates this chunk!
+            inPumpKeys.add(key);
+            return { kind: "work", chunk: ch, speed: curTarget.speed, key };
+          }
+
+          if (Number.isFinite(earliestRetryAt)) {
+            return {
+              kind: "wait",
+              delayMs: Math.max(250, Math.min(4_500, earliestRetryAt - now + 60)),
+            };
+          }
+          return { kind: "done" };
+        };
+
+        const runWorker = async (workerIdx: number) => {
+          // Gentle stagger lets worker #0 secure Chunk #0/#1 first without simultaneous TLS bursts
+          if (workerIdx > 0) {
+            await new Promise((r) => setTimeout(r, 320 * workerIdx));
+          }
+          while (myBufGen === bufferGenRef.current) {
+            const task = await pickNextChunk();
+            if (myBufGen !== bufferGenRef.current) return;
+            if (task.kind === "done") return;
+            if (task.kind === "wait") {
+              // Only one worker sleeps on retry cooldowns; sibling worker exits cleanly
+              if (waitingForRetry) return;
+              waitingForRetry = true;
               try {
-                await fetchOrCacheStudioTts({
-                  text: item.text,
-                  voice: item.voice,
-                  speed: activeSpeed,
-                  idToken: idTok,
-                  bookId: book.id,
-                  timeoutMs: 18_000,
-                });
-                updateTelemetryAndStandby();
-                // Calm 160ms breathing gap keeps Edge TTS fast and rate-limit free
-                await new Promise((r) => setTimeout(r, 160));
-                break;
-              } catch (err) {
-                const status = (err as { status?: number })?.status;
-                if (status === 401) {
-                  try {
-                    idTok = await idTokenGetter(true);
-                  } catch {}
-                }
-                if (attempt < 2) {
-                  await new Promise((r) => setTimeout(r, 550 * (attempt + 1)));
+                await new Promise((r) => setTimeout(r, task.delayMs));
+              } finally {
+                waitingForRetry = false;
+              }
+              continue;
+            }
+
+            const { chunk: item, speed: itemSpeed, key } = task;
+            let ok = false;
+            try {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                if (myBufGen !== bufferGenRef.current) return;
+                try {
+                  await fetchOrCacheStudioTts({
+                    text: item.text,
+                    voice: item.voice,
+                    speed: itemSpeed,
+                    idToken: idTok,
+                    bookId: book.id,
+                    timeoutMs: 26_000,
+                  });
+                  failedCooldownRef.current.delete(key);
+                  ok = true;
+                  break;
+                } catch (err) {
+                  const status = (err as { status?: number })?.status;
+                  if (status === 401) {
+                    try {
+                      idTok = await idTokenGetter(true);
+                    } catch {}
+                  }
+                  if (attempt < 1 && myBufGen === bufferGenRef.current) {
+                    await new Promise((r) => setTimeout(r, 650));
+                  }
                 }
               }
+              if (!ok) {
+                const prev = failedCooldownRef.current.get(key);
+                const strikes = (prev?.strikes ?? 0) + 1;
+                const backoffMs = Math.min(18_000, 3_500 * strikes);
+                failedCooldownRef.current.set(key, {
+                  until: Date.now() + backoffMs,
+                  strikes,
+                });
+              }
+            } finally {
+              inPumpKeys.delete(key);
+              recomputeBufferTelemetryAndStandby();
+            }
+
+            // Calm 140ms breathing gap keeps Edge TTS fast and rate-limit free
+            if (myBufGen === bufferGenRef.current) {
+              await new Promise((r) => setTimeout(r, 140));
             }
           }
         };
 
-        await Promise.all(
-          Array.from(
-            { length: Math.min(PREFETCH_CONCURRENCY, queue.length) },
-            (_, idx) => runWorker(idx),
-          ),
-        );
+        try {
+          await Promise.all(
+            Array.from({ length: PREFETCH_CONCURRENCY }, (_, idx) => runWorker(idx)),
+          );
+        } finally {
+          if (pumpRunningGenRef.current === myBufGen) {
+            pumpRunningGenRef.current = -1;
+          }
+          // If target advanced right as the final worker exited, schedule a clean top-up pass
+          const latest = bufferTargetRef.current;
+          if (latest && latest.bufGen === myBufGen && myBufGen === bufferGenRef.current) {
+            const plan = bufferPlanRef.current;
+            const now = Date.now();
+            let retryDelay = 50;
+            let hasActionableGap = !plan || plan.targetKey !== latest.targetKey;
+            if (!hasActionableGap && plan) {
+              let earliestWait = Infinity;
+              for (const ch of plan.chunks) {
+                if (peekMemoryTtsClip(ch.voice, latest.speed, ch.text)) continue;
+                const cd = failedCooldownRef.current.get(
+                  `${ch.voice}|${latest.speed.toFixed(2)}|${ch.text}`,
+                );
+                if (!cd) {
+                  hasActionableGap = true;
+                  retryDelay = 50;
+                  break;
+                }
+                if (cd.strikes < MAX_RETRY_STRIKES) {
+                  hasActionableGap = true;
+                  earliestWait = Math.min(earliestWait, Math.max(80, cd.until - now + 60));
+                }
+              }
+              if (hasActionableGap && Number.isFinite(earliestWait)) {
+                retryDelay = Math.min(4_500, earliestWait);
+              }
+            }
+            if (hasActionableGap) {
+              window.setTimeout(() => {
+                const cur = bufferTargetRef.current;
+                if (cur && cur.bufGen === bufferGenRef.current) {
+                  kickRollingBuffer(
+                    cur.m,
+                    cur.nextCursor,
+                    cur.soloVoice,
+                    cur.speed,
+                    cur.duo,
+                    cur.bufGen,
+                    cur.firstTier,
+                  );
+                }
+              }, retryDelay);
+            }
+          }
+        }
       })();
     },
-    [book.id, getChapterEndPage, idTokenGetter, packWebChunk, primeStandbyAudio],
+    [
+      book.id,
+      ensurePlanForTarget,
+      idTokenGetter,
+      recomputeBufferTelemetryAndStandby,
+    ],
   );
 
-  // Quietly pre-warm Cold Chunk #0 + Warm Chunk #1 (~30-35s of audio!) as soon as book opens
+  // Keep bufferedAheadSec countdown live every 2s while actively playing
+  useEffect(() => {
+    if (!playing) return;
+    const id = window.setInterval(() => {
+      recomputeBufferTelemetryAndStandby();
+    }, 2_000);
+    return () => window.clearInterval(id);
+  }, [playing, recomputeBufferTelemetryAndStandby]);
+
+  // Auto-heal any failed prefetch gaps immediately when mobile/desktop regains network connectivity
+  useEffect(() => {
+    const onOnline = () => {
+      failedCooldownRef.current.clear();
+      const cur = bufferTargetRef.current;
+      if (playingRef.current && cur && cur.bufGen === bufferGenRef.current) {
+        kickRollingBuffer(
+          cur.m,
+          cur.nextCursor,
+          cur.soloVoice,
+          cur.speed,
+          cur.duo,
+          cur.bufGen,
+          cur.firstTier,
+        );
+      }
+    };
+    window.addEventListener("online", onOnline);
+    return () => window.removeEventListener("online", onOnline);
+  }, [kickRollingBuffer]);
+
+  // Quietly pre-warm Cold Chunk #0 + Warm Chunk #1 + Deep Chunk #2 (~55-65s of audio!) as soon as book opens
   useEffect(() => {
     if (!model || playing || !book.id) return;
     let cancelled = false;
@@ -990,53 +1256,38 @@ export function StudioNeuralPlayer({
           const duo = duoConfigRef.current;
           const solo = voiceIdRef.current;
           const spd = speedRef.current;
-          const ch0 = await packWebChunk(model, curPage, curSentIdx, solo, duo, "cold");
-          if (cancelled || !ch0) return;
           const idTok = await idTokenGetter(false);
           if (cancelled) return;
-          await fetchOrCacheStudioTts({
-            text: ch0.text,
-            voice: ch0.voice,
-            speed: spd,
-            idToken: idTok,
-            bookId: book.id,
-            timeoutMs: 16_000,
-          }).catch(() => {});
-          if (cancelled) return;
-          let totalSec = peekMemoryTtsClip(ch0.voice, spd, ch0.text)?.duration ?? 0;
-          let totalSents = totalSec > 0 ? ch0.sentenceCount : 0;
-          if (ch0.nextCursor) {
-            const ch1 = await packWebChunk(
-              model,
-              ch0.nextCursor.page,
-              ch0.nextCursor.sent,
-              solo,
-              duo,
-              "warm",
-            );
-            if (!cancelled && ch1) {
-              await fetchOrCacheStudioTts({
-                text: ch1.text,
-                voice: ch1.voice,
-                speed: spd,
-                idToken: idTok,
-                bookId: book.id,
-                timeoutMs: 16_000,
-              }).catch(() => {});
-              const h1 = peekMemoryTtsClip(ch1.voice, spd, ch1.text);
-              if (h1) {
-                totalSec += h1.duration;
-                totalSents += ch1.sentenceCount;
-              }
-            }
-          }
-          if (!cancelled && totalSec > 0) {
+
+          const tiers: Array<"cold" | "warm" | "deep"> = ["cold", "warm", "deep"];
+          let cur: { page: number; sent: number } | null = { page: curPage, sent: curSentIdx };
+          let totalSec = 0;
+          let totalSents = 0;
+
+          for (const tier of tiers) {
+            if (cancelled || !cur) break;
+            const ch = await packWebChunk(model, cur.page, cur.sent, solo, duo, tier);
+            if (cancelled || !ch) break;
+            await fetchOrCacheStudioTts({
+              text: ch.text,
+              voice: ch.voice,
+              speed: spd,
+              idToken: idTok,
+              bookId: book.id,
+              timeoutMs: 26_000,
+            }).catch(() => {});
+            if (cancelled) break;
+            const hit = peekMemoryTtsClip(ch.voice, spd, ch.text);
+            if (!hit) break;
+            totalSec += hit.duration;
+            totalSents += ch.sentenceCount;
             setBufferedAheadSec(Math.round(totalSec));
             setBufferedSentences(totalSents);
+            cur = ch.nextCursor;
           }
         } catch {}
       })();
-    }, 650);
+    }, 550);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -1069,7 +1320,11 @@ export function StudioNeuralPlayer({
       // NEVER kill our rolling advance buffer on normal sequential chunk-to-chunk advance!
       if (!isSeq) {
         bufferGenRef.current += 1;
-        activeRollingCursorKeyRef.current = null;
+        bufferTargetRef.current = null;
+        bufferPlanRef.current = null;
+        planInflightRef.current = null;
+        pumpRunningGenRef.current = -1;
+        failedCooldownRef.current.clear();
         if (standbyReadyRef.current) {
           try {
             URL.revokeObjectURL(standbyReadyRef.current.objUrl);
@@ -1189,7 +1444,7 @@ export function StudioNeuralPlayer({
       fetchAbortRef.current = mainAbort;
 
       const chEnd = getChapterEndPage(pg, m.numPages);
-      const nextTier: "warm" | "deep" = tier === "cold" ? "warm" : "deep";
+      const nextTier: "warm" | "deep" = chunk.nextTier;
 
       const advanceAfterFinish = async () => {
         if (myGen !== jobGenRef.current || !playingRef.current) return;
@@ -1237,7 +1492,7 @@ export function StudioNeuralPlayer({
               idToken,
               bookId: book.id,
               signal: mainAbort.signal,
-              timeoutMs: 18_000,
+              timeoutMs: 26_000,
             });
           } catch (err) {
             lastErr = err;
@@ -1772,9 +2027,10 @@ export function StudioNeuralPlayer({
           }
           el.muted = false;
           const resumeGen = jobGenRef.current;
-          // Rebuild advanceAfterFinish bound to current `resumeGen` & matching `"deep"` prefetch tier!
+          const resumeNextTier: "warm" | "deep" = activeChunk.nextTier;
+          // Rebuild advanceAfterFinish bound to current `resumeGen` & exact matching `resumeNextTier`!
           // (Without this, `stopPlayback` incremented `jobGenRef` so the old closure would see
-          // `myGen !== jobGenRef.current` and silently freeze at the end of the resumed chunk!)
+          // `myGen !== jobGenRef.current` and silently freeze, OR pausing during Chunk #0 would miss warm Chunk #1!)
           const resumeAdvance = async () => {
             if (resumeGen !== jobGenRef.current || !playingRef.current) return;
             const nxt = activeChunk.nextCursor;
@@ -1801,7 +2057,7 @@ export function StudioNeuralPlayer({
             loadedClipKeyRef.current = null;
             await playCursor(nxt.page, nxt.sent, {
               isSequentialAdvance: true,
-              chunkTier: "deep",
+              chunkTier: resumeNextTier,
             });
           };
           advanceAfterFinishRef.current = resumeAdvance;
@@ -1876,7 +2132,11 @@ export function StudioNeuralPlayer({
             const m = modelRef.current;
             if (m) {
               const myBufGen = ++bufferGenRef.current;
-              activeRollingCursorKeyRef.current = null;
+              bufferTargetRef.current = null;
+              bufferPlanRef.current = null;
+              planInflightRef.current = null;
+              pumpRunningGenRef.current = -1;
+              failedCooldownRef.current.clear();
               kickRollingBuffer(
                 m,
                 activeChunk.nextCursor,
@@ -1884,7 +2144,7 @@ export function StudioNeuralPlayer({
                 speedRef.current,
                 duoConfigRef.current,
                 myBufGen,
-                "deep",
+                resumeNextTier,
               );
             }
             return;
@@ -2467,6 +2727,7 @@ export function StudioNeuralPlayer({
                 speed: activeSpeed,
                 idToken: idTok,
                 bookId: book.id,
+                timeoutMs: 26_000,
               });
             } catch (err) {
               if ((err as { status?: number })?.status === 401) {
@@ -2477,6 +2738,7 @@ export function StudioNeuralPlayer({
                   speed: activeSpeed,
                   idToken: idTok,
                   bookId: book.id,
+                  timeoutMs: 26_000,
                 });
               } else {
                 throw err;

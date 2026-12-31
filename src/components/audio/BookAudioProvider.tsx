@@ -913,11 +913,15 @@ export function BookAudioProvider({
                         {studioState.bufferedAheadSec >= 5 && (
                           <span
                             title={`${studioState.bufferedSentences} upcoming sentences pre-buffered in RAM for instant gapless playback`}
-                            className="hidden shrink-0 items-center rounded-full bg-forest-50 px-2 py-0.5 font-mono text-[0.64rem] font-semibold text-forest-700 sm:inline-flex"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-forest-50 px-1.5 py-0.5 font-mono text-[0.62rem] font-semibold text-forest-700 sm:px-2 sm:text-[0.64rem]"
                           >
-                            {studioState.bufferedAheadSec >= 60
-                              ? `${Math.floor(studioState.bufferedAheadSec / 60)}m ${studioState.bufferedAheadSec % 60}s buffered`
-                              : `${studioState.bufferedAheadSec}s buffered`}
+                            <span className="h-1.5 w-1.5 rounded-full bg-forest-600" />
+                            <span>
+                              {studioState.bufferedAheadSec >= 60
+                                ? `${Math.floor(studioState.bufferedAheadSec / 60)}m ${studioState.bufferedAheadSec % 60}s`
+                                : `${studioState.bufferedAheadSec}s`}
+                              <span className="hidden sm:inline"> buffered</span>
+                            </span>
                           </span>
                         )}
 
