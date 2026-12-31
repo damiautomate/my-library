@@ -161,6 +161,7 @@ const whatsappCheckinRoute = await import("@/app/api/whatsapp/checkin/route");
 const authGuardMod = await import("@/lib/auth-guard");
 const nudgeMod = await import("@/lib/ai/coach-nudge");
 const growthMod = await import("@/lib/growth-assessments");
+const audioWavMod = await import("@/lib/audio-wav-decode");
 
 // ============================================================================
 // 1. READING PROGRESS & CROSS-DEVICE SYNC
@@ -1687,6 +1688,54 @@ test("Studio Neural TTS advance buffering invariants (singleton pump, idle-reset
   assert.ok(bufBlockStart > 0);
   const bufBlock = audioProvider.slice(bufBlockStart, bufBlockStart + 500);
   assert.equal(/className="[^"]*\bhidden\b[^"]*sm:inline-flex/.test(bufBlock), false, "Live buffer pill must stay visible on mobile (<640px)");
+});
+
+test("Hardware-rate PCM WAV encoder, word-timing calibration, and pitch-lock invariants", async () => {
+  // 1. Canonical 16-bit PCM WAV encoding at 48,000 Hz (fmt chunk size 16, exact sample clamping)
+  const samples = new Float32Array([0, 0.5, 1.0, -1.0, 1.5, -1.5]);
+  const wavBlob = audioWavMod.encodeMonoPcm16Wav(samples, 48000);
+  assert.equal(wavBlob.type, "audio/wav");
+  const wavBuf = new DataView(await wavBlob.arrayBuffer());
+  assert.equal(wavBuf.byteLength, 44 + samples.length * 2);
+  assert.equal(wavBuf.getUint32(0, false), 0x52494646); // RIFF
+  assert.equal(wavBuf.getUint32(8, false), 0x57415645); // WAVE
+  assert.equal(wavBuf.getUint32(16, true), 16); // canonical PCM fmt size
+  assert.equal(wavBuf.getUint16(20, true), 1); // PCM format
+  assert.equal(wavBuf.getUint16(22, true), 1); // mono
+  assert.equal(wavBuf.getUint32(24, true), 48000); // exact hardware rate
+  assert.equal(wavBuf.getUint16(34, true), 16); // 16-bit signed
+  assert.equal(wavBuf.getInt16(44, true), 0);
+  assert.equal(wavBuf.getInt16(48, true), 32767);
+  assert.equal(wavBuf.getInt16(50, true), -32768);
+  assert.equal(wavBuf.getInt16(52, true), 32767);
+  assert.equal(wavBuf.getInt16(54, true), -32768);
+
+  // 2. WordBoundary timestamp calibration
+  const rawStarts = [0.2, 1.0, 2.0, 3.0];
+  // Edge within tolerance stays untouched
+  assert.deepEqual(
+    audioWavMod.calibrateWordStarts(rawStarts, 4.0, 4.05, "edge"),
+    rawStarts,
+  );
+  // Fallback estimate with 10% drift gets scaled accurately
+  assert.deepEqual(
+    audioWavMod.calibrateWordStarts(rawStarts, 4.0, 4.4, "google"),
+    [0.22, 1.1, 2.2, 3.3],
+  );
+
+  // 3. Static guards: no 8kHz keepalive WAV, hardware-rate WAV decoding + clean audio reset + preservesPitch
+  const ambSrc = fs.readFileSync(path.resolve("src/lib/studio-ambience.ts"), "utf8");
+  assert.equal(/sampleRate\s*=\s*8000/.test(ambSrc), false, "studio-ambience must not play an 8 kHz keepalive WAV");
+  assert.match(ambSrc, /createStandardSilentWavUrl/, "studio-ambience must use hardware-rate 16-bit PCM silent WAV");
+
+  const playerSrc = fs.readFileSync(path.resolve("src/components/audio/StudioNeuralPlayer.tsx"), "utf8");
+  assert.match(playerSrc, /decodeAudioBlobToHardwareWav/, "StudioNeuralPlayer must decode 24 kHz MP3 to hardware-rate PCM WAV");
+  assert.match(playerSrc, /audio\.load\(\)/, "StudioNeuralPlayer must reset the reused <audio> pipeline via audio.load()");
+  assert.match(playerSrc, /preservesPitch\s*=\s*true/, "StudioNeuralPlayer must enforce preservesPitch = true");
+
+  const podcastSrc = fs.readFileSync(path.resolve("src/components/audio/ChapterPodcastStage.tsx"), "utf8");
+  assert.match(podcastSrc, /decodeAudioBlobToHardwareWav/, "ChapterPodcastStage must decode 24 kHz MP3 to hardware-rate PCM WAV");
+  assert.match(podcastSrc, /el\.load\(\)/, "ChapterPodcastStage must reset the reused <audio> pipeline via el.load()");
 });
 
 // Restore fetch at the end

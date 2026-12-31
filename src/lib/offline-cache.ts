@@ -20,6 +20,7 @@ export interface CachedTtsClip {
   wordStarts: number[];
   voiceId: string;
   speed: number;
+  engine?: string;
   savedAt: number;
 }
 
@@ -241,7 +242,7 @@ export async function fetchOrCacheStudioTts(opts: {
         wordStarts: hit.wordStarts,
         voiceId: hit.voiceId,
         speed: hit.speed,
-        engine: "cache",
+        engine: hit.engine ?? "cache",
       };
       setMemoryClip(mKey, cachedOut);
       return cachedOut;

@@ -30,6 +30,11 @@ import type {
   PodcastStyle,
 } from "@/app/api/ai/chapter-podcast/route";
 import {
+  calibrateWordStarts,
+  decodeAudioBlobToHardwareWav,
+  getSilentUnlockWavUrl,
+} from "@/lib/audio-wav-decode";
+import {
   fetchOrCacheStudioTts,
   peekMemoryTtsClip,
   type StudioTtsClipResult,
@@ -42,8 +47,11 @@ import type {
   StudioNeuralHandle,
 } from "./StudioNeuralPlayer";
 
-const SILENT_WAV =
-  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+function isPodcastSilentUnlockSrc(src: string | null | undefined): boolean {
+  if (!src) return false;
+  const u = getSilentUnlockWavUrl();
+  return Boolean(u && src === u);
+}
 
 const SAVED_EPISODES_KEY = "ml.podcast.saved.v2";
 const MAX_SAVED_EPISODES = 24;
@@ -270,14 +278,16 @@ export function ChapterPodcastStage({
       getStudioAmbienceEngine().ensureContext();
     } catch {}
     const el = audioRef.current;
-    if (!el) return;
+    const unlockUrl = getSilentUnlockWavUrl();
+    if (!el || !unlockUrl) return;
+    if (el.src && el.src !== unlockUrl) return;
     try {
       el.muted = true;
-      el.src = SILENT_WAV;
+      el.src = unlockUrl;
       void el
         .play()
         .then(() => {
-          if (el.src === SILENT_WAV) el.muted = false;
+          if (el.src === unlockUrl) el.muted = false;
         })
         .catch(() => {
           el.muted = false;
@@ -486,19 +496,41 @@ export function ChapterPodcastStage({
         if (peekMemoryTtsClip(voiceForTurn(t.speaker), spd, t.text)) readyNow++;
       }
       setBufferedTurns(readyNow);
-      startsRef.current = clip.wordStarts;
+      const decoded = await decodeAudioBlobToHardwareWav(clip.audioBlob);
+      if (myGen !== genRef.current) {
+        try {
+          URL.revokeObjectURL(decoded.url);
+        } catch {}
+        return;
+      }
+      startsRef.current = calibrateWordStarts(
+        clip.wordStarts,
+        clip.duration,
+        decoded.duration,
+        clip.engine,
+      );
 
       const el = audioRef.current;
-      if (!el) return;
+      if (!el) {
+        try {
+          URL.revokeObjectURL(decoded.url);
+        } catch {}
+        return;
+      }
       el.onended = null;
       el.onerror = null;
+      el.pause();
       const prevUrl = blobUrlRef.current;
-      const objUrl = URL.createObjectURL(clip.audioBlob);
+      const objUrl = decoded.url;
       blobUrlRef.current = objUrl;
 
+      const targetRate = clip.engine === "polly" ? spd : 1.0;
       el.muted = false;
       el.src = objUrl;
-      el.playbackRate = clip.engine === "polly" ? spd : 1.0;
+      el.load();
+      el.defaultPlaybackRate = targetRate;
+      el.playbackRate = targetRate;
+      if ("preservesPitch" in el) el.preservesPitch = true;
       if (prevUrl && prevUrl !== objUrl) {
         try {
           URL.revokeObjectURL(prevUrl);
@@ -524,6 +556,8 @@ export function ChapterPodcastStage({
 
       try {
         await el.play();
+        if (el.playbackRate !== targetRate) el.playbackRate = targetRate;
+        if ("preservesPitch" in el) el.preservesPitch = true;
       } catch (playErr) {
         setPlaying(false);
         playingRef.current = false;
@@ -855,9 +889,10 @@ export function ChapterPodcastStage({
       onRuntimeChange({ playing: false, speakerRole: sp, wordPulse: 0 });
       return;
     }
-    if (el && el.src && el.src !== SILENT_WAV && !el.ended && el.currentTime > 0) {
+    if (el && el.src && !isPodcastSilentUnlockSrc(el.src) && !el.ended && el.currentTime > 0) {
       playingRef.current = true;
       setPlaying(true);
+      if ("preservesPitch" in el) el.preservesPitch = true;
       const sp = episodeRef.current?.turns[turnIdxRef.current]?.speaker ?? "A";
       onRuntimeChange({ playing: true, speakerRole: sp, wordPulse: performance.now() });
       void el.play().catch(() => void playTurn(turnIdxRef.current));

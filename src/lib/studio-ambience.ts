@@ -218,32 +218,15 @@ const IDB_NAME = "studio-ambience-db";
 const IDB_STORE = "tracks";
 const CUSTOM_KEY = "custom-track";
 export const AMBIENCE_SYNC_EVENT = "ml:studio-ambience-change";
+import {
+  createStandardSilentWavUrl,
+  getHardwareSampleRate,
+} from "./audio-wav-decode";
+
 export const AMBIENCE_PLAYSTATE_EVENT = "ml:studio-ambience-playstate";
 
-function createSilentKeepaliveWavUrl(durationSec = 10): string | null {
-  if (typeof window === "undefined" || typeof Blob === "undefined") return null;
-  const sampleRate = 8000;
-  const dataSize = sampleRate * durationSec;
-  const buf = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buf);
-  const writeStr = (off: number, s: string) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + dataSize, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate, true);
-  view.setUint16(32, 1, true);
-  view.setUint16(34, 8, true);
-  writeStr(36, "data");
-  view.setUint32(40, dataSize, true);
-  new Uint8Array(buf, 44).fill(0x80);
-  return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+function createSilentKeepaliveWavUrl(durationSec = 4, sampleRate?: number): string | null {
+  return createStandardSilentWavUrl(durationSec, sampleRate || getHardwareSampleRate());
 }
 
 function normalizeVibeBias(raw: unknown): AmbienceVibeBias {
@@ -776,7 +759,7 @@ export class StudioAmbienceEngine {
     try {
       if (!this.keepaliveAudio) {
         if (!this.keepaliveUrl) {
-          this.keepaliveUrl = createSilentKeepaliveWavUrl(10);
+          this.keepaliveUrl = createSilentKeepaliveWavUrl(4, this.ctx?.sampleRate);
         }
         if (!this.keepaliveUrl) return;
         const a = new Audio(this.keepaliveUrl);

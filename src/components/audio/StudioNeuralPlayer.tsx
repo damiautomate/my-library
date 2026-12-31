@@ -10,6 +10,11 @@ import {
 import { pdfjs } from "react-pdf";
 import { proxyFileUrl } from "@/lib/cloudinary";
 import {
+  calibrateWordStarts,
+  decodeAudioBlobToHardwareWav,
+  getSilentUnlockWavUrl,
+} from "@/lib/audio-wav-decode";
+import {
   fetchOrCacheStudioTts,
   getOfflineBookBlobUrl,
   isInflightTtsClip,
@@ -46,9 +51,12 @@ if (typeof window !== "undefined") {
   pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
 }
 
-// Tiny silent WAV used synchronously on user click to unlock browser audio autoplay before async fetch
-const SILENT_WAV_DATA_URI =
-  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+// Helper to test if an <audio> src is currently holding the silent click-unlock WAV
+function isSilentUnlockSrc(src: string | null | undefined): boolean {
+  if (!src) return false;
+  const u = getSilentUnlockWavUrl();
+  return Boolean(u && src === u);
+}
 
 export interface PodcastChapterInfo {
   index: number;
@@ -248,7 +256,9 @@ export function StudioNeuralPlayer({
     key: string;
     clip: StudioTtsClipResult;
     objUrl: string;
+    decodedDuration: number;
   } | null>(null);
+  const standbyDecodingKeyRef = useRef<string | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const bufferGenRef = useRef(0);
   const bufferTargetRef = useRef<RollingBufferTarget | null>(null);
@@ -395,19 +405,26 @@ export function StudioNeuralPlayer({
   }, [book.id, book.pdf_url]);
 
   // Synchronously unlock the persistent <audio> element inside the user click gesture
+  // using a canonical hardware-rate 16-bit PCM silent WAV (never 44.1kHz-vs-24kHz mismatch!)
   const unlockAudio = useCallback(() => {
     if (audioUnlockedRef.current) return;
     const el = audioARef.current;
     if (!el) return;
+    const unlockUrl = getSilentUnlockWavUrl();
+    if (!unlockUrl) return;
+    if (el.src && el.src !== unlockUrl) {
+      audioUnlockedRef.current = true;
+      return;
+    }
     audioUnlockedRef.current = true;
     try {
       el.muted = true;
-      el.src = SILENT_WAV_DATA_URI;
+      el.src = unlockUrl;
       const playPromise = el.play();
       if (playPromise && typeof playPromise.then === "function") {
         playPromise
           .then(() => {
-            if (el.src === SILENT_WAV_DATA_URI) {
+            if (el.src === unlockUrl) {
               el.muted = false;
             }
           })
@@ -631,6 +648,7 @@ export function StudioNeuralPlayer({
           URL.revokeObjectURL(standbyReadyRef.current.objUrl);
         } catch {}
         standbyReadyRef.current = null;
+        standbyDecodingKeyRef.current = null;
       }
 
       if (!preserveExactPosition) {
@@ -847,27 +865,62 @@ export function StudioNeuralPlayer({
     [getChapterEndPage, resolveAdjacentCursor],
   );
 
-  // Pre-build Blob URL in memory for the immediate next packed chunk (0ms synchronous handoff on the SAME persistent <audio> element!)
+  // Pre-decode the immediate next packed chunk into a hardware-rate 16-bit PCM WAV Blob URL
+  // in RAM while the current chunk plays -> 0ms gapless handoff AND zero 24 kHz MP3 pitch bugs!
   const primeStandbyAudio = useCallback(
     (chunk: PackedWebChunk, nextSpeed: number) => {
       const clip = peekMemoryTtsClip(chunk.voice, nextSpeed, chunk.text);
       if (!clip) return;
       const targetKey = `${chunk.startPage}:${chunk.startSent}:${chunk.voice}:${nextSpeed}:${chunk.text.length}`;
-      if (standbyReadyRef.current?.key === targetKey) return;
-
-      if (standbyReadyRef.current) {
-        try {
-          URL.revokeObjectURL(standbyReadyRef.current.objUrl);
-        } catch {}
-        standbyReadyRef.current = null;
+      if (
+        standbyReadyRef.current?.key === targetKey ||
+        standbyDecodingKeyRef.current === targetKey
+      ) {
+        return;
       }
+      standbyDecodingKeyRef.current = targetKey;
+      const genAtStart = bufferGenRef.current;
 
-      const objUrl = URL.createObjectURL(clip.audioBlob);
-      standbyReadyRef.current = {
-        key: targetKey,
-        clip,
-        objUrl,
-      };
+      void decodeAudioBlobToHardwareWav(clip.audioBlob)
+        .then((decoded) => {
+          if (standbyDecodingKeyRef.current === targetKey) {
+            standbyDecodingKeyRef.current = null;
+          }
+          const planFirst = bufferPlanRef.current?.chunks[0];
+          const isPlanFirst =
+            genAtStart === bufferGenRef.current &&
+            Boolean(planFirst) &&
+            `${planFirst!.startPage}:${planFirst!.startSent}:${planFirst!.voice}:${bufferPlanRef.current?.speed}:${planFirst!.text.length}` ===
+              targetKey;
+          const isIdlePrewarm =
+            !playingRef.current &&
+            `${curPageRef.current}:${curSentIdxRef.current}:${chunk.voice}:${speedRef.current}:${chunk.text.length}` ===
+              targetKey;
+
+          if (!isPlanFirst && !isIdlePrewarm) {
+            try {
+              URL.revokeObjectURL(decoded.url);
+            } catch {}
+            return;
+          }
+
+          if (standbyReadyRef.current && standbyReadyRef.current.objUrl !== decoded.url) {
+            try {
+              URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+            } catch {}
+          }
+          standbyReadyRef.current = {
+            key: targetKey,
+            clip,
+            objUrl: decoded.url,
+            decodedDuration: decoded.duration,
+          };
+        })
+        .catch(() => {
+          if (standbyDecodingKeyRef.current === targetKey) {
+            standbyDecodingKeyRef.current = null;
+          }
+        });
     },
     [],
   );
@@ -1279,6 +1332,10 @@ export function StudioNeuralPlayer({
             if (cancelled) break;
             const hit = peekMemoryTtsClip(ch.voice, spd, ch.text);
             if (!hit) break;
+            // Pre-decode Cold Chunk #0 to hardware-rate PCM WAV so tapping Play starts in 0ms!
+            if (tier === "cold") {
+              primeStandbyAudio(ch, spd);
+            }
             totalSec += hit.duration;
             totalSents += ch.sentenceCount;
             setBufferedAheadSec(Math.round(totalSec));
@@ -1292,7 +1349,7 @@ export function StudioNeuralPlayer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [model, playing, book.id, curPage, curSentIdx, voiceId, speed, duoConfig, idTokenGetter, packWebChunk]);
+  }, [model, playing, book.id, curPage, curSentIdx, voiceId, speed, duoConfig, idTokenGetter, packWebChunk, primeStandbyAudio]);
 
   // Core playback engine: Multi-sentence packed chunks + 0ms dual-audio ping-pong + 3.5-5 min buffer + Duo Co-Host
   const playCursor = useCallback(
@@ -1325,12 +1382,6 @@ export function StudioNeuralPlayer({
         planInflightRef.current = null;
         pumpRunningGenRef.current = -1;
         failedCooldownRef.current.clear();
-        if (standbyReadyRef.current) {
-          try {
-            URL.revokeObjectURL(standbyReadyRef.current.objUrl);
-          } catch {}
-          standbyReadyRef.current = null;
-        }
       }
       const myBufGen = bufferGenRef.current;
 
@@ -1396,6 +1447,13 @@ export function StudioNeuralPlayer({
         standbyReadyRef.current?.key === targetKey
           ? standbyReadyRef.current
           : null;
+      if (!standbyHit && !isSeq && standbyReadyRef.current) {
+        try {
+          URL.revokeObjectURL(standbyReadyRef.current.objUrl);
+        } catch {}
+        standbyReadyRef.current = null;
+        standbyDecodingKeyRef.current = null;
+      }
       const memReady = Boolean(
         standbyHit || peekMemoryTtsClip(activeVoice, activeSpeed, chunk.text),
       );
@@ -1526,7 +1584,35 @@ export function StudioNeuralPlayer({
 
         setLoadingClip(false);
         setEngineUsed(clip.engine ?? "edge");
-        activeStartsRef.current = clip.wordStarts;
+
+        // Decode compressed 24 kHz MP3 into a canonical hardware-rate 16-bit PCM WAV Blob URL
+        // (0ms if already pre-decoded in `standbyHit`, ~10-25ms otherwise!) so Chromium/Android
+        // NEVER suffers 24 kHz resampler pitch drop or clock drift!
+        let objUrl: string;
+        let decodedDuration = 0;
+        if (standbyHit) {
+          objUrl = standbyHit.objUrl;
+          decodedDuration = standbyHit.decodedDuration;
+          standbyReadyRef.current = null;
+        } else {
+          const decoded = await decodeAudioBlobToHardwareWav(clip.audioBlob);
+          if (myGen !== jobGenRef.current) {
+            try {
+              URL.revokeObjectURL(decoded.url);
+            } catch {}
+            return;
+          }
+          objUrl = decoded.url;
+          decodedDuration = decoded.duration;
+        }
+
+        const calibratedStarts = calibrateWordStarts(
+          clip.wordStarts,
+          clip.duration,
+          decodedDuration,
+          clip.engine,
+        );
+        activeStartsRef.current = calibratedStarts;
         activeWordsRef.current = clip.words;
 
         // Precompute exact monotonic TTS-word -> (page, sentIdx, wordIdx) map across the whole packed chunk!
@@ -1579,27 +1665,29 @@ export function StudioNeuralPlayer({
         const audio = audioARef.current;
         audioRef.current = audio;
         if (!audio) {
+          try {
+            URL.revokeObjectURL(objUrl);
+          } catch {}
           setErrorMessage("Audio element unavailable.");
           stopPlayback(false);
           return;
         }
 
         const prevUrl = currentBlobUrlRef.current;
-        let objUrl: string;
-        if (standbyHit) {
-          objUrl = standbyHit.objUrl;
-          standbyReadyRef.current = null;
-        } else {
-          objUrl = URL.createObjectURL(clip.audioBlob);
-        }
         currentBlobUrlRef.current = objUrl;
 
+        const targetRate = clip.engine === "polly" ? activeSpeed : 1.0;
         audio.onended = null;
         audio.onerror = null;
         audio.onstalled = null;
+        audio.ontimeupdate = null;
+        audio.pause();
         audio.muted = false;
         audio.src = objUrl;
-        audio.playbackRate = clip.engine === "polly" ? activeSpeed : 1.0;
+        audio.load();
+        audio.defaultPlaybackRate = targetRate;
+        audio.playbackRate = targetRate;
+        if ("preservesPitch" in audio) audio.preservesPitch = true;
 
         if (prevUrl && prevUrl !== objUrl) {
           try {
@@ -1615,8 +1703,8 @@ export function StudioNeuralPlayer({
           const matchClipIdx = aligned.findIndex(
             (a) => a.page === pg && a.sent === si && a.wordIdx >= wantResumeWord,
           );
-          if (matchClipIdx >= 0 && clip.wordStarts[matchClipIdx] !== undefined) {
-            seekTo = clip.wordStarts[matchClipIdx];
+          if (matchClipIdx >= 0 && calibratedStarts[matchClipIdx] !== undefined) {
+            seekTo = calibratedStarts[matchClipIdx];
           }
         }
         if (seekTo > 0.05) {
@@ -1654,7 +1742,7 @@ export function StudioNeuralPlayer({
             if (st.length > 0 && mp.length > 0) {
               let ci = 0;
               for (let i = 0; i < st.length; i++) {
-                if (tNow + 0.095 >= st[i]) ci = i;
+                if (tNow + 0.035 >= st[i]) ci = i;
                 else break;
               }
               const tgt = mp[Math.min(mp.length - 1, ci)];
@@ -1708,6 +1796,8 @@ export function StudioNeuralPlayer({
 
         lastAudioTimeRef.current = { t: audio.currentTime || 0, at: Date.now() };
         await audio.play();
+        if (audio.playbackRate !== targetRate) audio.playbackRate = targetRate;
+        if ("preservesPitch" in audio) audio.preservesPitch = true;
       } catch (err) {
         if (myGen !== jobGenRef.current) return;
         setLoadingClip(false);
@@ -1798,9 +1888,9 @@ export function StudioNeuralPlayer({
           lastAudioTimeRef.current = { t, at: Date.now() };
         }
         let clipIdx = 0;
-        // +0.095s lead offsets Chromium audio output pipeline latency so the amber word pill lands dead-on the spoken word
+        // +0.035s lead compensates ~2 frames of React paint latency on sample-accurate PCM WAV without jumping early
         for (let i = 0; i < starts.length; i++) {
-          if (t + 0.095 >= starts[i]) clipIdx = i;
+          if (t + 0.035 >= starts[i]) clipIdx = i;
           else break;
         }
         const target = map[Math.min(map.length - 1, clipIdx)];
@@ -1875,7 +1965,7 @@ export function StudioNeuralPlayer({
       // If frozen for >= 12 seconds in the foreground without moving, nudge audio.play() or recover
       if (now - lastAudioTimeRef.current.at >= 12_000) {
         lastAudioTimeRef.current = { t, at: now };
-        if (audio.paused && audio.src && audio.src !== SILENT_WAV_DATA_URI) {
+        if (audio.paused && audio.src && !isSilentUnlockSrc(audio.src)) {
           void audio.play().catch(() => {
             void playCursor(curPageRef.current, curSentIdxRef.current, {
               resumeSeconds: t,
@@ -2014,7 +2104,7 @@ export function StudioNeuralPlayer({
           loadedClipKeyRef.current &&
           loadedClipKeyRef.current.includes(`:${speedRef.current}:`) &&
           el.src &&
-          el.src !== SILENT_WAV_DATA_URI &&
+          !isSilentUnlockSrc(el.src) &&
           Number.isFinite(el.duration) &&
           el.currentTime > 0 &&
           el.currentTime < el.duration - 0.08
@@ -2026,6 +2116,7 @@ export function StudioNeuralPlayer({
             activePlayStartMsRef.current = Date.now();
           }
           el.muted = false;
+          if ("preservesPitch" in el) el.preservesPitch = true;
           const resumeGen = jobGenRef.current;
           const resumeNextTier: "warm" | "deep" = activeChunk.nextTier;
           // Rebuild advanceAfterFinish bound to current `resumeGen` & exact matching `resumeNextTier`!
@@ -2076,7 +2167,7 @@ export function StudioNeuralPlayer({
               if (st.length > 0 && mp.length > 0) {
                 let ci = 0;
                 for (let i = 0; i < st.length; i++) {
-                  if (tNow + 0.095 >= st[i]) ci = i;
+                  if (tNow + 0.035 >= st[i]) ci = i;
                   else break;
                 }
                 const tgt = mp[Math.min(mp.length - 1, ci)];
@@ -2642,9 +2733,11 @@ export function StudioNeuralPlayer({
             idToken: idTok,
             bookId: book.id,
           });
-          sampleUrl = URL.createObjectURL(clip.audioBlob);
+          const decodedSample = await decodeAudioBlobToHardwareWav(clip.audioBlob);
+          sampleUrl = decodedSample.url;
           sampleBlobUrlRef.current = sampleUrl;
           const sampleAudio = new Audio(sampleUrl);
+          if ("preservesPitch" in sampleAudio) sampleAudio.preservesPitch = true;
           sampleAudioRef.current = sampleAudio;
           const cleanupSample = () => {
             if (sampleBlobUrlRef.current === sampleUrl && sampleUrl) {

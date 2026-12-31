@@ -32,6 +32,64 @@ function fallbackPollyVoice(v: StudioVoiceInfo): string {
   return v.gender === "Male" ? "Matthew-Neural" : "Ruth-Neural";
 }
 
+function measureMp3DurationSec(mp3: Buffer): number | null {
+  const mpeg1Rates = [44100, 48000, 32000, 0];
+  const mpeg2Rates = [22050, 24000, 16000, 0];
+  const mpeg25Rates = [11025, 12000, 8000, 0];
+  const mpeg1Br = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+  const mpeg2Br = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+
+  let off = 0;
+  // Skip ID3v2 header if present
+  if (
+    mp3.length >= 10 &&
+    mp3[0] === 0x49 &&
+    mp3[1] === 0x44 &&
+    mp3[2] === 0x33
+  ) {
+    const tagSize =
+      ((mp3[6] & 0x7f) << 21) |
+      ((mp3[7] & 0x7f) << 14) |
+      ((mp3[8] & 0x7f) << 7) |
+      (mp3[9] & 0x7f);
+    off = 10 + tagSize;
+  }
+
+  let totalSec = 0;
+  let frames = 0;
+  while (off + 4 <= mp3.length) {
+    if (mp3[off] === 0xff && (mp3[off + 1] & 0xe0) === 0xe0) {
+      const ver = (mp3[off + 1] >> 3) & 3;
+      const layer = (mp3[off + 1] >> 1) & 3;
+      const brIdx = (mp3[off + 2] >> 4) & 0xf;
+      const srIdx = (mp3[off + 2] >> 2) & 3;
+      const pad = (mp3[off + 2] >> 1) & 1;
+      if (ver !== 1 && layer === 1 && brIdx > 0 && brIdx < 15 && srIdx < 3) {
+        const isMpeg1 = ver === 3;
+        const br = (isMpeg1 ? mpeg1Br[brIdx] : mpeg2Br[brIdx]) * 1000;
+        const sr =
+          ver === 3
+            ? mpeg1Rates[srIdx]
+            : ver === 2
+              ? mpeg2Rates[srIdx]
+              : mpeg25Rates[srIdx];
+        const spf = isMpeg1 ? 1152 : 576;
+        if (br > 0 && sr > 0) {
+          const frameLen = Math.floor(((spf / 8) * br) / sr) + pad;
+          if (frameLen >= 4 && off + frameLen <= mp3.length) {
+            totalSec += spf / sr;
+            frames += 1;
+            off += frameLen;
+            continue;
+          }
+        }
+      }
+    }
+    off += 1;
+  }
+  return frames >= 3 && totalSec > 0.1 ? totalSec : null;
+}
+
 function linearWordStarts(words: string[], duration: number): number[] {
   if (words.length === 0) return [];
   const totalChars = Math.max(
@@ -116,7 +174,8 @@ export async function synthesizeWithFallback(opts: {
       };
       if (gRes.ok && gData.audioContent) {
         const mp3 = Buffer.from(gData.audioContent, "base64");
-        const duration = Math.max(0.4, mp3.length / 4000);
+        const measured = measureMp3DurationSec(mp3);
+        const duration = Math.max(0.4, measured ?? mp3.length / 4000);
         return {
           mp3,
           duration: Number(duration.toFixed(3)),
